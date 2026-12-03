@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
-import { createProduct } from '../src/repo/products.mjs';
+import { createProduct, getProduct } from '../src/repo/products.mjs';
 import { createParty } from '../src/repo/parties.mjs';
 import {
   createPurchase,
@@ -39,7 +39,69 @@ function countPurchases(db) {
   return Number(db.prepare('select count(*) as c from purchases').get().c);
 }
 
-test('creates purchase, computes totals and lots', () => {
+test('single item moving average: old 0/0 buy 10 @ landed 10000 => stock 10 avg 10000', () => {
+  const { db, supplierId, productId } = setup();
+
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1, customs_duty_twd: 0, freight_twd: 0 },
+    ),
+  );
+
+  const p = getProduct(db, productId);
+  assert.equal(p.stock_qty, 10);
+  assert.equal(p.avg_cost_twd, 10000);
+});
+
+test('second purchase updates moving average: 10@10000 + 10@12000 => 20@11000', () => {
+  const { db, supplierId, productId } = setup();
+
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1 },
+    ),
+  );
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
+      { exchange_rate: 1, date: '2026-12-04' },
+    ),
+  );
+
+  const p = getProduct(db, productId);
+  assert.equal(p.stock_qty, 20);
+  assert.equal(p.avg_cost_twd, 11000);
+});
+
+test('same purchase multiple lines same product apply in line order', () => {
+  const { db, supplierId, productId } = setup();
+
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [
+        { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
+        { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 },
+      ],
+      { exchange_rate: 1 },
+    ),
+  );
+
+  const p = getProduct(db, productId);
+  assert.equal(p.stock_qty, 20);
+  assert.equal(p.avg_cost_twd, 11000);
+});
+
+test('creates purchase, computes totals and updates product stock/avg (no stock_lots)', () => {
   const { db, supplierId, productId } = setup();
 
   const created = createPurchase(
@@ -51,10 +113,10 @@ test('creates purchase, computes totals and lots', () => {
     ),
   );
 
-  assert.equal(created.doc_no, 'P-20261203-01');
+  assert.equal(created.doc_no, 'P20261203-001');
 
   const { header, items } = getPurchase(db, created.id);
-  assert.equal(header.doc_no, 'P-20261203-01');
+  assert.equal(header.doc_no, 'P20261203-001');
   assert.equal(header.supplier_name, '義烏供應商');
   assert.equal(header.subtotal_cny, 60000);
   assert.equal(header.tax_cny, 0);
@@ -67,15 +129,15 @@ test('creates purchase, computes totals and lots', () => {
   assert.equal(items[0].qty, 500);
   assert.equal(items[0].amount_cny, 60000);
   assert.equal(items[0].landed_unit_cost_twd, 612);
-  assert.deepEqual(items[0].lot, {
-    qty_in: 500,
-    qty_remaining: 500,
-    unit_cost_twd: 612,
-  });
+  assert.equal(items[0].lot, undefined);
+
+  const product = getProduct(db, productId);
+  assert.equal(product.stock_qty, 500);
+  assert.equal(product.avg_cost_twd, 612);
 
   const rows = listPurchases(db, { supplier_id: supplierId });
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].doc_no, 'P-20261203-01');
+  assert.equal(rows[0].doc_no, 'P20261203-001');
   assert.equal(rows[0].supplier_name, '義烏供應商');
   assert.equal(rows[0].item_count, 1);
   assert.equal(rows[0].total_cost_twd, 306000);
@@ -94,11 +156,16 @@ test('creates purchase, computes totals and lots', () => {
   assert.equal(taxedDoc.header.tax_cny, 3000);
   assert.equal(taxedDoc.header.total_cny, 63000);
   assert.equal(taxedDoc.header.total_cost_twd, 274050);
-  assert.equal(taxedDoc.items[0].lot.unit_cost_twd, 548);
+  assert.equal(taxedDoc.items[0].landed_unit_cost_twd, 548);
+  const taxedProduct = getProduct(db, productId);
+  assert.equal(taxedProduct.stock_qty, 1000);
+  // weighted avg: old 500@612, in 500@548 => (306000+274000)/1000 = 580
+  assert.equal(taxedProduct.avg_cost_twd, 580);
 });
 
-test('apportions overhead across two lines and lots sum to total cost', () => {
+test('apportions overhead across two lines and yields correct landed cost', () => {
   const { db, supplierId, productId } = setup();
+  const productId2 = createProduct(db, { name: 'Seal', spec: '10*20*3' });
 
   const created = createPurchase(
     db,
@@ -106,7 +173,7 @@ test('apportions overhead across two lines and lots sum to total cost', () => {
       supplierId,
       [
         { product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 },
-        { product_id: productId, qty: 1000, price_unit: '100pcs', unit_price_cny: 4000 },
+        { product_id: productId2, qty: 1000, price_unit: '100pcs', unit_price_cny: 4000 },
       ],
       { customs_duty_twd: 30000, freight_twd: 15000 },
     ),
@@ -120,19 +187,12 @@ test('apportions overhead across two lines and lots sum to total cost', () => {
   // 權重 60% / 40%：分攤 27000 / 18000，單位成本各為 576 / 192。
   assert.equal(items[0].landed_unit_cost_twd, 576);
   assert.equal(items[1].landed_unit_cost_twd, 192);
-  assert.notEqual(
-    items[0].landed_unit_cost_twd,
-    items[1].landed_unit_cost_twd,
-  );
+  assert.notEqual(items[0].landed_unit_cost_twd, items[1].landed_unit_cost_twd);
 
-  const lotsTotal = items.reduce(
-    (sum, item) => sum + Math.round(item.lot.qty_in * item.lot.unit_cost_twd),
-    0,
-  );
-  assert.ok(
-    Math.abs(lotsTotal - header.total_cost_twd) <= items.length,
-    `批次成本合計 ${lotsTotal} 與總成本 ${header.total_cost_twd} 差距過大`,
-  );
+  assert.equal(getProduct(db, productId).stock_qty, 500);
+  assert.equal(getProduct(db, productId).avg_cost_twd, 576);
+  assert.equal(getProduct(db, productId2).stock_qty, 1000);
+  assert.equal(getProduct(db, productId2).avg_cost_twd, 192);
 });
 
 test('prepaid supplier purchase is created as paid', () => {
@@ -185,10 +245,8 @@ test('rejects zero or negative quantity and price', () => {
   );
 
   assert.equal(countPurchases(db), 0);
-  assert.equal(
-    Number(db.prepare('select count(*) as c from stock_lots').get().c),
-    0,
-  );
+  assert.equal(getProduct(db, productId).stock_qty, 0);
+  assert.equal(getProduct(db, productId).avg_cost_twd, 0);
 });
 
 test('rejects empty item list', () => {
@@ -247,8 +305,8 @@ test('lastExchangeRate returns the newest purchase rate for that supplier', () =
     from: '2026-12-01',
     to: '2026-12-31',
     supplier_id: supplierId,
-    q: 'P-',
+    q: 'P2026',
   });
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].doc_no, 'P-20261203-01');
+  assert.equal(rows[0].doc_no, 'P20261203-001');
 });

@@ -1,6 +1,6 @@
-// 進貨單：建立、查詢、成本分攤與批次生成。
+// 進貨單：建立、查詢、成本分攤與移動平均入庫。
 //
-// 核心規則（spec §7.2）：一筆進貨明細 = 一個 stock_lot。
+// 核心規則：一筆進貨明細更新商品 stock_qty / avg_cost_twd（加權移動平均）。
 //   subtotal_cny = Σ amount_cny
 //   tax_cny      = roundHalfUp(subtotal_cny × tax_rate)
 //   total_cny    = subtotal_cny + tax_cny
@@ -8,7 +8,7 @@
 //   share        = apportion(各列 amount_cny 權重, overhead)
 //   landed_unit_cost_twd = roundHalfUp((amount_cny × 匯率 + share) / qty)
 //
-// 匯率永遠跟著該筆進貨走，之後匯率變動不會回寫歷史批次成本。
+// 匯率永遠跟著該筆進貨走，之後匯率變動不會回寫歷史成本。
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
@@ -206,17 +206,20 @@ function computeTotals(items, {
   };
 }
 
-/** 逐列寫入 purchase_items 與對應的 stock_lots。 */
-function insertItemsAndLots(db, purchaseId, date, items, shares, exchangeRate) {
+const QTY_EPSILON = 1e-9;
+
+/** 逐列寫入 purchase_items，並以移動平均法更新商品庫存/平均成本。 */
+function insertItemsAndApplyStock(db, purchaseId, items, shares, exchangeRate) {
   const insertItem = db.prepare(
     `insert into purchase_items
        (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd, note)
      values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  const insertLot = db.prepare(
-    `insert into stock_lots
-       (product_id, purchase_item_id, received_date, qty_in, qty_remaining, unit_cost_twd)
-     values (?, ?, ?, ?, ?, ?)`,
+  const getStock = db.prepare(
+    'select stock_qty, avg_cost_twd from products where id = ?',
+  );
+  const updateStock = db.prepare(
+    'update products set stock_qty = ?, avg_cost_twd = ?, updated_at = ? where id = ?',
   );
 
   items.forEach((item, index) => {
@@ -224,7 +227,7 @@ function insertItemsAndLots(db, purchaseId, date, items, shares, exchangeRate) {
       (item.amount_cny * exchangeRate + shares[index]) / item.qty,
     );
 
-    const result = insertItem.run(
+    insertItem.run(
       purchaseId,
       item.product_id,
       item.qty,
@@ -235,14 +238,17 @@ function insertItemsAndLots(db, purchaseId, date, items, shares, exchangeRate) {
       item.note,
     );
 
-    insertLot.run(
-      item.product_id,
-      Number(result.lastInsertRowid),
-      date,
-      item.qty,
-      item.qty,
-      landedUnitCost,
-    );
+    const current = getStock.get(item.product_id);
+    const oldQty = Number(current.stock_qty);
+    const oldAvg = Number(current.avg_cost_twd);
+    const inQty = item.qty;
+    const inCost = landedUnitCost;
+    const newQty = oldQty + inQty;
+    const newAvg = newQty <= QTY_EPSILON
+      ? 0
+      : roundHalfUp((oldQty * oldAvg + inQty * inCost) / newQty);
+
+    updateStock.run(newQty, newAvg, nowIso(), item.product_id);
   });
 }
 
@@ -311,7 +317,7 @@ export function createPurchase(db, payload = {}) {
     );
 
     const id = Number(result.lastInsertRowid);
-    insertItemsAndLots(db, id, date, items, totals.shares, exchangeRate);
+    insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
 
     return { id, doc_no: docNo };
   });
@@ -638,7 +644,7 @@ export function listPurchases(db, {
 }
 
 /**
- * 取得完整進貨單：單頭 + 明細（含批次）。
+ * 取得完整進貨單：單頭 + 明細。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -656,27 +662,13 @@ export function getPurchase(db, id) {
     throw new AppError(`找不到進貨單（id：${id}）`, 'NOT_FOUND', { id });
   }
 
-  const rows = db.prepare(
-    `select pi.*, pr.name as product_name, pr.spec as product_spec,
-            l.qty_in, l.qty_remaining, l.unit_cost_twd as lot_unit_cost_twd
+  const items = db.prepare(
+    `select pi.*, pr.name as product_name, pr.spec as product_spec
        from purchase_items pi
        join products pr on pr.id = pi.product_id
-       left join stock_lots l on l.purchase_item_id = pi.id
       where pi.purchase_id = ?
       order by pi.id`,
   ).all(id);
-
-  const items = rows.map((row) => {
-    const { qty_in: qtyIn, qty_remaining: qtyRemaining, lot_unit_cost_twd: unitCostTwd, ...item } = row;
-    return {
-      ...item,
-      lot: {
-        qty_in: qtyIn,
-        qty_remaining: qtyRemaining,
-        unit_cost_twd: unitCostTwd,
-      },
-    };
-  });
 
   return { header, items };
 }
