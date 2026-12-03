@@ -359,7 +359,6 @@ function purchaseCostShape({
       item.price_unit,
       item.unit_price_cny,
       item.amount_cny,
-      item.note ?? null,
     ]),
   });
 }
@@ -471,8 +470,8 @@ function reversePurchaseStock(db, purchaseId) {
       finalQty = 0;
       remainAvg = 0;
     } else {
-      remainAvg = roundHalfUp((currentQty * currentAvg - inQty * inCost) / remainQty);
-      if (!Number.isFinite(remainAvg) || remainAvg < 0) {
+      const rawRemainAvg = (currentQty * currentAvg - inQty * inCost) / remainQty;
+      if (!Number.isFinite(rawRemainAvg) || rawRemainAvg < 0) {
         const product = getProductName.get(item.product_id);
         throw new AppError(
           `回沖商品「${product.name}」的移動平均成本異常，已回滾此操作`,
@@ -481,10 +480,11 @@ function reversePurchaseStock(db, purchaseId) {
             purchase_id: purchaseId,
             product_id: item.product_id,
             remain_qty: remainQty,
-            remain_avg: remainAvg,
+            remain_avg: rawRemainAvg,
           },
         );
       }
+      remainAvg = roundHalfUp(rawRemainAvg);
     }
 
     updateStock.run(finalQty, remainAvg, nowIso(), item.product_id);
@@ -621,6 +621,16 @@ export function updatePurchase(db, id, payload = {}) {
       reversePurchaseStock(db, id);
       db.prepare('delete from purchase_items where purchase_id = ?').run(id);
       insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
+    } else if (items.length === current.items.length) {
+      // 成本未變，但明細備註等非成本欄位仍需保存。
+      const updateNote = db.prepare('update purchase_items set note = ? where id = ?');
+      for (let i = 0; i < items.length; i++) {
+        const nextNote = items[i].note ?? null;
+        const prevNote = current.items[i].note ?? null;
+        if (nextNote !== prevNote) {
+          updateNote.run(nextNote, current.items[i].id);
+        }
+      }
     }
   });
 }

@@ -162,6 +162,32 @@ test('edit cost-affecting fields recalculates avg correctly', () => {
   assert.equal(items[0].landed_unit_cost_twd, 14000);
 });
 
+test('edit item note allowed even when stock low', () => {
+  const { db, supplierId, productId } = setup();
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000, note: '舊備註' }],
+      { exchange_rate: 1 },
+    ),
+  );
+
+  db.prepare('update products set stock_qty = 0 where id = ?').run(productId);
+
+  updatePurchase(db, created.id, {
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000, note: '新備註' }],
+  });
+
+  const { header, items } = getPurchase(db, created.id);
+  assert.equal(items[0].note, '新備註');
+  assert.equal(header.total_cost_twd, 100000);
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 0, avg_cost_twd: 10000 },
+  );
+});
+
 test('edit non-cost fields allowed even when stock low', () => {
   const { db, supplierId, productId } = setup();
   const created = createPurchase(
@@ -280,4 +306,34 @@ test('assertPurchaseMutable rejects when stock insufficient for reversal', () =>
   const err = captureError(() => assertPurchaseMutable(db, created.id));
   assert.equal(err.code, 'CONFLICT');
   assert.match(err.message, /庫存不足|無法/);
+});
+
+test('reversal guard rejects negative remain_avg with CONFLICT and rollback', () => {
+  const { db, supplierId, productId } = setup();
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1 },
+    ),
+  );
+
+  // Construct inconsistent state: remain_qty=1 but remain_avg would be
+  // roundHalfUp((11*50 - 10*100)/1) = -450.
+  db.prepare('update products set stock_qty = 11, avg_cost_twd = 50 where id = ?').run(productId);
+
+  const before = getPurchase(db, created.id);
+  const err = captureError(() => deletePurchase(db, created.id));
+  assert.equal(err.code, 'CONFLICT');
+  assert.match(err.message, /移動平均成本異常|回滾/);
+
+  // Rollback: purchase and product state unchanged.
+  const after = getPurchase(db, created.id);
+  assert.deepEqual(after.header, before.header);
+  assert.deepEqual(after.items, before.items);
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 11, avg_cost_twd: 50 },
+  );
 });
