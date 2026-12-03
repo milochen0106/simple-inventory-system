@@ -9,10 +9,14 @@
     background: #ffffff !important;
     color: #000000 !important;
     font-size: 12pt;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 
+  body::before { display: none !important; }
+
   /* 隱藏非列印元素 */
-  nav, .page-header, .no-print, .btn, .toolbar, .nav-footer, .toast {
+  nav, .page-header, .no-print, .btn, .toolbar, .nav-footer, .toast, .modal-overlay {
     display: none !important;
   }
 
@@ -20,7 +24,8 @@
   main {
     margin-left: 0 !important;
     padding: 0 !important;
-    width: 100%;
+    width: 100% !important;
+    max-width: 100% !important;
   }
 
   #app {
@@ -32,6 +37,18 @@
     display: block !important;
   }
 
+  .card {
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+  }
+
+  .table-wrap {
+    border: none !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+
   /* 表格邊框 */
   table {
     border-collapse: collapse !important;
@@ -40,9 +57,15 @@
   }
 
   th, td {
-    border: 1px solid #000000 !important;
+    border: 1px solid #333 !important;
     padding: 4px 6px !important;
     font-size: 10pt !important;
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  th {
+    font-weight: 700 !important;
   }
 
   /* 表頭每頁重複 */
@@ -51,9 +74,17 @@
   }
 
   /* 合計區不跨頁 */
-  tfoot, tr.total-row, .totals-area {
+  tfoot, tr.total-row, .totals-area, .balance-row {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
+  }
+
+  tr.total-row td {
+    font-weight: 600 !important;
+  }
+
+  .statement-header {
+    margin-bottom: 12px;
   }
 
   /* 每頁頁碼 */

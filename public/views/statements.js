@@ -32,36 +32,25 @@ export function groupRowsForPrint(rows, perPage = 20) {
 
 /** 月結帳單視圖：預覽、開立、標記已收/付、作廢、列印。 */
 export async function renderStatements(element, params) {
-  const typeSelect = el('select', {
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' },
-  },
+  const typeSelect = el('select', { style: { minWidth: '140px' } },
     el('option', { value: 'customer' }, '客戶應收'),
     el('option', { value: 'supplier' }, '供應商應付'),
   );
 
-  const partySelect = el('select', {
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' },
-  });
+  const partySelect = el('select', { style: { minWidth: '180px' } });
 
   const _now = new Date();
   const today = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
   const { start, end } = periodFor(today);
 
-  const startInput = el('input', {
-    type: 'date', value: start,
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '120px' },
-  });
-
-  const endInput = el('input', {
-    type: 'date', value: end,
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '120px' },
-  });
+  const startInput = el('input', { type: 'date', value: start, style: { width: '150px' } });
+  const endInput = el('input', { type: 'date', value: end, style: { width: '150px' } });
 
   const previewWrap = el('div', { id: 'statements-preview-wrap' });
-  const listWrap = el('div', { id: 'statements-list-wrap', style: { marginTop: '32px' } });
-  const errorBox = el('div', { class: 'field-error', style: { display: 'none', fontSize: '14px', marginBottom: '12px' } });
+  const listWrap = el('div', { id: 'statements-list-wrap', class: 'section', style: { marginTop: '32px' } });
+  const errorBox = el('div', { class: 'field-error', style: { display: 'none', marginBottom: '12px' } });
   const printBtn = el('button', {
-    class: 'btn btn-primary',
+    class: 'btn btn-ghost',
     onclick: () => window.print(),
     style: { display: 'none' },
   }, '列印');
@@ -94,19 +83,14 @@ export async function renderStatements(element, params) {
   }, '產生對帳單');
 
   element.replaceChildren(
-    el('h2', {}, '月結帳單'),
     el('div', {
-      class: 'no-print',
-      style: { display: 'flex', gap: '12px', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap' },
+      class: 'toolbar no-print',
     },
-      el('span', { style: { fontSize: '14px', color: '#6b6b6b' } }, '類型：'),
-      typeSelect,
-      el('span', { style: { fontSize: '14px', color: '#6b6b6b' } }, '對象：'),
-      partySelect,
-      el('span', { style: { fontSize: '14px', color: '#6b6b6b' } }, '起訖日：'),
-      startInput,
-      el('span', { style: { fontSize: '14px', color: '#6b6b6b', marginLeft: '4px' } }, '~'),
-      endInput,
+      toolbarGroup('類型', typeSelect),
+      toolbarGroup('對象', partySelect),
+      toolbarGroup('起日', startInput),
+      toolbarGroup('迄日', endInput),
+      el('div', { class: 'toolbar-spacer' }),
       createBtn,
       printBtn,
     ),
@@ -117,6 +101,7 @@ export async function renderStatements(element, params) {
 
   let parties = [];
   let settings = {};
+  let kind = typeSelect.value;
 
   async function loadSettings() {
     try {
@@ -137,7 +122,12 @@ export async function renderStatements(element, params) {
 
   async function loadPreview() {
     if (!partySelect.value) {
-      previewWrap.replaceChildren(el('div', { class: 'empty-state' }, '請先建立或選擇往來對象。'));
+      previewWrap.replaceChildren(
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-title' }, '請先選擇對象'),
+          el('div', { class: 'empty-state-desc' }, '選擇類型與對象後，即可預覽期間明細。'),
+        )
+      );
       printBtn.style.display = 'none';
       return;
     }
@@ -152,10 +142,13 @@ export async function renderStatements(element, params) {
     try {
       const preview = await api.get(`/api/statements/preview?${q}`);
       renderPreview(preview);
-      printBtn.style.display = 'inline-block';
+      printBtn.style.display = 'inline-flex';
     } catch (err) {
       previewWrap.replaceChildren(
-        el('div', { class: 'field-error', style: { color: '#b3261e' } }, `預覽失敗：${err.message}`)
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-title' }, '預覽失敗'),
+          el('div', { class: 'empty-state-desc' }, err.message),
+        )
       );
       printBtn.style.display = 'none';
     }
@@ -167,13 +160,23 @@ export async function renderStatements(element, params) {
     paid: '已結清（鎖定期間）',
   };
 
+  const STATUS_BADGE = {
+    draft: 'badge badge-muted',
+    issued: 'badge badge-warn',
+    paid: 'badge badge-ok',
+  };
+
   async function loadList() {
     try {
       const rows = (await api.get('/api/statements')) || [];
       if (rows.length === 0) {
         listWrap.replaceChildren(
-          el('h3', { class: 'no-print', style: { fontSize: '16px' } }, '已建立的對帳單'),
-          el('div', { class: 'empty-state no-print' }, '尚無已建立的對帳單。'),
+          el('div', { class: 'section-header no-print' },
+            el('h3', { class: 'section-title' }, '已建立的對帳單'),
+          ),
+          el('div', { class: 'empty-state no-print' },
+            el('div', { class: 'empty-state-desc' }, '尚無已建立的對帳單。'),
+          ),
         );
         return;
       }
@@ -181,7 +184,7 @@ export async function renderStatements(element, params) {
       const body = rows.map((s) => {
         const actions = [
           el('button', {
-            class: 'btn btn-ghost',
+            class: 'btn btn-ghost btn-sm',
             onclick: async () => {
               typeSelect.value = s.type;
               kind = s.type;
@@ -190,54 +193,42 @@ export async function renderStatements(element, params) {
               startInput.value = s.period_start;
               endInput.value = s.period_end;
               await loadPreview();
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             },
           }, '預覽'),
         ];
 
         if (s.status === 'draft') {
           actions.push(
-            el('button', {
-              class: 'btn btn-primary',
-              onclick: () => changeStatus(s.id, 'issued'),
-            }, '開立'),
-            el('button', {
-              class: 'btn btn-danger',
-              onclick: () => removeStatement(s.id),
-            }, '刪除'),
+            el('button', { class: 'btn btn-primary btn-sm', onclick: () => changeStatus(s.id, 'issued') }, '開立'),
+            el('button', { class: 'btn btn-danger btn-sm', onclick: () => removeStatement(s.id) }, '刪除'),
           );
         } else if (s.status === 'issued') {
           actions.push(
-            el('button', {
-              class: 'btn btn-primary',
-              onclick: () => changeStatus(s.id, 'paid'),
-            }, s.type === 'customer' ? '標記已收款' : '標記已付款'),
-            el('button', {
-              class: 'btn btn-ghost',
-              onclick: () => changeStatus(s.id, 'draft'),
-            }, '作廢'),
+            el('button', { class: 'btn btn-primary btn-sm', onclick: () => changeStatus(s.id, 'paid') }, s.type === 'customer' ? '標記已收款' : '標記已付款'),
+            el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'draft') }, '作廢'),
           );
         } else if (s.status === 'paid') {
           actions.push(
-            el('button', {
-              class: 'btn btn-ghost',
-              onclick: () => changeStatus(s.id, 'draft'),
-            }, '作廢'),
+            el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'draft') }, '作廢'),
           );
         }
 
         return el('tr', {},
-          el('td', {}, s.doc_no),
-          el('td', {}, s.type === 'customer' ? '客戶應收' : '供應商應付'),
+          el('td', { class: 'mono', style: { fontSize: '13px' } }, s.doc_no),
+          el('td', {}, el('span', { class: s.type === 'customer' ? 'badge badge-ok' : 'badge badge-muted' }, s.type === 'customer' ? '客戶應收' : '供應商應付')),
           el('td', {}, s.label || '—'),
-          el('td', {}, `${s.period_start} ~ ${s.period_end}`),
-          el('td', {}, STATUS_LABEL[s.status] || s.status),
-          el('td', { style: { display: 'flex', gap: '6px' } }, ...actions),
+          el('td', { style: { fontSize: '13px', whiteSpace: 'nowrap' } }, `${s.period_start} ~ ${s.period_end}`),
+          el('td', {}, el('span', { class: STATUS_BADGE[s.status] || 'badge badge-muted' }, STATUS_LABEL[s.status] || s.status)),
+          el('td', {}, el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } }, ...actions)),
         );
       });
 
       listWrap.replaceChildren(
-        el('div', { class: 'no-print' },
-          el('h3', { style: { fontSize: '16px' } }, '已建立的對帳單'),
+        el('div', { class: 'section-header no-print' },
+          el('h3', { class: 'section-title' }, '已建立的對帳單'),
+        ),
+        el('div', { class: 'table-wrap no-print' },
           el('table', {},
             el('thead', {},
               el('tr', {},
@@ -250,8 +241,8 @@ export async function renderStatements(element, params) {
               )
             ),
             el('tbody', {}, ...body),
-          ),
-        )
+          )
+        ),
       );
     } catch (err) {
       listWrap.replaceChildren(
@@ -287,20 +278,21 @@ export async function renderStatements(element, params) {
     const { header, rows = [], totals, overlaps = [] } = preview;
 
     const partyName = header.party?.name ?? '(未選擇)';
-    const companyTitle = settings.company_name
-      ? el('div', { style: { marginBottom: '12px' } },
-          el('h3', { style: { margin: '0 0 4px 0', fontSize: '18px' } }, `${settings.company_name} — 月結對帳單`),
-          el('div', { style: { fontSize: '12px', color: '#6b6b6b' } },
-            [settings.company_tax_id && `統編：${settings.company_tax_id}`, settings.company_phone && `電話：${settings.company_phone}`, settings.company_address].filter(Boolean).join(' ｜ ')
-          ),
-        )
-      : null;
-
-    const infoRows = [
-      el('tr', {}, el('td', { style: { fontWeight: '600' } }, '對象'), el('td', {}, partyName)),
-      el('tr', {}, el('td', { style: { fontWeight: '600' } }, '期間'), el('td', {}, `${header.period_start} ~ ${header.period_end}`)),
-      el('tr', {}, el('td', { style: { fontWeight: '600' } }, '幣別'), el('td', {}, totals.currency)),
-    ];
+    const companyTitle = el('div', { class: 'statement-header' },
+      el('div', {},
+        el('h3', { style: { margin: '0 0 4px 0', fontSize: '20px', fontWeight: '700', color: 'var(--ink)' } },
+          settings.company_name ? `${settings.company_name} — 月結對帳單` : '月結對帳單'
+        ),
+        el('div', { style: { fontSize: '13px', color: 'var(--muted)' } },
+          [settings.company_tax_id && `統編 ${settings.company_tax_id}`, settings.company_phone && `電話 ${settings.company_phone}`, settings.company_address].filter(Boolean).join(' · ') || '對帳明細預覽'
+        ),
+      ),
+      el('div', { class: 'statement-meta' },
+        el('div', {}, el('span', { class: 'statement-meta-label' }, '對象'), partyName),
+        el('div', {}, el('span', { class: 'statement-meta-label' }, '期間'), `${header.period_start} ~ ${header.period_end}`),
+        el('div', {}, el('span', { class: 'statement-meta-label' }, '幣別'), totals.currency),
+      ),
+    );
 
     const tableHeader = kind === 'supplier'
       ? el('tr', {},
@@ -319,8 +311,8 @@ export async function renderStatements(element, params) {
 
     const bodyRows = rows.map((r) => {
       const cells = [
-        el('td', {}, r.date),
-        el('td', {}, r.doc_no),
+        el('td', { style: { whiteSpace: 'nowrap' } }, r.date),
+        el('td', { class: 'mono', style: { fontSize: '13px' } }, r.doc_no),
         el('td', {}, r.label),
         el('td', { class: 'numeric' }, r.qty),
         el('td', { class: 'numeric' }, r.unit_price != null ? money(r.unit_price) : '—'),
@@ -335,58 +327,55 @@ export async function renderStatements(element, params) {
       return el('tr', {}, ...cells);
     });
 
-    const totalsRow = el('tr', { class: 'total-row', style: { fontWeight: 'bold', borderTop: '2px solid #000' } },
-      el('td', { colSpan: 3 }, '合計'),
+    const colCount = kind === 'supplier' ? 10 : 8;
+    const totalsRow = el('tr', { class: 'total-row' },
+      el('td', { colSpan: 3, style: { fontWeight: '700' } }, '合計'),
       el('td', { class: 'numeric' }, ''),
       el('td', { class: 'numeric' }, ''),
       el('td', { class: 'numeric' }, money(totals.net)),
       el('td', { class: 'numeric' }, money(totals.tax)),
-      el('td', { class: 'numeric' }, money(totals.gross)),
-      ...(kind === 'supplier' ? [el('td', { class: 'numeric' }, ''), el('td', { class: 'numeric' }, money(totals.twd ?? 0))] : []),
+      el('td', { class: 'numeric', style: { fontWeight: '700' } }, money(totals.gross)),
+      ...(kind === 'supplier' ? [el('td', { class: 'numeric' }, ''), el('td', { class: 'numeric', style: { fontWeight: '700' } }, money(totals.twd ?? 0))] : []),
     );
 
     const paidRow = el('tr', { class: 'total-row' },
-      el('td', { colSpan: 3 }, kind === 'customer' ? '已收款' : '已付款'),
-      el('td', { class: 'numeric' }, ''),
-      el('td', { class: 'numeric' }, ''),
+      el('td', { colSpan: 5 }, kind === 'customer' ? '已收款' : '已付款'),
       el('td', { class: 'numeric' }, ''),
       el('td', { class: 'numeric' }, ''),
       el('td', { class: 'numeric' }, money(totals.paid)),
       ...(kind === 'supplier' ? [el('td', {}), el('td', {})] : []),
     );
 
-    const balanceRow = el('tr', { class: 'total-row', style: { borderTop: '1px solid #000' } },
-      el('td', { colSpan: 3 }, kind === 'customer' ? '應收餘額' : '應付餘額'),
+    const balanceRow = el('tr', { class: 'total-row balance-row' },
+      el('td', { colSpan: 5, style: { fontWeight: '700' } }, kind === 'customer' ? '應收餘額' : '應付餘額'),
       el('td', { class: 'numeric' }, ''),
       el('td', { class: 'numeric' }, ''),
-      el('td', { class: 'numeric' }, ''),
-      el('td', { class: 'numeric' }, ''),
-      el('td', { class: 'numeric', style: { fontSize: '16px' } }, money(totals.balance)),
+      el('td', { class: 'numeric', style: { fontWeight: '700', fontSize: '15px', color: totals.balance > 0 ? 'var(--danger)' : 'var(--ink)' } }, money(totals.balance)),
       ...(kind === 'supplier' ? [el('td', {}), el('td', {})] : []),
     );
 
     const overlapsHtml = overlaps.length > 0
-      ? el('div', { class: 'no-print', style: { marginTop: '12px', color: '#b3261e', fontSize: '13px' } },
-        `⚠ 與既有已開立對帳單重疊：${overlaps.map((o) => `${o.doc_no}（${o.period_start}~${o.period_end}）`).join('；')}`)
+      ? el('div', { class: 'no-print', style: { marginTop: '12px', padding: '10px 14px', background: 'var(--danger-soft)', color: 'var(--danger)', fontSize: '13px', borderRadius: 'var(--radius)' } },
+        `與既有已開立對帳單重疊：${overlaps.map((o) => `${o.doc_no}（${o.period_start}~${o.period_end}）`).join('；')}`)
       : null;
 
     previewWrap.replaceChildren(
-      companyTitle,
-      el('table', { style: { width: '100%', borderCollapse: 'collapse', marginBottom: '16px' } },
-        el('tbody', {},
-          ...infoRows,
-          el('tr', { style: { borderTop: '1px solid #000' } }, el('td', { colSpan: 2 }, ''))
-        )
-      ),
-      el('table', { style: { width: '100%', borderCollapse: 'collapse' } },
-        el('thead', {}, tableHeader),
-        el('tbody', {}, ...bodyRows, totalsRow, paidRow, balanceRow),
-      ),
-      overlapsHtml,
+      el('div', { class: 'card', style: { padding: '24px' } },
+        companyTitle,
+        rows.length === 0
+          ? el('div', { class: 'empty-state', style: { marginTop: '16px' } },
+              el('div', { class: 'empty-state-desc' }, '此期間無交易明細。'),
+            )
+          : el('div', { class: 'table-wrap', style: { marginTop: '16px' } },
+              el('table', {},
+                el('thead', {}, tableHeader),
+                el('tbody', {}, ...bodyRows, totalsRow, paidRow, balanceRow),
+              )
+            ),
+        overlapsHtml,
+      )
     );
   }
-
-  let kind = typeSelect.value;
 
   typeSelect.addEventListener('change', async () => {
     kind = typeSelect.value;
@@ -401,6 +390,13 @@ export async function renderStatements(element, params) {
   await loadSettings();
   await loadParties();
   await Promise.all([loadPreview(), loadList()]);
+}
+
+function toolbarGroup(label, control) {
+  return el('div', { class: 'toolbar-group' },
+    el('span', { class: 'toolbar-label' }, label),
+    control,
+  );
 }
 
 export async function render(element, params) {

@@ -42,46 +42,45 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
 /** 商品列表視圖。 */
 export async function renderProducts(element, params) {
   const searchInput = el('input', {
-    placeholder: '搜尋品名／規格／材質',
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '260px' },
+    type: 'search',
+    class: 'search-input',
+    placeholder: '搜尋品名、規格或材質…',
   });
-  const materialSelect = el('select', {
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '160px' },
-  });
-  const lowCheckbox = el('input', { type: 'checkbox' });
-  const lowLabel = el('label', { style: { marginLeft: '6px', fontSize: '14px' } }, '只看低於安全庫存');
-  const inactiveCheckbox = el('input', { type: 'checkbox' });
-  const inactiveLabel = el('label', { style: { marginLeft: '6px', fontSize: '14px' } }, '顯示已停用');
+  const materialSelect = el('select', { style: { minWidth: '140px' } });
+  const lowCheckbox = el('input', { type: 'checkbox', id: 'low-stock-filter' });
+  const inactiveCheckbox = el('input', { type: 'checkbox', id: 'inactive-filter' });
 
   materialSelect.appendChild(el('option', { value: '' }, '全部材質'));
   for (const m of ['NBR', 'FKM', 'Silicone', 'EPDM', 'PU']) {
     materialSelect.appendChild(el('option', { value: m }, m));
   }
 
-  const toolbar = el('div', {
-    style: { display: 'flex', gap: '12px', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap' },
-  },
-    el('span', { style: { fontSize: '14px', color: '#6b6b6b' } }, '搜尋：'),
-    searchInput,
-    el('span', { style: { fontSize: '14px', color: '#6b6b6b' } }, '材質：'),
-    materialSelect,
-    lowCheckbox,
-    lowLabel,
-    inactiveCheckbox,
-    inactiveLabel,
+  const toolbar = el('div', { class: 'toolbar' },
+    el('div', { class: 'toolbar-group' },
+      el('label', { class: 'toolbar-label', for: 'product-search' }, '搜尋'),
+      searchInput,
+    ),
+    el('div', { class: 'toolbar-group' },
+      el('label', { class: 'toolbar-label' }, '材質'),
+      materialSelect,
+    ),
+    el('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: 'var(--ink-soft)' } },
+      lowCheckbox, '只看低於安全庫存',
+    ),
+    el('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: 'var(--ink-soft)' } },
+      inactiveCheckbox, '顯示已停用',
+    ),
+    el('div', { class: 'toolbar-spacer' }),
     el('button', {
       class: 'btn btn-primary',
       onclick: async () => { await addProduct(element); },
     }, '+ 新增商品'),
   );
+  searchInput.id = 'product-search';
 
   const tableWrap = el('div', { id: 'products-table-wrap' });
 
-  element.replaceChildren(
-    el('h2', {}, '商品庫存'),
-    toolbar,
-    tableWrap,
-  );
+  element.replaceChildren(toolbar, tableWrap);
 
   let products = [];
   let materials = new Set();
@@ -93,6 +92,7 @@ export async function renderProducts(element, params) {
       for (const p of products) {
         if (p.material) materials.add(p.material);
       }
+      // 補充自訂材質選項
       for (const m of materials) {
         if (!Array.from(materialSelect.options).some((o) => o.value === m)) {
           materialSelect.appendChild(el('option', { value: m }, m));
@@ -101,7 +101,10 @@ export async function renderProducts(element, params) {
       renderTable();
     } catch (err) {
       tableWrap.replaceChildren(
-        el('div', { class: 'field-error', style: { color: '#b3261e' } }, `載入失敗：${err.message}`)
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-title' }, '載入失敗'),
+          el('div', { class: 'empty-state-desc' }, err.message),
+        )
       );
     }
   }
@@ -120,6 +123,16 @@ export async function renderProducts(element, params) {
 
     const rows = buildProductRows(filtered, { sortBy: 'name', sortDir: 'asc' });
 
+    if (rows.length === 0) {
+      tableWrap.replaceChildren(
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-title' }, '沒有符合的商品'),
+          el('div', { class: 'empty-state-desc' }, '調整搜尋條件，或新增一筆商品。'),
+        )
+      );
+      return;
+    }
+
     const header = el('thead', {},
       el('tr', {},
         el('th', {}, '品名'),
@@ -127,8 +140,8 @@ export async function renderProducts(element, params) {
         el('th', {}, '材質'),
         el('th', { class: 'numeric' }, '庫存'),
         el('th', { class: 'numeric' }, '安全庫存'),
-        el('th', { class: 'numeric' }, '最近進價(CNY)'),
-        el('th', { class: 'numeric' }, '最近售價(TWD)'),
+        el('th', { class: 'numeric' }, '最近進價 (CNY)'),
+        el('th', { class: 'numeric' }, '最近售價 (TWD)'),
         el('th', {}, '備註'),
         el('th', {}, '操作'),
       )
@@ -136,28 +149,32 @@ export async function renderProducts(element, params) {
 
     const bodyRows = rows.map((row) => {
       const isActiveBtn = row.is_active
-        ? el('button', { class: 'btn btn-danger', onclick: () => toggleActive(row.id, false) }, '停用')
-        : el('button', { class: 'btn btn-primary', onclick: () => toggleActive(row.id, true) }, '啟用');
+        ? el('button', { class: 'btn btn-danger btn-sm', onclick: () => toggleActive(row.id, false) }, '停用')
+        : el('button', { class: 'btn btn-primary btn-sm', onclick: () => toggleActive(row.id, true) }, '啟用');
 
-      return el('tr', { class: row.isLow ? 'row-48' : '', style: { background: row.isLow ? '#fdecec' : undefined } },
-        el('td', {}, row.name),
-        el('td', {}, row.spec),
-        el('td', {}, row.material),
-        el('td', { class: 'numeric' }, row.stockText),
+      return el('tr', { class: row.isLow ? 'row-low' : '' },
+        el('td', { style: { fontWeight: '600' } }, row.name),
+        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec),
+        el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
+        el('td', { class: 'numeric', style: row.isLow ? { color: 'var(--danger)', fontWeight: '700' } : {} }, row.stockText),
         el('td', { class: 'numeric' }, row.safety_stock.toString()),
         el('td', { class: 'numeric' }, row.recent_purchase_price != null ? money(row.recent_purchase_price) : '—'),
         el('td', { class: 'numeric' }, row.recent_sale_price != null ? money(row.recent_sale_price) : '—'),
-        el('td', {}, row.note),
+        el('td', { style: { color: 'var(--muted)', fontSize: '13px', maxWidth: '160px' } }, row.note),
         el('td', {},
-          el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = `#/products/${row.id}`; } }, '詳情'),
-          ' ',
-          isActiveBtn,
+          el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+            el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/products/${row.id}`; } }, '詳情'),
+            isActiveBtn,
+          )
         )
       );
     });
 
-    const tbody = el('tbody', {}, ...bodyRows);
-    tableWrap.replaceChildren(el('table', {}, header, tbody));
+    tableWrap.replaceChildren(
+      el('div', { class: 'table-wrap' },
+        el('table', {}, header, el('tbody', {}, ...bodyRows))
+      )
+    );
   }
 
   async function toggleActive(id, isActive) {
@@ -170,49 +187,51 @@ export async function renderProducts(element, params) {
   }
 
   async function addProduct(container) {
-    // 簡易新增：彈出表單
-    const nameInput = el('input', { placeholder: '品名', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
-    const specInput = el('input', { placeholder: '規格（如 UN 27*35*5）', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
-    const materialInput = el('input', { placeholder: '如 NBR / FKM', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
-    const priceUnitSelect = el('select', { style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } },
-      el('option', { value: 'pcs' }, 'pcs'),
-      el('option', { value: '100pcs' }, '100pcs')
+    const nameInput = el('input', { placeholder: '例如：油封' });
+    const specInput = el('input', { placeholder: '例如：UN 27*35*5' });
+    const materialInput = el('input', { placeholder: '例如：NBR / FKM' });
+    const priceUnitSelect = el('select', {},
+      el('option', { value: 'pcs' }, 'pcs（每個）'),
+      el('option', { value: '100pcs' }, '100pcs（每百個）')
     );
-    const safetyInput = el('input', { type: 'number', placeholder: '安全庫存', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
+    const safetyInput = el('input', { type: 'number', min: '0', placeholder: '0' });
 
-    const dlg = el('div', {
-      style: { position: 'fixed', top: '0', left: '0', right: '0', bottom: '0', background: 'rgba(0,0,0,0.3)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: '1000' },
-    },
-      el('div', { style: { background: '#ffffff', padding: '24px', borderRadius: '8px', minWidth: '360px' } },
-        el('h3', { style: { margin: '0 0 16px 0', fontSize: '20px' } }, '新增商品'),
-        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
-          el('label', {}, '品名'), nameInput,
-          el('label', {}, '規格'), specInput,
-          el('label', {}, '材質'), materialInput,
-          el('label', {}, '計價單位'), priceUnitSelect,
-          el('label', {}, '安全庫存'), safetyInput,
-          el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '8px' } },
-            el('button', { class: 'btn btn-ghost', onclick: () => dlg.remove() }, '取消'),
-            el('button', { class: 'btn btn-primary', onclick: async () => {
-              try {
-                await api.post('/api/products', {
-                  name: nameInput.value,
-                  spec: specInput.value,
-                  material: materialInput.value,
-                  price_unit: priceUnitSelect.value,
-                  safety_stock: Number(safetyInput.value) || 0,
-                });
-                dlg.remove();
-                await load();
-              } catch (err) {
-                alert(err.message || '新增失敗');
-              }
-            } }, '新增'),
+    const dlg = el('div', { class: 'modal-overlay', onclick: (e) => { if (e.target === dlg) dlg.remove(); } },
+      el('div', { class: 'modal' },
+        el('div', { class: 'modal-header' },
+          el('h3', { class: 'modal-title' }, '新增商品'),
+        ),
+        el('div', { class: 'modal-body' },
+          el('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
+            formField('品名 *', nameInput),
+            formField('規格', specInput),
+            formField('材質', materialInput),
+            formField('計價單位', priceUnitSelect),
+            formField('安全庫存', safetyInput),
           )
+        ),
+        el('div', { class: 'modal-footer' },
+          el('button', { class: 'btn btn-ghost', onclick: () => dlg.remove() }, '取消'),
+          el('button', { class: 'btn btn-primary', onclick: async () => {
+            try {
+              await api.post('/api/products', {
+                name: nameInput.value,
+                spec: specInput.value,
+                material: materialInput.value,
+                price_unit: priceUnitSelect.value,
+                safety_stock: Number(safetyInput.value) || 0,
+              });
+              dlg.remove();
+              await load();
+            } catch (err) {
+              alert(err.message || '新增失敗');
+            }
+          } }, '新增商品'),
         )
       )
     );
     document.body.appendChild(dlg);
+    nameInput.focus();
   }
 
   searchInput.addEventListener('input', renderTable);
@@ -223,100 +242,142 @@ export async function renderProducts(element, params) {
   await load();
 }
 
+function formField(label, input) {
+  return el('div', { class: 'form-field' }, el('label', {}, label), input);
+}
+
 /** 商品詳情視圖：四區塊（基本資料、批次庫存、歷史進價、歷史售價）。 */
 export async function renderProductDetail(element, params) {
   const id = Number(params.id);
   element.replaceChildren(
-    el('h2', {}, '商品詳情'),
-    el('p', {}, '載入中…'),
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
   );
 
   try {
     const product = await api.get(`/api/products/${id}`);
     const history = await api.get(`/api/products/${id}/history`);
 
+    const activeBadge = product.is_active
+      ? el('span', { class: 'badge badge-ok' }, '啟用中')
+      : el('span', { class: 'badge badge-muted' }, '已停用');
+
     element.replaceChildren(
-      el('h2', {}, product.name),
-      el('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px', marginBottom: '24px' } },
-        el('div', {}, el('div', { style: { fontSize: '12px', color: '#6b6b6b' } }, '品名'), el('div', {}, product.name)),
-        el('div', {}, el('div', { style: { fontSize: '12px', color: '#6b6b6b' } }, '規格'), el('div', {}, product.spec)),
-        el('div', {}, el('div', { style: { fontSize: '12px', color: '#6b6b6b' } }, '材質'), el('div', {}, product.material)),
-        el('div', {}, el('div', { style: { fontSize: '12px', color: '#6b6b6b' } }, '計價單位'), el('div', {}, product.price_unit)),
-        el('div', {}, el('div', { style: { fontSize: '12px', color: '#6b6b6b' } }, '安全庫存'), el('div', {}, product.safety_stock)),
-        el('div', {}, el('div', { style: { fontSize: '12px', color: '#6b6b6b' } }, '目前庫存'), el('div', {}, product.stock_qty ?? 0)),
-      ),
-      el('h3', { style: { marginTop: '0', fontSize: '18px' } }, '批次庫存'),
-      el('table', {},
-        el('thead', {},
-          el('tr', {},
-            el('th', {}, '進貨日期'),
-            el('th', { class: 'numeric' }, '進入數量'),
-            el('th', { class: 'numeric' }, '剩餘數量'),
-            el('th', { class: 'numeric' }, '單位成本'),
-            el('th', { class: 'numeric' }, '匯率'),
+      el('div', { class: 'section' },
+        el('div', { class: 'section-header' },
+          el('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+            el('h2', { class: 'section-title', style: { margin: 0 } }, product.name),
+            activeBadge,
+          ),
+          el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = '#/products'; } }, '← 返回列表'),
+        ),
+        el('div', { class: 'card card-pad' },
+          el('div', { class: 'detail-grid' },
+            detailItem('品名', product.name),
+            detailItem('規格', product.spec),
+            detailItem('材質', product.material),
+            detailItem('計價單位', product.price_unit),
+            detailItem('安全庫存', String(product.safety_stock ?? 0), true),
+            detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
           )
         ),
-        el('tbody', {},
-          ...(history.lots ?? []).map((lot) => el('tr', {},
-            el('td', {}, lot.received_date),
-            el('td', { class: 'numeric' }, lot.qty_in),
-            el('td', { class: 'numeric' }, lot.qty_remaining),
-            el('td', { class: 'numeric' }, money(lot.unit_cost_twd)),
-            el('td', { class: 'numeric' }, lot.exchange_rate?.toFixed(2) ?? '—'),
-          ))
-        )
       ),
-      el('h3', { style: { marginTop: '24px', fontSize: '18px' } }, '歷史進價'),
-      el('table', {},
-        el('thead', {},
-          el('tr', {},
-            el('th', {}, '日期'),
-            el('th', {}, '供應商'),
-            el('th', { class: 'numeric' }, '數量'),
-            el('th', { class: 'numeric' }, '單價（CNY）'),
-            el('th', { class: 'numeric' }, '匯率'),
-          )
-        ),
-        el('tbody', {},
-          ...(history.purchases ?? []).map((p) => el('tr', {},
-            el('td', {}, p.date),
-            el('td', {}, p.supplier_name),
-            el('td', { class: 'numeric' }, `${p.qty} (${p.price_unit})`),
-            el('td', { class: 'numeric' }, money(p.unit_price_cny)),
-            el('td', { class: 'numeric' }, p.exchange_rate?.toFixed(2) ?? '—'),
-          ))
-        )
+
+      sectionWithTable('批次庫存',
+        ['進貨日期', '進入數量', '剩餘數量', '單位成本 (TWD)', '匯率'],
+        (history.lots ?? []).map((lot) => [
+          lot.received_date,
+          { text: String(lot.qty_in), numeric: true },
+          { text: String(lot.qty_remaining), numeric: true },
+          { text: money(lot.unit_cost_twd), numeric: true },
+          { text: lot.exchange_rate?.toFixed(2) ?? '—', numeric: true },
+        ]),
+        '尚無批次庫存。'
       ),
-      el('h3', { style: { marginTop: '24px', fontSize: '18px' } }, '歷史售價'),
-      el('table', {},
-        el('thead', {},
-          el('tr', {},
-            el('th', {}, '日期'),
-            el('th', {}, '客戶'),
-            el('th', { class: 'numeric' }, '數量'),
-            el('th', { class: 'numeric' }, '單價（TWD）'),
-            el('th', { class: 'numeric' }, '毛利'),
-          )
-        ),
-        el('tbody', {},
-          ...(history.sales ?? []).map((s) => el('tr', {},
-            el('td', {}, s.date),
-            el('td', {}, s.customer_name),
-            el('td', { class: 'numeric' }, `${s.qty} (${s.price_unit})`),
-            el('td', { class: 'numeric' }, money(s.unit_price_twd)),
-            el('td', { class: 'numeric' }, money(s.profit_cents)),
-          ))
-        )
+
+      sectionWithTable('歷史進價',
+        ['日期', '供應商', '數量', '單價 (CNY)', '匯率'],
+        (history.purchases ?? []).map((p) => [
+          p.date,
+          p.supplier_name,
+          { text: `${p.qty} (${p.price_unit})`, numeric: true },
+          { text: money(p.unit_price_cny), numeric: true },
+          { text: p.exchange_rate?.toFixed(2) ?? '—', numeric: true },
+        ]),
+        '尚無進貨紀錄。'
       ),
-      el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = '#/products'; } }, '← 回列表'),
+
+      sectionWithTable('歷史售價',
+        ['日期', '客戶', '數量', '單價 (TWD)', '毛利'],
+        (history.sales ?? []).map((s) => [
+          s.date,
+          s.customer_name,
+          { text: `${s.qty} (${s.price_unit})`, numeric: true },
+          { text: money(s.unit_price_twd), numeric: true },
+          { text: money(s.profit_cents), numeric: true },
+        ]),
+        '尚無銷貨紀錄。'
+      ),
     );
   } catch (err) {
     element.replaceChildren(
-      el('h2', {}, '商品詳情'),
-      el('div', { class: 'field-error', style: { color: '#b3261e' } }, `載入失敗：${err.message}`),
-      el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = '#/products'; } }, '← 回列表'),
+      el('div', { class: 'empty-state' },
+        el('div', { class: 'empty-state-title' }, '載入失敗'),
+        el('div', { class: 'empty-state-desc' }, err.message),
+      ),
+      el('div', { style: { marginTop: '16px' } },
+        el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = '#/products'; } }, '← 返回列表'),
+      ),
     );
   }
+}
+
+function detailItem(label, value, mono = false, danger = false) {
+  return el('div', { class: 'detail-item' },
+    el('div', { class: 'detail-label' }, label),
+    el('div', {
+      class: `detail-value ${mono ? 'mono' : ''}`.trim(),
+      style: danger ? { color: 'var(--danger)' } : {},
+    }, value ?? '—'),
+  );
+}
+
+function sectionWithTable(title, headers, rows, emptyText) {
+  const section = el('section', { class: 'section' },
+    el('div', { class: 'section-header' },
+      el('h3', { class: 'section-title' }, title),
+    ),
+  );
+
+  if (!rows || rows.length === 0) {
+    section.appendChild(
+      el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, emptyText))
+    );
+    return section;
+  }
+
+  section.appendChild(
+    el('div', { class: 'table-wrap' },
+      el('table', {},
+        el('thead', {},
+          el('tr', {}, ...headers.map((h, i) => {
+            const isNum = typeof rows[0]?.[i] === 'object' && rows[0][i]?.numeric;
+            return el('th', { class: isNum ? 'numeric' : '' }, h);
+          }))
+        ),
+        el('tbody', {},
+          ...rows.map((row) => el('tr', {},
+            ...row.map((cell) => {
+              if (cell && typeof cell === 'object') {
+                return el('td', { class: cell.numeric ? 'numeric' : '' }, cell.text);
+              }
+              return el('td', {}, cell ?? '—');
+            })
+          ))
+        )
+      )
+    )
+  );
+  return section;
 }
 
 export async function render(element, params) {
