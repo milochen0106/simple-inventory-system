@@ -336,9 +336,10 @@ function normalizePaid(value) {
 /**
  * 把單頭成本條件與明細正規化成固定順序的 JSON 字串，用來比對
  * 「這次更新有沒有動到成本」；keys 固定、明細依原順序，不比物件 key 順序。
+ *
+ * 日期不影響移動平均成本，不列入成本 shape。
  */
 function purchaseCostShape({
-  date,
   exchange_rate: exchangeRate,
   tax_rate: taxRate,
   tax_in_cost: taxInCost,
@@ -347,7 +348,6 @@ function purchaseCostShape({
   items,
 }) {
   return JSON.stringify({
-    date,
     exchange_rate: exchangeRate,
     tax_rate: taxRate,
     tax_in_cost: taxInCost,
@@ -365,13 +365,10 @@ function purchaseCostShape({
 }
 
 /**
- * 批次是否還能修改成本。只要任一 batch 的 qty_remaining < qty_in，
- * 代表貨已被銷貨單吃掉，成本不可再變動（spec §7.3）。
+ * 斷言進貨單可做成本回沖（刪除或成本影響編輯）。
  *
- * 這裡刻意先自己擋，而不是讓 sale_allocations 的 ON DELETE RESTRICT
- * 丟出原文的 SQLite 外鍵錯誤，使用者才看得到繁中說明。
- *
- * Task 8 的月結鎖定檢查之後會加在這個函式裡。
+ * 逐受影響商品檢查：current_stock_qty + QTY_EPSILON < qty_to_reverse 時
+ * 代表庫存已被銷出不足以回沖，拋 CONFLICT；不做部分寫入。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -382,39 +379,125 @@ export function assertPurchaseMutable(db, id) {
     throw new AppError(`找不到進貨單（id：${id}）`, 'NOT_FOUND', { id });
   }
 
-  const lots = db.prepare(
-    `select l.qty_in, l.qty_remaining
-       from stock_lots l
-       join purchase_items pi on pi.id = l.purchase_item_id
-      where pi.purchase_id = ?`,
+  const items = db.prepare(
+    `select pi.product_id, pi.qty, p.name as product_name, p.stock_qty
+       from purchase_items pi
+       join products p on p.id = pi.product_id
+      where pi.purchase_id = ?
+      order by pi.id`,
   ).all(id);
 
-  let soldQty = 0;
-  for (const lot of lots) {
-    const qtyIn = Number(lot.qty_in);
-    const qtyRemaining = Number(lot.qty_remaining);
-    if (qtyRemaining < qtyIn) soldQty += qtyIn - qtyRemaining;
+  const neededByProduct = new Map();
+  for (const item of items) {
+    const prev = neededByProduct.get(item.product_id);
+    const qty = Number(item.qty);
+    if (prev) prev.qty += qty;
+    else {
+      neededByProduct.set(item.product_id, {
+        name: item.product_name,
+        qty,
+        stock_qty: Number(item.stock_qty),
+      });
+    }
   }
 
-  if (soldQty > 0) {
-    throw new AppError(
-      `此進貨批次的貨已售出 ${fmtQty(soldQty)} 個，無法修改成本。如需更正，請先處理相關銷貨單`,
-      'CONFLICT',
-      { id, sold_qty: soldQty },
-    );
+  for (const [productId, info] of neededByProduct) {
+    if (info.stock_qty + QTY_EPSILON < info.qty) {
+      throw new AppError(
+        `商品「${info.name}」目前庫存不足以回沖此進貨單（需 ${fmtQty(info.qty)} 個，目前 ${fmtQty(info.stock_qty)} 個），請先處理相關銷貨單`,
+        'CONFLICT',
+        {
+          id,
+          product_id: productId,
+          required_qty: info.qty,
+          stock_qty: info.stock_qty,
+        },
+      );
+    }
+  }
+}
+
+/**
+ * 依原始明細反向順序回沖進貨對商品庫存/平均成本的影響。
+ *
+ * remain_qty = current_qty - in_qty
+ * remain_qty <= QTY_EPSILON => stock 0, avg 0
+ * else remain_avg = roundHalfUp((current_qty*current_avg - in_qty*in_cost) / remain_qty)
+ *
+ * remain_avg < 0 或非有限數 => CONFLICT 回滾。
+ */
+function reversePurchaseStock(db, purchaseId) {
+  const items = db.prepare(
+    `select pi.product_id, pi.qty, pi.landed_unit_cost_twd
+       from purchase_items pi
+      where pi.purchase_id = ?
+      order by pi.id`,
+  ).all(purchaseId);
+
+  const getStock = db.prepare(
+    'select stock_qty, avg_cost_twd from products where id = ?',
+  );
+  const updateStock = db.prepare(
+    'update products set stock_qty = ?, avg_cost_twd = ?, updated_at = ? where id = ?',
+  );
+  const getProductName = db.prepare('select name from products where id = ?');
+
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    const current = getStock.get(item.product_id);
+    const currentQty = Number(current.stock_qty);
+    const currentAvg = Number(current.avg_cost_twd);
+    const inQty = Number(item.qty);
+    const inCost = Number(item.landed_unit_cost_twd);
+
+    if (currentQty + QTY_EPSILON < inQty) {
+      const product = getProductName.get(item.product_id);
+      throw new AppError(
+        `商品「${product.name}」目前庫存不足以回沖此進貨單（需 ${fmtQty(inQty)} 個，目前 ${fmtQty(currentQty)} 個），請先處理相關銷貨單`,
+        'CONFLICT',
+        {
+          purchase_id: purchaseId,
+          product_id: item.product_id,
+          required_qty: inQty,
+          stock_qty: currentQty,
+        },
+      );
+    }
+
+    const remainQty = currentQty - inQty;
+    let finalQty = remainQty;
+    let remainAvg = 0;
+    if (remainQty <= QTY_EPSILON) {
+      finalQty = 0;
+      remainAvg = 0;
+    } else {
+      remainAvg = roundHalfUp((currentQty * currentAvg - inQty * inCost) / remainQty);
+      if (!Number.isFinite(remainAvg) || remainAvg < 0) {
+        const product = getProductName.get(item.product_id);
+        throw new AppError(
+          `回沖商品「${product.name}」的移動平均成本異常，已回滾此操作`,
+          'CONFLICT',
+          {
+            purchase_id: purchaseId,
+            product_id: item.product_id,
+            remain_qty: remainQty,
+            remain_avg: remainAvg,
+          },
+        );
+      }
+    }
+
+    updateStock.run(finalQty, remainAvg, nowIso(), item.product_id);
   }
 }
 
 /**
  * 編輯進貨單（部分更新：未提供的欄位沿用原值）。
  *
- * note / paid / paid_at / supplier_id 永遠可改；成本相關欄位
- * （items、date、exchange_rate、tax_rate、tax_in_cost、customs_duty_twd、
- * freight_twd）只在所有批次都還沒售出時可改。
- *
- * 成本有變時：先 assertPurchaseMutable → 刪舊 purchase_items（CASCADE 帶走
- * stock_lots）→ 依新內容重建 → 更新單頭。因為成本一旦被銷貨吃過就擋下，
- * 這裡不需要、也不會碰 sale_allocations。
+ * note / paid / paid_at / supplier_id / date 等非成本欄位可直接更新；
+ * 成本影響欄位（items、exchange_rate、tax_rate、tax_in_cost、
+ * customs_duty_twd、freight_twd）變動時，需先確認每個受影響商品庫存足以回沖，
+ * 再反向回沖舊明細、重建新明細並套用移動平均。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -469,7 +552,6 @@ export function updatePurchase(db, id, payload = {}) {
     }
 
     const nextCostShape = purchaseCostShape({
-      date,
       exchange_rate: exchangeRate,
       tax_rate: taxRate,
       tax_in_cost: taxInCost,
@@ -478,7 +560,6 @@ export function updatePurchase(db, id, payload = {}) {
       items,
     });
     const currentCostShape = purchaseCostShape({
-      date: header.date,
       exchange_rate: header.exchange_rate,
       tax_rate: header.tax_rate,
       tax_in_cost: header.tax_in_cost,
@@ -536,19 +617,19 @@ export function updatePurchase(db, id, payload = {}) {
     );
 
     if (costChanged) {
-      // purchase_items 的 CASCADE 會一起刪掉 stock_lots；此處不可能有
-      // sale_allocations 指向這些批次（有的話 assertPurchaseMutable 已擋下）。
+      // 成本影響：先回沖舊明細對移動平均庫存的影響，再重建明細並套用新成本。
+      reversePurchaseStock(db, id);
       db.prepare('delete from purchase_items where purchase_id = ?').run(id);
-      insertItemsAndLots(db, id, date, items, totals.shares, exchangeRate);
+      insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
     }
   });
 }
 
 /**
- * 刪除進貨單。批次已被售出時拒絕（成本已寫進銷貨紀錄，不能消失）。
+ * 刪除進貨單。庫存不足以回沖時拒絕（成本已反映在後續銷貨，不能直接消失）。
  *
- * 刪除前先把整份單據（單頭 + 明細含批次）寫進 audit_log 的 before，
- * 之後才刪 purchases，由 CASCADE 帶走 purchase_items 與 stock_lots。
+ * 刪除前先回沖移動平均庫存，再把整份單據（單頭 + 明細）寫進 audit_log，
+ * 最後刪 purchases，由 CASCADE 帶走 purchase_items。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -561,6 +642,7 @@ export function deletePurchase(db, id) {
     assertPeriodUnlocked(db, 'supplier', before.header.supplier_id, before.header.date);
 
     assertPurchaseMutable(db, id);
+    reversePurchaseStock(db, id);
 
     writeAudit(db, {
       action: 'delete',

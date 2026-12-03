@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
-import { createProduct } from '../src/repo/products.mjs';
+import { createProduct, getProduct } from '../src/repo/products.mjs';
 import { createParty } from '../src/repo/parties.mjs';
 import {
   createPurchase,
@@ -37,77 +37,8 @@ function basePayload(supplierId, items, overrides = {}) {
   };
 }
 
-/**
- * 基準進貨單：500 個 × 120.00 元/100 個 = 60000 分，
- * 貨款 60000 × 4.35 = 261000，運費 15000 → 總成本 276000、
- * 每個成本 552 分（整除，方便斷言）。
- */
-function createBasePurchase(db, supplierId, productId) {
-  return createPurchase(db, basePayload(
-    supplierId,
-    [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 }],
-    { freight_twd: 15000 },
-  ));
-}
-
 function count(db, table) {
   return Number(db.prepare(`select count(*) as c from ${table}`).get().c);
-}
-
-function getLotId(db, purchaseId) {
-  return db.prepare(
-    `select l.id
-       from stock_lots l
-       join purchase_items pi on pi.id = l.purchase_item_id
-      where pi.purchase_id = ?
-      order by l.id
-      limit 1`,
-  ).get(purchaseId).id;
-}
-
-/**
- * 直接以 SQL 模擬「已售出」：Task 6 尚未實作，這裡手動建立銷貨單、
- * 明細與批次分配，並扣減 qty_remaining。
- */
-function seedSale(db, { customerId, productId, lotId, qty, unitCostTwd }) {
-  const saleId = Number(db.prepare(
-    `insert into sales
-       (doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd, cost_twd)
-     values (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    'S-20261203-01',
-    customerId,
-    '2026-12-03',
-    0.05,
-    qty * 1000,
-    qty * 50,
-    qty * 1050,
-    qty * unitCostTwd,
-  ).lastInsertRowid);
-
-  const saleItemId = Number(db.prepare(
-    `insert into sale_items
-       (sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd)
-     values (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    saleId,
-    productId,
-    qty,
-    'pcs',
-    1000,
-    qty * 1000,
-    qty * unitCostTwd,
-  ).lastInsertRowid);
-
-  db.prepare(
-    `insert into sale_allocations (sale_item_id, lot_id, qty, unit_cost_twd)
-     values (?, ?, ?, ?)`,
-  ).run(saleItemId, lotId, qty, unitCostTwd);
-
-  db.prepare('update stock_lots set qty_remaining = qty_remaining - ? where id = ?')
-    .run(qty, lotId);
-
-  return { saleId, saleItemId };
 }
 
 function captureError(fn) {
@@ -119,200 +50,234 @@ function captureError(fn) {
   assert.fail('預期要拋出錯誤，但沒有');
 }
 
-test('can edit note and paid after the batch has been partially sold', () => {
-  const { db, supplierId, customerId, productId } = setup();
-  const created = createBasePurchase(db, supplierId, productId);
-  const lotId = getLotId(db, created.id);
-  seedSale(db, { customerId, productId, lotId, qty: 120, unitCostTwd: 552 });
-
-  updatePurchase(db, created.id, { note: '客戶反映包裝破損，備註更正', paid: 1 });
-
-  const { header, items } = getPurchase(db, created.id);
-  assert.equal(header.note, '客戶反映包裝破損，備註更正');
-  assert.equal(header.paid, 1);
-  assert.equal(typeof header.paid_at, 'string');
-  assert.ok(header.paid_at.length > 0);
-
-  // 成本欄位與批次完全沒被動到。
-  assert.equal(header.exchange_rate, 4.35);
-  assert.equal(header.freight_twd, 15000);
-  assert.equal(header.total_cost_twd, 276000);
-  assert.equal(items[0].qty, 500);
-  assert.equal(items[0].landed_unit_cost_twd, 552);
-  assert.equal(items[0].lot.qty_remaining, 380);
-  assert.equal(items[0].lot.unit_cost_twd, 552);
-
-  // 付款狀態可以復原，paid_at 一併清空。
-  updatePurchase(db, created.id, { paid: 0 });
-  const after = getPurchase(db, created.id);
-  assert.equal(after.header.paid, 0);
-  assert.equal(after.header.paid_at, null);
-  assert.equal(after.header.note, '客戶反映包裝破損，備註更正');
-});
-
-test('rejects changing items once the batch is partially sold, message names the sold qty', () => {
-  const { db, supplierId, customerId, productId } = setup();
-  const created = createBasePurchase(db, supplierId, productId);
-  const lotId = getLotId(db, created.id);
-  seedSale(db, { customerId, productId, lotId, qty: 120, unitCostTwd: 552 });
-
-  const err = captureError(() => updatePurchase(db, created.id, {
-    items: [{ product_id: productId, qty: 600, price_unit: '100pcs', unit_price_cny: 12000 }],
-  }));
-
-  assert.match(err.message, /已售出 120 個/);
-  assert.match(err.message, /無法修改成本/);
-  assert.equal(err.code, 'CONFLICT');
-
-  // 其他成本欄位同樣被擋。
-  const rateErr = captureError(() => updatePurchase(db, created.id, { exchange_rate: 4.5 }));
-  assert.match(rateErr.message, /已售出 120 個/);
-  assert.equal(rateErr.code, 'CONFLICT');
-
-  const dateErr = captureError(() => updatePurchase(db, created.id, { date: '2026-12-05' }));
-  assert.equal(dateErr.code, 'CONFLICT');
-
-  // 原單與批次完全沒被動到。
-  const { header, items } = getPurchase(db, created.id);
-  assert.equal(header.exchange_rate, 4.35);
-  assert.equal(header.date, '2026-12-03');
-  assert.equal(header.total_cost_twd, 276000);
-  assert.equal(items[0].qty, 500);
-  assert.equal(items[0].lot.qty_remaining, 380);
-  assert.equal(items[0].lot.unit_cost_twd, 552);
-});
-
-test('allows full edit while nothing has been sold and recomputes lot cost', () => {
+test('delete purchase with unsold stock restores previous stock/avg', () => {
   const { db, supplierId, productId } = setup();
-  const created = createBasePurchase(db, supplierId, productId);
-  const oldLotId = getLotId(db, created.id);
 
-  updatePurchase(db, created.id, {
-    date: '2026-12-10',
-    freight_twd: 30000,
-    items: [{ product_id: productId, qty: 600, price_unit: '100pcs', unit_price_cny: 12000 }],
-  });
-
-  // 72000 × 4.35 = 313200；313200 + 30000 = 343200；343200 / 600 = 572。
-  const { header, items } = getPurchase(db, created.id);
-  assert.equal(header.doc_no, 'P-20261203-01');
-  assert.equal(header.date, '2026-12-10');
-  assert.equal(header.subtotal_cny, 72000);
-  assert.equal(header.tax_cny, 0);
-  assert.equal(header.total_cny, 72000);
-  assert.equal(header.freight_twd, 30000);
-  assert.equal(header.total_cost_twd, 343200);
-  assert.equal(header.paid, 0);
-
-  assert.equal(items.length, 1);
-  assert.equal(items[0].qty, 600);
-  assert.equal(items[0].amount_cny, 72000);
-  assert.equal(items[0].landed_unit_cost_twd, 572);
-  assert.equal(items[0].lot.qty_in, 600);
-  assert.equal(items[0].lot.qty_remaining, 600);
-  assert.equal(items[0].lot.unit_cost_twd, 572);
-
-  // 舊批次被刪、新批次重新建立並帶新進貨日。
-  const newLotId = getLotId(db, created.id);
-  assert.notEqual(newLotId, oldLotId);
-  assert.equal(
-    db.prepare('select received_date as d from stock_lots where id = ?').get(newLotId).d,
-    '2026-12-10',
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1, date: '2026-12-01' },
+    ),
   );
-  assert.equal(count(db, 'stock_lots'), 1);
+  const p2 = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
+      { exchange_rate: 1, date: '2026-12-02' },
+    ),
+  );
+
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 20, avg_cost_twd: 11000 },
+  );
+
+  deletePurchase(db, p2.id);
+
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 10, avg_cost_twd: 10000 },
+  );
+  assert.equal(count(db, 'purchases'), 1);
   assert.equal(count(db, 'purchase_items'), 1);
-});
-
-test('delete removes purchase, items and lots when unsold', () => {
-  const { db, supplierId, productId } = setup();
-  const created = createBasePurchase(db, supplierId, productId);
-
-  deletePurchase(db, created.id);
-
-  assert.equal(count(db, 'purchases'), 0);
-  assert.equal(count(db, 'purchase_items'), 0);
-  assert.equal(count(db, 'stock_lots'), 0);
 
   const audit = db.prepare(
-    `select record_id, before_json, after_json, table_name
-       from audit_log
-      where action = 'delete'`,
+    "select record_id, before_json, after_json, action, table_name from audit_log where action = 'delete'",
   ).all();
   assert.equal(audit.length, 1);
   assert.equal(audit[0].table_name, 'purchases');
-  assert.equal(audit[0].record_id, created.id);
+  assert.equal(audit[0].record_id, p2.id);
   assert.equal(audit[0].after_json, null);
-
   const before = JSON.parse(audit[0].before_json);
-  assert.equal(before.header.doc_no, 'P-20261203-01');
-  assert.equal(before.header.total_cost_twd, 276000);
+  assert.equal(before.header.id, p2.id);
   assert.equal(before.items.length, 1);
-  assert.equal(before.items[0].qty, 500);
-  assert.equal(before.items[0].lot.unit_cost_twd, 552);
-
-  assert.throws(() => getPurchase(db, created.id), /找不到進貨單/);
+  assert.equal(before.items[0].qty, 10);
 });
 
-test('delete is refused when the batch is partially sold', () => {
-  const { db, supplierId, customerId, productId } = setup();
-  const created = createBasePurchase(db, supplierId, productId);
-  const lotId = getLotId(db, created.id);
-  seedSale(db, { customerId, productId, lotId, qty: 120, unitCostTwd: 552 });
+test('delete blocked when stock already sold below required qty', () => {
+  const { db, supplierId, productId } = setup();
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1 },
+    ),
+  );
+
+  // Simulate sold 6 units: only 4 remain, cannot reverse 10.
+  db.prepare('update products set stock_qty = 4 where id = ?').run(productId);
 
   const err = captureError(() => deletePurchase(db, created.id));
-  assert.match(err.message, /已售出 120 個/);
   assert.equal(err.code, 'CONFLICT');
+  assert.match(err.message, /庫存不足|無法/);
 
-  // 匯出的守門函式本身也要擋。
-  const guardErr = captureError(() => assertPurchaseMutable(db, created.id));
-  assert.match(guardErr.message, /已售出 120 個/);
-  assert.equal(guardErr.code, 'CONFLICT');
-
+  // No partial write.
   assert.equal(count(db, 'purchases'), 1);
   assert.equal(count(db, 'purchase_items'), 1);
-  assert.equal(count(db, 'stock_lots'), 1);
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 4, avg_cost_twd: 10000 },
+  );
   assert.equal(
     Number(db.prepare("select count(*) as c from audit_log where action = 'delete'").get().c),
     0,
   );
 });
 
-test('editing a purchase does not change existing sale allocations', () => {
-  const { db, supplierId, customerId, productId } = setup();
-  const created = createBasePurchase(db, supplierId, productId);
-  const lotId = getLotId(db, created.id);
-  const { saleItemId } = seedSale(db, {
-    customerId, productId, lotId, qty: 120, unitCostTwd: 552,
+test('edit cost-affecting fields recalculates avg correctly', () => {
+  const { db, supplierId, productId } = setup();
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1, date: '2026-12-01' },
+    ),
+  );
+  const p2 = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
+      { exchange_rate: 1, date: '2026-12-02' },
+    ),
+  );
+  assert.equal(getProduct(db, productId).avg_cost_twd, 11000);
+
+  // Change second purchase from 10@12000 to 10@14000. New avg should be 12000.
+  updatePurchase(db, p2.id, {
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 14000 }],
   });
 
-  const readAllocations = () => db.prepare(
-    `select id, sale_item_id, lot_id, qty, unit_cost_twd
-       from sale_allocations
-      order by id`,
-  ).all();
+  const product = getProduct(db, productId);
+  assert.equal(product.stock_qty, 20);
+  assert.equal(product.avg_cost_twd, 12000);
 
-  const before = readAllocations();
-  assert.equal(before.length, 1);
+  const { header, items } = getPurchase(db, p2.id);
+  assert.equal(header.total_cost_twd, 140000);
+  assert.equal(items[0].landed_unit_cost_twd, 14000);
+});
 
-  updatePurchase(db, created.id, { note: '只改備註' });
-  assert.deepEqual(readAllocations(), before);
-
-  captureError(() => updatePurchase(db, created.id, {
-    items: [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 13000 }],
-  }));
-  assert.deepEqual(readAllocations(), before);
-
-  const saleItem = db.prepare(
-    'select amount_twd, cost_twd from sale_items where id = ?',
-  ).get(saleItemId);
-  assert.equal(saleItem.amount_twd, 120000);
-  assert.equal(saleItem.cost_twd, 66240);
-
-  const lot = db.prepare(
-    'select qty_in, qty_remaining, unit_cost_twd from stock_lots where id = ?',
-  ).get(lotId);
-  assert.deepEqual(
-    { qty_in: lot.qty_in, qty_remaining: lot.qty_remaining, unit_cost_twd: lot.unit_cost_twd },
-    { qty_in: 500, qty_remaining: 380, unit_cost_twd: 552 },
+test('edit non-cost fields allowed even when stock low', () => {
+  const { db, supplierId, productId } = setup();
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1 },
+    ),
   );
+
+  // Simulate all sold.
+  db.prepare('update products set stock_qty = 0 where id = ?').run(productId);
+
+  updatePurchase(db, created.id, { note: '備註更新', paid: 1 });
+
+  const { header } = getPurchase(db, created.id);
+  assert.equal(header.note, '備註更新');
+  assert.equal(header.paid, 1);
+  assert.equal(typeof header.paid_at, 'string');
+  assert.ok(header.paid_at.length > 0);
+
+  // Cost/stock untouched.
+  assert.equal(header.total_cost_twd, 100000);
+  const product = getProduct(db, productId);
+  assert.equal(product.stock_qty, 0);
+  assert.equal(product.avg_cost_twd, 10000);
+
+  // Can toggle paid back.
+  updatePurchase(db, created.id, { paid: 0 });
+  const after = getPurchase(db, created.id);
+  assert.equal(after.header.paid, 0);
+  assert.equal(after.header.paid_at, null);
+  assert.equal(after.header.note, '備註更新');
+});
+
+test('same-product multi-line reversal in reverse order', () => {
+  const { db, supplierId, productId } = setup();
+  // Seed base stock: 1@10
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 10 }],
+      { exchange_rate: 1, date: '2026-12-01' },
+    ),
+  );
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 1, avg_cost_twd: 10 },
+  );
+
+  // Purchase with 2 lines same product in order: L1=+1@20, L2=+1@11
+  // After L1: qty 2, avg roundHalfUp((10+20)/2)=15
+  // After L2: qty 3, avg roundHalfUp((30+11)/3)=14
+  const p2 = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 20 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 11 },
+      ],
+      { exchange_rate: 1, date: '2026-12-02' },
+    ),
+  );
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 3, avg_cost_twd: 14 },
+  );
+
+  // Delete p2: must reverse in reverse order (L2 then L1)
+  // L2: remain 2, avg roundHalfUp((42-11)/2)=16
+  // L1: remain 1, avg roundHalfUp((32-20)/1)=12
+  deletePurchase(db, p2.id);
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 1, avg_cost_twd: 12 },
+  );
+});
+
+test('cost-affecting edit blocked when stock already sold below required qty', () => {
+  const { db, supplierId, productId } = setup();
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1 },
+    ),
+  );
+  db.prepare('update products set stock_qty = 3 where id = ?').run(productId);
+
+  const err = captureError(() => updatePurchase(db, created.id, {
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 9000 }],
+  }));
+  assert.equal(err.code, 'CONFLICT');
+
+  const { header } = getPurchase(db, created.id);
+  assert.equal(header.total_cost_twd, 100000);
+  assert.equal(getProduct(db, productId).stock_qty, 3);
+});
+
+test('assertPurchaseMutable rejects when stock insufficient for reversal', () => {
+  const { db, supplierId, productId } = setup();
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      { exchange_rate: 1 },
+    ),
+  );
+  db.prepare('update products set stock_qty = 2 where id = ?').run(productId);
+
+  const err = captureError(() => assertPurchaseMutable(db, created.id));
+  assert.equal(err.code, 'CONFLICT');
+  assert.match(err.message, /庫存不足|無法/);
 });
