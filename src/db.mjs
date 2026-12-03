@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -63,6 +63,14 @@ export function migrate(db) {
   if (current > SCHEMA_VERSION) {
     throw new AppError(
       `資料庫結構版本（${current}）比本程式支援的版本（${SCHEMA_VERSION}）新，請更新程式後再開啟。`,
+      'CONFLICT',
+      { current, supported: SCHEMA_VERSION },
+    );
+  }
+
+  if (current > 0 && current < SCHEMA_VERSION) {
+    throw new AppError(
+      `資料庫結構版本（${current}）與本程式版本（${SCHEMA_VERSION}）不相容，且 v1.2.0 採用新資料結構。請備份後刪除舊資料庫檔案（data/inventory.db*）重新建立，不會自動刪除您的資料。`,
       'CONFLICT',
       { current, supported: SCHEMA_VERSION },
     );
@@ -148,7 +156,7 @@ function parseDate(date) {
 }
 
 /**
- * 取得下一個單號，例：P-20261203-01、S-20261203-01。
+ * 取得下一個單號，例：P20261203-001、S20261203-001。
  *
  * 遞增與取值在同一個 statement（INSERT … ON CONFLICT … RETURNING）完成，
  * 再由 tx() 包住，確保併發下不會拿到重複序號。
@@ -183,7 +191,7 @@ export function nextDocNo(db, kind, date) {
     return Number(row.last_no);
   });
 
-  return `${prefix}-${ymd}-${String(lastNo).padStart(2, '0')}`;
+  return `${prefix}${ymd}-${String(lastNo).padStart(3, '0')}`;
 }
 
 /**

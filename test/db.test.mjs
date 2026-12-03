@@ -9,9 +9,25 @@ test('migrate creates all tables and is idempotent', () => {
     "select name from sqlite_master where type='table' order by name"
   ).all().map(r => r.name);
   for (const t of ['products','suppliers','customers','purchases','purchase_items',
-                   'stock_lots','sales','sale_items','sale_allocations',
+                   'sales','sale_items',
                    'statements','settings','doc_sequences','audit_log']) {
     assert.ok(names.includes(t), `missing table ${t}`);
+  }
+  for (const removed of ['stock_lots', 'sale_allocations']) {
+    assert.ok(!names.includes(removed), `unexpected table ${removed}`);
+  }
+
+  const productCols = db.prepare("PRAGMA table_info(products)").all().map(r => r.name);
+  assert.ok(productCols.includes('stock_qty'), 'missing products.stock_qty');
+  assert.ok(productCols.includes('avg_cost_twd'), 'missing products.avg_cost_twd');
+
+  const supplierCols = db.prepare("PRAGMA table_info(suppliers)").all().map(r => r.name);
+  for (const col of ['mobile', 'fax', 'address']) {
+    assert.ok(supplierCols.includes(col), `missing suppliers.${col}`);
+  }
+  const customerCols = db.prepare("PRAGMA table_info(customers)").all().map(r => r.name);
+  for (const col of ['mobile', 'fax', 'address']) {
+    assert.ok(customerCols.includes(col), `missing customers.${col}`);
   }
 });
 
@@ -24,10 +40,10 @@ test('foreign keys are enforced', () => {
 
 test('nextDocNo increments per day and resets on new day', () => {
   const db = openDb();
-  assert.equal(nextDocNo(db, 'purchase', '2026-12-03'), 'P-20261203-01');
-  assert.equal(nextDocNo(db, 'purchase', '2026-12-03'), 'P-20261203-02');
-  assert.equal(nextDocNo(db, 'purchase', '2026-12-04'), 'P-20261204-01');
-  assert.equal(nextDocNo(db, 'sale', '2026-12-03'), 'S-20261203-01');
+  assert.equal(nextDocNo(db, 'purchase', '2026-12-03'), 'P20261203-001');
+  assert.equal(nextDocNo(db, 'purchase', '2026-12-03'), 'P20261203-002');
+  assert.equal(nextDocNo(db, 'purchase', '2026-12-04'), 'P20261204-001');
+  assert.equal(nextDocNo(db, 'sale', '2026-12-03'), 'S20261203-001');
 });
 
 test('tx rolls back on throw', () => {
@@ -46,4 +62,15 @@ test('writeAudit stores before/after as JSON and accepts null', () => {
   assert.equal(row.record_id, 7);
   assert.deepEqual(JSON.parse(row.before_json), { total: 100 });
   assert.equal(row.after_json, null);
+});
+
+test('rejects incompatible old database version', () => {
+  const db = openDb();
+  // Simulate an old v1 database
+  db.exec('PRAGMA user_version = 1');
+  assert.throws(() => migrate(db), (err) => {
+    assert.equal(err.code, 'CONFLICT');
+    assert.match(err.message, /不相容|重建|版本/);
+    return true;
+  });
 });
