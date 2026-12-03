@@ -3,7 +3,7 @@ import { api } from './lib/api.mjs';
 import { el, parseHash, money, mount } from './lib/dom.mjs';
 
 const VIEWS = {
-  dashboard: () => import('./views/dashboard.mjs'),
+  dashboard: () => import('./views/dashboard.js'),
   products: () => import('./views/products.js'),
   purchases: () => import('./views/purchases.js'),
   sales: () => import('./views/sales.js'),

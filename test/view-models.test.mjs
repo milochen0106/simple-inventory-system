@@ -5,6 +5,7 @@ import { buildPurchaseTotals, validatePurchaseForm } from '../public/views/purch
 import { buildSaleTotals, validateSaleForm } from '../public/views/sales.js';
 import { buildPartySummary } from '../public/views/_party.js';
 import { statementUrl, groupRowsForPrint } from '../public/views/statements.js';
+import { buildDashboardCards } from '../public/views/dashboard.js';
 
 test('buildProductRows marks low stock with a warning flag', () => {
   const rows = buildProductRows([{ id: 1, name: 'O-Ring', stock_qty: 80, safety_stock: 100 }]);
@@ -169,4 +170,29 @@ test('groupRowsForPrint on zero rows still yields one page with zero totals', ()
   assert.equal(g.pages[0].rows.length, 0);
   assert.equal(g.pages[0].showTotals, true);
   assert.equal(g.showTotalsOnLast, true);
+});
+
+test('buildDashboardCards labels the period on every period card', () => {
+  const cards = buildDashboardCards({
+    period: { start: '2026-11-26', end: '2026-12-25', label: '2026-12 月結' },
+    purchases: { net: 0, count: 0 },
+    sales: { net: 0, gross: 0, count: 0 },
+    gross_profit: 0,
+    margin: 0,
+    receivable: 0,
+  });
+  assert.equal(cards.length, 4);
+  assert.match(cards[0].title, /11\/26/);
+});
+
+test('buildDashboardCards renders margin 0 without NaN on an empty database', () => {
+  const cards = buildDashboardCards({
+    period: { start: '2026-11-26', end: '2026-12-25', label: '2026-12 月結' },
+    purchases: { net: 0, count: 0 },
+    sales: { net: 0, gross: 0, count: 0 },
+    gross_profit: 0,
+    margin: 0,
+    receivable: 0,
+  });
+  assert.ok(cards.every((c) => !String(c.value).includes('NaN')));
 });
