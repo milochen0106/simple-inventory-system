@@ -156,12 +156,14 @@ CREATE TABLE IF NOT EXISTS statements (
   period_start TEXT    NOT NULL,
   period_end   TEXT    NOT NULL,
   label        TEXT    NOT NULL,                                    -- 例：2026-12 月結
+  doc_no       TEXT,                                                 -- ST-YYYYMM-C-NN / ST-YYYYMM-S-NN
   status       TEXT    NOT NULL DEFAULT 'draft'
                        CHECK (status IN ('draft', 'issued', 'paid')),
   issued_at    TEXT,
   paid_at      TEXT,
   note         TEXT,
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at   TEXT,
   CHECK (period_end >= period_start)
 );
 

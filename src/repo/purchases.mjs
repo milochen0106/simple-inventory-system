@@ -16,6 +16,7 @@ import {
 } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
+import { assertPeriodUnlocked } from './statements.mjs';
 
 const PRICE_UNITS = new Set(['pcs', '100pcs']);
 
@@ -266,6 +267,10 @@ export function createPurchase(db, payload = {}) {
     const date = normalizeDate(data.date);
 
     const supplier = getParty(db, 'supplier', data.supplier_id);
+
+    // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
+    assertPeriodUnlocked(db, 'supplier', supplier.id, date);
+
     const totals = computeTotals(items, {
       exchange_rate: exchangeRate,
       tax_rate: taxRate,
@@ -449,6 +454,14 @@ export function updatePurchase(db, id, payload = {}) {
     const supplier = getParty(db, 'supplier', merged.supplier_id);
     const paid = normalizePaid(merged.paid);
 
+    // Task 8：期間鎖定（舊日期永遠檢查；新日期或供應商變動時再檢查一次）。
+    assertPeriodUnlocked(db, 'supplier', header.supplier_id, header.date);
+    if (
+      merged.supplier_id !== header.supplier_id || date !== header.date
+    ) {
+      assertPeriodUnlocked(db, 'supplier', merged.supplier_id, date);
+    }
+
     const nextCostShape = purchaseCostShape({
       date,
       exchange_rate: exchangeRate,
@@ -537,6 +550,10 @@ export function updatePurchase(db, id, payload = {}) {
 export function deletePurchase(db, id) {
   return tx(db, () => {
     const before = getPurchase(db, id);
+
+    // Task 8：期間鎖定（刪除時檢查單據所在日期）。
+    assertPeriodUnlocked(db, 'supplier', before.header.supplier_id, before.header.date);
+
     assertPurchaseMutable(db, id);
 
     writeAudit(db, {

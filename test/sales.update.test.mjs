@@ -10,6 +10,7 @@ import {
   getSale,
   updateSale,
 } from '../src/repo/sales.mjs';
+import { createStatement, setStatementStatus } from '../src/repo/statements.mjs';
 
 function setup() {
   const db = openDb();
@@ -306,3 +307,31 @@ test('editing and deleting an unknown sale reports NOT_FOUND', () => {
   assert.equal(count(db, 'sales'), 0);
   assert.equal(count(db, 'sale_items'), 0);
 });
+
+
+test('editing a sale whose period is locked by an issued statement is refused', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  twoLots(db, supplierId, productId);
+
+  const created = createSale(db, salePayload(customerId, [line(productId, 120)]));
+
+  const stmtId = createStatement(db, {
+    type: 'customer',
+    party_id: customerId,
+    period_start: '2026-11-26',
+    period_end: '2026-12-25',
+    label: '2026-12 月結',
+  });
+  setStatementStatus(db, stmtId, 'issued');
+
+  const err = captureError(() => updateSale(db, created.id, {
+    note: '嘗試修改鎖定期間內的單',
+  }));
+  assert.equal(err.code, 'LOCKED');
+  assert.match(err.message, /已被帳單.*鎖定/);
+  assert.match(err.message, /請先作廢該帳單/);
+
+  const after = getSale(db, created.id);
+  assert.equal(after.header.note, null);
+});
+

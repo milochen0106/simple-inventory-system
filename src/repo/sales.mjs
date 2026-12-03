@@ -17,6 +17,7 @@ import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { lineAmount, roundHalfUp, taxOf } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
+import { assertPeriodUnlocked } from './statements.mjs';
 
 const PRICE_UNITS = new Set(['pcs', '100pcs']);
 
@@ -375,6 +376,9 @@ export function createSale(db, payload = {}) {
     const date = normalizeDate(data.date);
     const customer = getParty(db, 'customer', data.customer_id);
 
+    // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
+    assertPeriodUnlocked(db, 'customer', customer.id, date);
+
     assertStockAvailable(db, items, products);
 
     const subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
@@ -444,6 +448,14 @@ export function updateSale(db, id, payload = {}) {
       'customer',
       pickValue(data, 'customer_id', header.customer_id),
     );
+
+    // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
+    // 舊日期永遠要檢查（不改日期也不能編輯已鎖定的單）；新日期不同也要檢查。
+    assertPeriodUnlocked(db, 'customer', header.customer_id, header.date);
+    if (customer.id !== header.customer_id || date !== header.date) {
+      assertPeriodUnlocked(db, 'customer', customer.id, date);
+    }
+
     const paid = normalizePaid(pickValue(data, 'paid', header.paid));
     const note = optionalText(pickValue(data, 'note', header.note));
 
@@ -517,8 +529,10 @@ export function updateSale(db, id, payload = {}) {
  */
 export function deleteSale(db, id) {
   return tx(db, () => {
-    // Task 8 的月結期間鎖定（assertPeriodUnlocked）之後加在這裡。
     const before = getSale(db, id);
+
+    // Task 8：期間鎖定（刪除時檢查單據所在日期）。
+    assertPeriodUnlocked(db, 'customer', before.header.customer_id, before.header.date);
 
     releaseAllocations(db, id);
 
