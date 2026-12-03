@@ -1,15 +1,11 @@
 // 商品主檔 CRUD。
 //
-// 庫存不存欄位，一律由 stock_lots 即時加總，避免「庫存數字和批次對不上」。
-// 金額欄位（成本、售價）不在主檔，商品主檔只存規格與安全庫存。
+// 庫存與移動平均成本存於 products.stock_qty / products.avg_cost_twd，
+// 由進銷貨交易即時維護；商品主檔不提供任意直接改庫存/平均成本的公開 API。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx } from '../db.mjs';
 
 const PRICE_UNITS = new Set(['pcs', '100pcs']);
-
-// 商品目前庫存（個）。無批次時 SUM 為 NULL，coalesce 成 0。
-const STOCK_QTY_SQL =
-  '(select coalesce(sum(qty_remaining), 0) from stock_lots where product_id = p.id)';
 
 function requireName(value) {
   if (typeof value !== 'string' || value.trim() === '') {
@@ -60,7 +56,6 @@ function optionalText(value) {
 
 function productSelect() {
   return `select p.*,
-                 ${STOCK_QTY_SQL} as stock_qty,
                  (select pi.unit_price_cny
                     from purchase_items pi
                     join purchases pch on pch.id = pi.purchase_id
@@ -106,7 +101,7 @@ export function listProducts(db, {
   }
 
   if (low) {
-    where.push(`${STOCK_QTY_SQL} < p.safety_stock`);
+    where.push('p.stock_qty < p.safety_stock');
   }
 
   const sql = `${productSelect()}${where.length ? ` where ${where.join(' and ')}` : ''} order by p.id`;
