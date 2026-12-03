@@ -5,6 +5,34 @@ import {
   lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
 
+/** 建立銷貨列表 API 查詢字串（純函式）。 */
+export function buildSaleListQuery({
+  q = '',
+  from = '',
+  to = '',
+  date = '',
+  customer_id = '',
+  paid = '',
+  sort = '',
+  dir = '',
+} = {}) {
+  const qs = new URLSearchParams();
+  if (q) qs.set('q', q);
+  if (from) qs.set('from', from);
+  if (to) qs.set('to', to);
+  if (date) qs.set('date', date);
+  if (customer_id !== '' && customer_id != null) qs.set('customer_id', String(customer_id));
+  if (paid !== '' && paid != null) qs.set('paid', String(paid));
+  if (sort) qs.set('sort', sort);
+  if (dir) qs.set('dir', dir);
+  return qs.toString();
+}
+
+/** 銷貨列表列的視覺辨識 class。 */
+export function saleRowClass() {
+  return 'row-sale';
+}
+
 /** 由表單資料算出銷貨總金額（稅對單據總額計算）。 */
 export function buildSaleTotals(form) {
   const { tax_rate: taxRate, items = [] } = form;
@@ -70,33 +98,70 @@ export function validateSaleForm(form, stockMap = {}) {
 
 /** 銷貨列表視圖。 */
 export async function renderSales(element, params) {
-  const searchInput = el('input', {
-    type: 'search',
-    class: 'search-input',
-    placeholder: '搜尋單號、客戶或備註…',
-  });
+  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、客戶或備註…', style: { width: '220px' } });
+  const fromInput = el('input', { type: 'date', style: { width: '150px' } });
+  const toInput = el('input', { type: 'date', style: { width: '150px' } });
+  const exactDateInput = el('input', { type: 'date', style: { width: '150px' } });
+  const customerSelect = el('select', { style: { minWidth: '160px' } }, el('option', { value: '' }, '全部客戶'));
+  const statusSelect = el('select', { style: { minWidth: '130px' } },
+    el('option', { value: '' }, '全部狀態'),
+    el('option', { value: '0' }, '未收款'),
+    el('option', { value: '1' }, '已收款'),
+  );
+  const sortSelect = el('select', { style: { minWidth: '170px' } },
+    el('option', { value: 'date:desc' }, '日期 新→舊'),
+    el('option', { value: 'date:asc' }, '日期 舊→新'),
+    el('option', { value: 'doc_no:desc' }, '單號 新→舊'),
+    el('option', { value: 'doc_no:asc' }, '單號 舊→新'),
+    el('option', { value: 'total_twd:desc' }, '金額 高→低'),
+    el('option', { value: 'total_twd:asc' }, '金額 低→高'),
+    el('option', { value: 'updated_at:desc' }, '更新 新→舊'),
+    el('option', { value: 'updated_at:asc' }, '更新 舊→新'),
+  );
+  const clearBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '清除篩選');
 
   const toolbar = el('div', { class: 'toolbar' },
-    el('div', { class: 'toolbar-group' },
-      el('span', { class: 'toolbar-label' }, '搜尋'),
-      searchInput,
-    ),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '搜尋'), searchInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '起日'), fromInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '迄日'), toInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '單日'), exactDateInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '客戶'), customerSelect),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '狀態'), statusSelect),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '排序'), sortSelect),
+    clearBtn,
     el('div', { class: 'toolbar-spacer' }),
-    el('button', {
-      class: 'btn btn-primary',
-      onclick: () => { location.hash = '#/sales/new'; },
-    }, '+ 新增銷貨'),
+    el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/sales/new'; } }, '+ 新增銷貨'),
   );
 
   const tableWrap = el('div', { id: 'sales-table-wrap' });
-
   element.replaceChildren(toolbar, tableWrap);
 
-  let sales = [];
+  async function loadCustomers() {
+    try {
+      const customers = await api.get('/api/customers?includeInactive=true');
+      for (const c of customers) {
+        customerSelect.appendChild(el('option', { value: String(c.id) }, c.name));
+      }
+    } catch {
+      // 篩選器失敗不阻擋主列表
+    }
+  }
 
   async function load() {
+    tableWrap.replaceChildren(el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')));
     try {
-      sales = await api.get('/api/sales');
+      const [sort, dir] = sortSelect.value.split(':');
+      const q = buildSaleListQuery({
+        q: searchInput.value.trim(),
+        from: fromInput.value,
+        to: toInput.value,
+        date: exactDateInput.value,
+        customer_id: customerSelect.value,
+        paid: statusSelect.value,
+        sort,
+        dir,
+      });
+      const sales = await api.get(`/api/sales${q ? `?${q}` : ''}`);
       renderTable(sales);
     } catch (err) {
       tableWrap.replaceChildren(
@@ -109,15 +174,7 @@ export async function renderSales(element, params) {
   }
 
   function renderTable(sales) {
-    let filtered = sales.filter((s) => {
-      const q = searchInput.value.toLowerCase();
-      if (!q) return true;
-      return String(s.doc_no ?? '').toLowerCase().includes(q)
-        || String(s.customer_name ?? '').toLowerCase().includes(q)
-        || String(s.note ?? '').toLowerCase().includes(q);
-    });
-
-    if (filtered.length === 0) {
+    if (sales.length === 0) {
       tableWrap.replaceChildren(
         el('div', { class: 'empty-state' },
           el('div', { class: 'empty-state-title' }, '沒有符合的銷貨紀錄'),
@@ -141,17 +198,20 @@ export async function renderSales(element, params) {
       )
     );
 
-    const bodyRows = filtered.map((s) => el('tr', {},
-      el('td', { class: 'mono', style: { fontSize: '13px' } }, s.doc_no),
-      el('td', {}, s.date),
-      el('td', { style: { fontWeight: '500' } }, s.customer_name),
-      el('td', { class: 'numeric' }, money(s.subtotal_twd)),
-      el('td', { class: 'numeric' }, money(s.tax_twd)),
-      el('td', { class: 'numeric' }, money(s.total_twd)),
-      el('td', { class: 'numeric' }, money(s.cost_twd)),
-      el('td', {}, el('span', { class: s.paid ? 'badge badge-ok' : 'badge badge-warn' }, s.paid ? '已收款' : '未收款')),
+    const bodyRows = sales.map((sRow) => el('tr', { class: saleRowClass() },
+      el('td', { class: 'mono', style: { fontSize: '13px' } }, sRow.doc_no),
+      el('td', {}, sRow.date),
+      el('td', { style: { fontWeight: '500' } }, sRow.customer_name),
+      el('td', { class: 'numeric' }, money(sRow.subtotal_twd)),
+      el('td', { class: 'numeric' }, money(sRow.tax_twd)),
+      el('td', { class: 'numeric' }, money(sRow.total_twd)),
+      el('td', { class: 'numeric' }, money(sRow.cost_twd)),
       el('td', {},
-        el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/sales/${s.id}`; } }, '詳情'),
+        el('span', { class: 'badge badge-sale', style: { marginRight: '6px' } }, '銷貨'),
+        el('span', { class: sRow.paid ? 'badge badge-ok' : 'badge badge-warn' }, sRow.paid ? '已收款' : '未收款'),
+      ),
+      el('td', {},
+        el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/sales/${sRow.id}`; } }, '詳情'),
       )
     ));
 
@@ -162,8 +222,26 @@ export async function renderSales(element, params) {
     );
   }
 
-  searchInput.addEventListener('input', () => renderTable(sales));
+  let searchTimer = null;
+  searchInput.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(load, 150); });
+  fromInput.addEventListener('change', load);
+  toInput.addEventListener('change', load);
+  exactDateInput.addEventListener('change', load);
+  customerSelect.addEventListener('change', load);
+  statusSelect.addEventListener('change', load);
+  sortSelect.addEventListener('change', load);
+  clearBtn.addEventListener('click', () => {
+    searchInput.value = '';
+    fromInput.value = '';
+    toInput.value = '';
+    exactDateInput.value = '';
+    customerSelect.value = '';
+    statusSelect.value = '';
+    sortSelect.value = 'date:desc';
+    load();
+  });
 
+  await loadCustomers();
   await load();
 }
 
@@ -434,7 +512,10 @@ export async function renderSaleForm(element, params) {
     },
   },
     el('div', { class: 'section-header', style: { marginBottom: '20px' } },
-      el('h2', { class: 'section-title' }, isNew ? '新增銷貨單' : '編輯銷貨單'),
+      el('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+        el('h2', { class: 'section-title', style: { margin: 0 } }, isNew ? '新增銷貨單' : '編輯銷貨單'),
+        el('span', { class: 'badge badge-sale' }, '銷貨'),
+      ),
       el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/sales'; } }, '← 返回列表'),
     ),
 

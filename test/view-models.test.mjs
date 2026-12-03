@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildProductRows } from '../public/views/products.js';
-import { buildPurchaseTotals, validatePurchaseForm } from '../public/views/purchases.js';
-import { buildSaleTotals, validateSaleForm } from '../public/views/sales.js';
+import { buildProductRows, buildProductListQuery } from '../public/views/products.js';
+import { buildPurchaseTotals, validatePurchaseForm, buildPurchaseListQuery, purchaseRowClass } from '../public/views/purchases.js';
+import { buildSaleTotals, validateSaleForm, buildSaleListQuery, saleRowClass } from '../public/views/sales.js';
 import { buildPartySummary } from '../public/views/_party.js';
 import { statementUrl, groupRowsForPrint } from '../public/views/statements.js';
 import { buildDashboardCards } from '../public/views/dashboard.js';
@@ -212,4 +212,48 @@ test('all view modules export a render function', async () => {
     const mod = await import(p);
     assert.equal(typeof mod.render, 'function', `${p} must export render()`);
   }
+});
+
+test('buildProductListQuery builds filter query and omits empties', () => {
+  const q = buildProductListQuery({ q: 'oil', material: 'NBR', low: true, includeInactive: true, sort: 'stock_qty', dir: 'desc' });
+  assert.match(q, /q=oil/);
+  assert.match(q, /material=NBR/);
+  assert.match(q, /low=true/);
+  assert.match(q, /includeInactive=true/);
+  assert.match(q, /sort=stock_qty/);
+  assert.match(q, /dir=desc/);
+});
+
+test('buildProductListQuery omits false/empty defaults', () => {
+  const q = buildProductListQuery({ q: '', material: '', low: false, includeInactive: false, sort: '', dir: '' });
+  assert.equal(q, '');
+});
+
+test('buildPurchaseListQuery supports date range exact date status and sort', () => {
+  const q = buildPurchaseListQuery({ q: 'P2026', from: '2026-12-01', to: '2026-12-31', date: '2026-12-03', supplier_id: 2, paid: '0', sort: 'total_cost_twd', dir: 'asc' });
+  assert.match(q, /q=P2026/);
+  assert.match(q, /from=2026-12-01/);
+  assert.match(q, /to=2026-12-31/);
+  assert.match(q, /date=2026-12-03/);
+  assert.match(q, /supplier_id=2/);
+  assert.match(q, /paid=0/);
+  assert.match(q, /sort=total_cost_twd/);
+  assert.match(q, /dir=asc/);
+});
+
+test('buildSaleListQuery supports date range exact date status and sort', () => {
+  const q = buildSaleListQuery({ q: 'S2026', from: '2026-12-01', to: '2026-12-31', date: '2026-12-03', customer_id: 3, paid: '1', sort: 'total_twd', dir: 'desc' });
+  assert.match(q, /q=S2026/);
+  assert.match(q, /from=2026-12-01/);
+  assert.match(q, /to=2026-12-31/);
+  assert.match(q, /date=2026-12-03/);
+  assert.match(q, /customer_id=3/);
+  assert.match(q, /paid=1/);
+  assert.match(q, /sort=total_twd/);
+  assert.match(q, /dir=desc/);
+});
+
+test('purchase and sale row classes provide visual distinction', () => {
+  assert.equal(purchaseRowClass(), 'row-purchase');
+  assert.equal(saleRowClass(), 'row-sale');
 });

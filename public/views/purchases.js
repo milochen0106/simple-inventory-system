@@ -7,6 +7,34 @@ import {
   lineAmount, taxOf, apportion, roundHalfUp, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
 
+/** 建立進貨列表 API 查詢字串（純函式）。 */
+export function buildPurchaseListQuery({
+  q = '',
+  from = '',
+  to = '',
+  date = '',
+  supplier_id = '',
+  paid = '',
+  sort = '',
+  dir = '',
+} = {}) {
+  const qs = new URLSearchParams();
+  if (q) qs.set('q', q);
+  if (from) qs.set('from', from);
+  if (to) qs.set('to', to);
+  if (date) qs.set('date', date);
+  if (supplier_id !== '' && supplier_id != null) qs.set('supplier_id', String(supplier_id));
+  if (paid !== '' && paid != null) qs.set('paid', String(paid));
+  if (sort) qs.set('sort', sort);
+  if (dir) qs.set('dir', dir);
+  return qs.toString();
+}
+
+/** 進貨列表列的視覺辨識 class。 */
+export function purchaseRowClass() {
+  return 'row-purchase';
+}
+
 /** 由表單資料算出進貨總金額與各列成本（純函式，可測）。 */
 export function buildPurchaseTotals(form) {
   const {
@@ -107,33 +135,71 @@ export function validatePurchaseForm(form) {
 
 /** 進貨列表視圖。 */
 export async function renderPurchases(element, params) {
-  const searchInput = el('input', {
-    type: 'search',
-    class: 'search-input',
-    placeholder: '搜尋單號、供應商或備註…',
-  });
+  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、供應商或備註…', style: { width: '220px' } });
+  const fromInput = el('input', { type: 'date', style: { width: '150px' } });
+  const toInput = el('input', { type: 'date', style: { width: '150px' } });
+  const exactDateInput = el('input', { type: 'date', style: { width: '150px' } });
+  const supplierSelect = el('select', { style: { minWidth: '160px' } }, el('option', { value: '' }, '全部供應商'));
+  const statusSelect = el('select', { style: { minWidth: '130px' } },
+    el('option', { value: '' }, '全部狀態'),
+    el('option', { value: '0' }, '未付款'),
+    el('option', { value: '1' }, '已付款'),
+  );
+  const sortSelect = el('select', { style: { minWidth: '170px' } },
+    el('option', { value: 'date:desc' }, '日期 新→舊'),
+    el('option', { value: 'date:asc' }, '日期 舊→新'),
+    el('option', { value: 'doc_no:desc' }, '單號 新→舊'),
+    el('option', { value: 'doc_no:asc' }, '單號 舊→新'),
+    el('option', { value: 'total_cost_twd:desc' }, '金額 高→低'),
+    el('option', { value: 'total_cost_twd:asc' }, '金額 低→高'),
+    el('option', { value: 'updated_at:desc' }, '更新 新→舊'),
+    el('option', { value: 'updated_at:asc' }, '更新 舊→新'),
+  );
+
+  const clearBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '清除篩選');
 
   const toolbar = el('div', { class: 'toolbar' },
-    el('div', { class: 'toolbar-group' },
-      el('span', { class: 'toolbar-label' }, '搜尋'),
-      searchInput,
-    ),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '搜尋'), searchInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '起日'), fromInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '迄日'), toInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '單日'), exactDateInput),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '供應商'), supplierSelect),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '狀態'), statusSelect),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '排序'), sortSelect),
+    clearBtn,
     el('div', { class: 'toolbar-spacer' }),
-    el('button', {
-      class: 'btn btn-primary',
-      onclick: () => { location.hash = '#/purchases/new'; },
-    }, '+ 新增進貨'),
+    el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/purchases/new'; } }, '+ 新增進貨'),
   );
 
   const tableWrap = el('div', { id: 'purchases-table-wrap' });
-
   element.replaceChildren(toolbar, tableWrap);
 
-  let purchases = [];
+  async function loadSuppliers() {
+    try {
+      const suppliers = await api.get('/api/suppliers?includeInactive=true');
+      for (const s of suppliers) {
+        supplierSelect.appendChild(el('option', { value: String(s.id) }, s.name));
+      }
+    } catch {
+      // 篩選器失敗不阻擋主列表
+    }
+  }
 
   async function load() {
+    tableWrap.replaceChildren(el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')));
     try {
-      purchases = await api.get('/api/purchases');
+      const [sort, dir] = sortSelect.value.split(':');
+      const q = buildPurchaseListQuery({
+        q: searchInput.value.trim(),
+        from: fromInput.value,
+        to: toInput.value,
+        date: exactDateInput.value,
+        supplier_id: supplierSelect.value,
+        paid: statusSelect.value,
+        sort,
+        dir,
+      });
+      const purchases = await api.get(`/api/purchases${q ? `?${q}` : ''}`);
       renderTable(purchases);
     } catch (err) {
       tableWrap.replaceChildren(
@@ -146,15 +212,7 @@ export async function renderPurchases(element, params) {
   }
 
   function renderTable(purchases) {
-    let filtered = purchases.filter((p) => {
-      const q = searchInput.value.toLowerCase();
-      if (!q) return true;
-      return String(p.doc_no ?? '').toLowerCase().includes(q)
-        || String(p.supplier_name ?? '').toLowerCase().includes(q)
-        || String(p.note ?? '').toLowerCase().includes(q);
-    });
-
-    if (filtered.length === 0) {
+    if (purchases.length === 0) {
       tableWrap.replaceChildren(
         el('div', { class: 'empty-state' },
           el('div', { class: 'empty-state-title' }, '沒有符合的進貨紀錄'),
@@ -179,7 +237,7 @@ export async function renderPurchases(element, params) {
       )
     );
 
-    const bodyRows = filtered.map((p) => el('tr', {},
+    const bodyRows = purchases.map((p) => el('tr', { class: purchaseRowClass() },
       el('td', { class: 'mono', style: { fontSize: '13px' } }, p.doc_no),
       el('td', {}, p.date),
       el('td', { style: { fontWeight: '500' } }, p.supplier_name),
@@ -188,7 +246,10 @@ export async function renderPurchases(element, params) {
       el('td', { class: 'numeric' }, money(p.tax_cny)),
       el('td', { class: 'numeric' }, money(p.total_cny)),
       el('td', { class: 'numeric' }, money(p.total_cost_twd)),
-      el('td', {}, el('span', { class: p.paid ? 'badge badge-ok' : 'badge badge-warn' }, p.paid ? '已付款' : '未付款')),
+      el('td', {},
+        el('span', { class: 'badge badge-purchase', style: { marginRight: '6px' } }, '進貨'),
+        el('span', { class: p.paid ? 'badge badge-ok' : 'badge badge-warn' }, p.paid ? '已付款' : '未付款'),
+      ),
       el('td', {},
         el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/purchases/${p.id}`; } }, '詳情'),
       )
@@ -201,8 +262,26 @@ export async function renderPurchases(element, params) {
     );
   }
 
-  searchInput.addEventListener('input', () => renderTable(purchases));
+  let searchTimer = null;
+  searchInput.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(load, 150); });
+  fromInput.addEventListener('change', load);
+  toInput.addEventListener('change', load);
+  exactDateInput.addEventListener('change', load);
+  supplierSelect.addEventListener('change', load);
+  statusSelect.addEventListener('change', load);
+  sortSelect.addEventListener('change', load);
+  clearBtn.addEventListener('click', () => {
+    searchInput.value = '';
+    fromInput.value = '';
+    toInput.value = '';
+    exactDateInput.value = '';
+    supplierSelect.value = '';
+    statusSelect.value = '';
+    sortSelect.value = 'date:desc';
+    load();
+  });
 
+  await loadSuppliers();
   await load();
 }
 
@@ -456,7 +535,10 @@ export async function renderPurchaseForm(element, params) {
     },
   },
     el('div', { class: 'section-header', style: { marginBottom: '20px' } },
-      el('h2', { class: 'section-title' }, isNew ? '新增進貨單' : '編輯進貨單'),
+      el('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+        el('h2', { class: 'section-title', style: { margin: 0 } }, isNew ? '新增進貨單' : '編輯進貨單'),
+        el('span', { class: 'badge badge-purchase' }, '進貨'),
+      ),
       el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/purchases'; } }, '← 返回列表'),
     ),
 
