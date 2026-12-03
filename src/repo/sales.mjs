@@ -13,7 +13,7 @@
 //
 // 庫存檢查先合併「同商品多列」的總需求量再比對，不足時整張單不儲存。
 import { AppError } from '../errors.mjs';
-import { nextDocNo, nowIso, tx } from '../db.mjs';
+import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { lineAmount, roundHalfUp, taxOf } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
@@ -127,6 +127,12 @@ function normalizeTaxRate(value) {
     );
   }
   return rate;
+}
+
+function normalizePaid(value) {
+  if (value === true || value === 1) return 1;
+  if (value === false || value === 0) return 0;
+  throw new AppError('「已付款」必須是 0 或 1', 'BAD_REQUEST', { paid: value });
 }
 
 /**
@@ -313,6 +319,45 @@ function allocateItems(db, saleId, items) {
 }
 
 /**
+ * 回沖整張銷貨單的批次分配：先把每個 allocation 的數量加回來源批次，
+ * 再刪除這張單的 allocations 與 items。
+ *
+ * 順序刻意「先還貨、再刪紀錄」：sale_items CASCADE 會帶走 allocations，
+ * 若先刪就再也查不到該還哪個批次。
+ *
+ * 呼叫端通常已在交易內；這裡再包一層 tx()（巢狀時走 SAVEPOINT），
+ * 讓單獨呼叫時也不會只回沖一半。saleId 不存在時等同 no-op。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} saleId
+ */
+export function releaseAllocations(db, saleId) {
+  return tx(db, () => {
+    db.prepare(
+      `update stock_lots
+          set qty_remaining = qty_remaining + (
+                select coalesce(sum(a.qty), 0)
+                  from sale_allocations a
+                  join sale_items si on si.id = a.sale_item_id
+                 where si.sale_id = ? and a.lot_id = stock_lots.id
+              )
+        where id in (
+                select a.lot_id
+                  from sale_allocations a
+                  join sale_items si on si.id = a.sale_item_id
+                 where si.sale_id = ?
+              )`,
+    ).run(saleId, saleId);
+
+    db.prepare(
+      `delete from sale_allocations
+        where sale_item_id in (select id from sale_items where sale_id = ?)`,
+    ).run(saleId);
+    db.prepare('delete from sale_items where sale_id = ?').run(saleId);
+  });
+}
+
+/**
  * 建立銷貨單：單頭、明細、批次分配、庫存扣減全部在同一個交易內完成。
  *
  * 庫存不足時在任何寫入之前就丟錯，因此不會留下半張單，也不會動到批次。
@@ -361,6 +406,131 @@ export function createSale(db, payload = {}) {
     allocateItems(db, id, items);
 
     return { id, doc_no: docNo };
+  });
+}
+
+function pickValue(data, key, fallback) {
+  return data[key] === undefined ? fallback : data[key];
+}
+
+/**
+ * 編輯銷貨單（部分更新：未提供的欄位沿用原值）。
+ *
+ * 銷貨單沒有「已售出批次」的成本鎖，單頭欄位（note / paid / paid_at /
+ * customer_id / date / tax_rate）永遠可改；items 提供時整份明細換掉。
+ *
+ * 換明細的流程固定是「先全部回沖 → 庫存檢查 → 重新 FIFO 分配 → 重算金額」，
+ * 全程在同一個交易內。新內容若吃不下庫存，交易回滾，舊單與所有批次數量
+ * 都跟修改前完全一樣。
+ *
+ * 只改單頭時不碰 allocations；稅率有變才依現有明細重算 subtotal / tax / total。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @param {object} payload
+ */
+export function updateSale(db, id, payload = {}) {
+  const data = payload ?? {};
+
+  return tx(db, () => {
+    // Task 8 的月結期間鎖定（assertPeriodUnlocked）之後加在這裡。
+    const current = getSale(db, id);
+    const { header } = current;
+
+    const date = normalizeDate(pickValue(data, 'date', header.date));
+    const taxRate = normalizeTaxRate(pickValue(data, 'tax_rate', header.tax_rate));
+    const customer = getParty(
+      db,
+      'customer',
+      pickValue(data, 'customer_id', header.customer_id),
+    );
+    const paid = normalizePaid(pickValue(data, 'paid', header.paid));
+    const note = optionalText(pickValue(data, 'note', header.note));
+
+    let paidAt;
+    if (data.paid_at !== undefined) {
+      paidAt = optionalText(data.paid_at);
+    } else if (paid !== Number(header.paid)) {
+      paidAt = paid ? nowIso() : null;
+    } else {
+      paidAt = header.paid_at;
+    }
+
+    const itemsProvided = data.items !== undefined;
+
+    let subtotal = Number(header.subtotal_twd);
+    let tax = Number(header.tax_twd);
+    let total = Number(header.total_twd);
+    let cost = Number(header.cost_twd);
+
+    if (itemsProvided) {
+      const { items, products } = normalizeItems(db, data.items);
+
+      // 先回沖才能用「含本單舊數量」的完整庫存重新檢查，
+      // 否則同數量改單價也會被自己佔用的批次擋下。
+      releaseAllocations(db, id);
+      assertStockAvailable(db, items, products);
+      cost = allocateItems(db, id, items);
+
+      subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
+      tax = taxOf(subtotal, taxRate);
+      total = subtotal + tax;
+    } else if (taxRate !== Number(header.tax_rate)) {
+      // 明細與批次分配不動，只依現有明細重算金額。
+      const row = db.prepare(
+        'select coalesce(sum(amount_twd), 0) as subtotal from sale_items where sale_id = ?',
+      ).get(id);
+      subtotal = Number(row.subtotal);
+      tax = taxOf(subtotal, taxRate);
+      total = subtotal + tax;
+    }
+
+    db.prepare(
+      `update sales
+          set customer_id = ?, date = ?, tax_rate = ?, subtotal_twd = ?,
+              tax_twd = ?, total_twd = ?, cost_twd = ?, paid = ?, paid_at = ?,
+              note = ?, updated_at = ?
+        where id = ?`,
+    ).run(
+      customer.id,
+      date,
+      taxRate,
+      subtotal,
+      tax,
+      total,
+      cost,
+      paid,
+      paidAt,
+      note,
+      nowIso(),
+      id,
+    );
+  });
+}
+
+/**
+ * 刪除銷貨單：先回沖所有批次，再把整份單據寫進稽核紀錄，最後刪單頭
+ * （明細與 allocations 已由 releaseAllocations 清掉；sales 的 CASCADE 只是保險）。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ */
+export function deleteSale(db, id) {
+  return tx(db, () => {
+    // Task 8 的月結期間鎖定（assertPeriodUnlocked）之後加在這裡。
+    const before = getSale(db, id);
+
+    releaseAllocations(db, id);
+
+    writeAudit(db, {
+      action: 'delete',
+      table: 'sales',
+      recordId: id,
+      before,
+      after: null,
+    });
+
+    db.prepare('delete from sales where id = ?').run(id);
   });
 }
 
