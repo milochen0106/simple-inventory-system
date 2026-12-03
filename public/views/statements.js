@@ -404,7 +404,6 @@ export async function renderStatements(element, params) {
             el('div', {}, el('span', { class: 'statement-meta-label' }, '幣別'), totals.currency),
           ),
         ),
-        actionBar,
         summaryGrid,
         overlapsHtml,
         rows.length === 0
@@ -415,6 +414,7 @@ export async function renderStatements(element, params) {
               el('tbody', {}, ...bodyRows, totalsRow, paidRow, balanceRow),
             )
           ),
+        actionBar,
       )
     );
   }
