@@ -1,0 +1,192 @@
+// HTTP 伺服器進入點：綁定 127.0.0.1、提供 REST API 與靜態前端檔案。
+//
+// 啟動方式：node server.mjs [port]
+//   - 預設 port 3847；EADDRINUSE 時自動重試 port+1，最多 20 次
+//   - 僅綁定 127.0.0.1（不對外開放）
+//   - 靜態檔從 public/ 與 shared/ 提供，並防止路徑遍歷
+
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRouter } from './src/http/router.mjs';
+import { createRoutes, sendJson, sendError } from './src/http/routes.mjs';
+import { openDb, migrate } from './src/db.mjs';
+import * as productsRepo from './src/repo/products.mjs';
+import * as partiesRepo from './src/repo/parties.mjs';
+import * as purchasesRepo from './src/repo/purchases.mjs';
+import * as salesRepo from './src/repo/sales.mjs';
+import * as statementsRepo from './src/repo/statements.mjs';
+import * as statsRepo from './src/repo/stats.mjs';
+import { seedIfEmpty } from './src/seed.mjs';
+
+const __dirname = resolve(fileURLToPath(import.meta.url), '..');
+
+const DEFAULT_PORT = 3847;
+const MAX_PORT_RETRIES = 20;
+const HOST = '127.0.0.1';
+
+// 靜態檔允許的根目錄
+const STATIC_ROOTS = [resolve(__dirname, 'public'), resolve(__dirname, 'shared')];
+
+/** 組合所有 repo 模組成單一物件。 */
+function createRepo(db) {
+  return {
+    ...productsRepo,
+    ...partiesRepo,
+    ...purchasesRepo,
+    ...salesRepo,
+    ...statementsRepo,
+    ...statsRepo,
+  };
+}
+
+/** 建立純 HTTP handler（方便測試直接呼叫）。 */
+export function createApp({ db }) {
+  const repo = createRepo(db);
+  const router = createRouter();
+  createRoutes({ router, repo, db });
+
+  return async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const match = router.match(req.method, req.url);
+    if (match) {
+      try {
+        await match.handler(req, res, match.params);
+      } catch (err) {
+        sendError(res, err);
+      }
+      return;
+    }
+
+    // 靜態檔（GET / 及 /public/*, /shared/*）
+    if (req.method === 'GET') {
+      serveStatic(req, res);
+      return;
+    }
+
+    sendJson(res, 404, { error: '找不到此路徑' });
+  };
+}
+
+/** 提供靜態檔，防止路徑遍歷。 */
+function serveStatic(req, res) {
+  let pathname = req.url.split('?')[0];
+  if (pathname === '/') pathname = '/index.html';
+
+  // 嘗試每個根目錄
+  for (const root of STATIC_ROOTS) {
+    const target = resolve(root, pathname.slice(1));
+    // 路徑遍歷防護：解析後必須仍在根目錄內
+    if (!target.startsWith(root + sep) && target !== root) continue;
+    try {
+      const stat = statSync(target);
+      if (stat.isFile()) {
+        const content = readFileSync(target);
+        const ext = target.slice(target.lastIndexOf('.'));
+        const mime = MIME_TYPES[ext] || 'application/octet-stream';
+        res.writeHead(200, { 'Content-Type': `${mime}; charset=utf-8` });
+        res.end(content);
+        return;
+      }
+    } catch {
+      // 檔案不存在，嘗試下一個根目錄
+    }
+  }
+
+  sendJson(res, 404, { error: '找不到此檔案' });
+}
+
+const MIME_TYPES = {
+  '.html': 'text/html',
+  '.js': 'application/javascript',
+  '.css': 'text/css',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+/** 啟動伺服器：EADDRINUSE 時重試 port+1，最多 MAX_PORT_RETRIES 次。 */
+export async function startServer({
+  dbFile = resolve(__dirname, 'data', 'inventory.db'),
+  port = DEFAULT_PORT,
+  openBrowser = true,
+} = {}) {
+  const db = openDb(dbFile);
+  seedIfEmpty(db);
+
+  const app = createApp({ db });
+  const server = createServer(app);
+
+  let currentPort = port;
+  let lastError;
+
+  for (let attempt = 0; attempt < MAX_PORT_RETRIES; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(currentPort, HOST, () => {
+          server.removeListener('error', reject);
+          resolve();
+        });
+      });
+      break;
+    } catch (err) {
+      lastError = err;
+      if (err.code === 'EADDRINUSE') {
+        currentPort++;
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (lastError) throw lastError;
+
+  // 取得實際綁定的 port（port 0 時由 OS 指派）
+  const address = server.address();
+  const actualPort = typeof address === 'string' ? currentPort : address.port;
+
+  if (openBrowser) {
+    const url = `http://${HOST}:${currentPort}/`;
+    try {
+      if (process.platform === 'win32') {
+        spawn('cmd', ['/c', 'start', '', url], {
+          detached: true,
+          stdio: 'ignore',
+        });
+      } else if (process.platform === 'darwin') {
+        spawn('open', [url], { detached: true, stdio: 'ignore' });
+      } else {
+        spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+      }
+    } catch {
+      // 開啟瀏覽器失敗不影響伺服器
+    }
+  }
+
+  return { server, port: actualPort, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+// 直接執行時啟動伺服器
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const cliPort = Number(process.argv[2]) || DEFAULT_PORT;
+  startServer({ port: cliPort }).then(({ port }) => {
+    console.log(`伺服器已啟動：http://${HOST}:${port}/`);
+  }).catch((err) => {
+    console.error('啟動失敗：', err.message);
+    process.exit(1);
+  });
+}

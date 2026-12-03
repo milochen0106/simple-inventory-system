@@ -1,0 +1,14 @@
+# 執行時產生，不納入版本控制
+data/
+runtime/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 節點
+node_modules/
