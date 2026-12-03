@@ -136,7 +136,7 @@ test('same purchase line order matters with intermediate rounding', () => {
   assert.equal(p.avg_cost_twd, 2);
 });
 
-test('creates purchase, computes totals and updates product stock/avg (no stock_lots)', () => {
+test('creates purchase, computes totals and updates product stock/avg', () => {
   const { db, supplierId, productId } = setup();
 
   const created = createPurchase(

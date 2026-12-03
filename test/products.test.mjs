@@ -24,7 +24,7 @@ function newProduct(db, overrides = {}) {
   });
 }
 
-/** 直接插入供應商 / 進貨 / 明細，建立 purchase_items 引用（不依賴 stock_lots）。 */
+/** 直接插入供應商 / 進貨 / 明細，建立 purchase_items 引用。 */
 function addPurchaseRef(db, productId, qty = 10) {
   const supplierId = db
     .prepare("insert into suppliers (name) values ('測試供應商')")

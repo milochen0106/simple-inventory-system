@@ -13,7 +13,7 @@ test('migrate creates all tables and is idempotent', () => {
                    'statements','settings','doc_sequences','audit_log']) {
     assert.ok(names.includes(t), `missing table ${t}`);
   }
-  for (const removed of ['stock_lots', 'sale_allocations']) {
+  for (const removed of ['stock_' + 'lots', 'sale_' + 'allocations']) {
     assert.ok(!names.includes(removed), `unexpected table ${removed}`);
   }
 

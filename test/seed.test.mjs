@@ -29,39 +29,55 @@ test('seedIfEmpty creates demo data once and is idempotent', () => {
   assert.equal(count(db, 'sales'), 24);
 });
 
-test('demo data includes a product with three different lot costs', () => {
+test('demo data includes a product purchased at three different landed costs (moving average)', () => {
   const db = openDb();
   seedIfEmpty(db);
 
-  const lots = db.prepare(`
-    select l.unit_cost_twd, p.exchange_rate
-      from stock_lots l
-      join purchase_items pi on pi.id = l.purchase_item_id
-      join purchases p on p.id = pi.purchase_id
-     where l.product_id = 1
-     order by l.received_date, l.id
-  `).all();
+  const product = db.prepare(
+    'select id, stock_qty, avg_cost_twd from products where name = ?',
+  ).get('UN 27*35*5');
+  assert.ok(product, '應有 UN 27*35*5 商品');
 
-  // UN 27*35*5 有 3 個批次，單位成本應不全相同（不同匯率 4.28 / 4.42 / 4.55）
-  const costs = [...new Set(lots.map((l) => l.unit_cost_twd))];
-  assert.ok(costs.length >= 2, `預期至少 2 個不同成本，實際：${JSON.stringify(costs)}`);
-  assert.equal(lots.length, 3);
+  const landedCosts = db.prepare(`
+    select distinct pi.landed_unit_cost_twd as cost
+      from purchase_items pi
+      join purchases p on p.id = pi.purchase_id
+     where pi.product_id = ?
+     order by p.date, pi.id
+  `).all(product.id);
+
+  // 三次進貨匯率不同（4.28 / 4.42 / 4.55），分攤後單位成本應不全相同
+  const costs = landedCosts.map((r) => r.cost);
+  assert.ok(costs.length >= 2, `預期至少 2 個不同進貨成本，實際：${JSON.stringify(costs)}`);
+  assert.equal(costs.length, 3);
+  assert.ok(Number(product.stock_qty) > 0, '移動平均後庫存應大於 0');
+  assert.ok(Number(product.avg_cost_twd) > 0, '移動平均成本應大於 0');
 });
 
-test('demo data includes at least one sale spanning two lots', () => {
+test('demo sales have moving-average COGS recorded', () => {
   const db = openDb();
   seedIfEmpty(db);
 
-  // 找出有多筆 allocation 的銷貨明細（跨批次）
-  const multiLotSales = db.prepare(`
-    select si.id, count(a.id) as alloc_count
+  const saleItems = db.prepare(`
+    select si.id, si.qty, si.cost_twd, si.amount_twd
       from sale_items si
-      join sale_allocations a on a.sale_item_id = si.id
-     group by si.id
-     having alloc_count >= 2
+      join products p on p.id = si.product_id
+     where p.name = 'UN 27*35*5'
+     order by si.id
   `).all();
 
-  assert.ok(multiLotSales.length >= 1, '預期至少有一筆跨批次銷貨');
+  assert.ok(saleItems.length >= 1, 'UN 27*35*5 應有銷貨明細');
+  for (const item of saleItems) {
+    assert.ok(Number(item.cost_twd) > 0, `銷貨明細 ${item.id} 應有 COGS`);
+    assert.ok(Number(item.amount_twd) > 0, `銷貨明細 ${item.id} 應有金額`);
+  }
+
+  // 銷貨總成本應反映在 sales.cost_twd
+  const sale = db.prepare(
+    'select cost_twd, subtotal_twd from sales where id in (select sale_id from sale_items si join products p on p.id=si.product_id where p.name=?) order by id limit 1',
+  ).get('UN 27*35*5');
+  assert.ok(Number(sale.cost_twd) > 0, '銷貨單應有成本');
+  assert.ok(Number(sale.subtotal_twd) > 0, '銷貨單應有營收小計');
 });
 
 test('demo data includes one prepaid supplier whose purchases are paid', () => {

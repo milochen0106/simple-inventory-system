@@ -19,7 +19,7 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Zero npm dependencies**: Node.js built-in `node:sqlite` + `node:http` only
 - **Frontend**: Vanilla ES modules, no build step
 - **Portability**: Ship `runtime/node.exe` (~98.9 MB) in-project; no install, no admin rights, no registry/AppData writes
-- **Batch costing (FIFO)**: each purchase item = one lot; sales allocate across lots oldest-first; `sale_allocations` records COGS evidence
+- **Weighted moving average costing**: purchases update `products.avg_cost_twd` and `stock_qty`; sales record COGS as `qty × avg_cost_twd` at sale time
 - **All money stored as integer cents (分)**; display divides by 100
 
 ## Quick Start
@@ -52,7 +52,7 @@ Then open `http://127.0.0.1:3847/`
 │   │   ├── products.mjs
 │   │   ├── parties.mjs   # suppliers & customers
 │   │   ├── purchases.mjs
-│   │   ├── sales.mjs     # FIFO lot allocation
+│   │   ├── sales.mjs     # moving-average COGS + stock deduction
 │   │   ├── statements.mjs # monthly statements + period locking
 │   │   └── stats.mjs     # dashboard, product history, party ledger
 │   └── http/
@@ -69,7 +69,8 @@ Then open `http://127.0.0.1:3847/`
 │   │   ├── api.mjs       # fetch wrapper
 │   │   └── dom.mjs       # DOM helpers (el, parseHash, money)
 │   └── views/
-│       ├── dashboard.mjs
+│       ├── _party.js
+│       ├── dashboard.js
 │       ├── products.js
 │       ├── purchases.js
 │       ├── sales.js
@@ -105,11 +106,11 @@ powershell -ExecutionPolicy Bypass -File scripts/make-runtime.ps1
 ## Design Decisions
 
 - **All money as integer cents**: Avoids floating-point errors; display divides by 100
-- **FIFO lot costing**: Each purchase line = one stock lot; sales allocate oldest-first; `sale_allocations` is the authoritative COGS basis
+- **Weighted moving average costing**: `products.stock_qty` and `products.avg_cost_twd` are updated on purchase create/edit/delete; sales snapshot COGS as `roundHalfUp(qty × avg_cost_twd)` without changing avg cost
 - **Exchange rate locked per purchase**: Historical costs are never rewritten by rate changes
 - **Monthly accounting period**: 26th–25th, not calendar month
 - **Statement locking**: `issued` and `paid` statements lock the period; must void before editing
-- **No stock column on products**: Stock is derived from `SUM(stock_lots.qty_remaining)`
+- **Stock on products**: `stock_qty` and `avg_cost_twd` live on `products`; no legacy lot/allocation tables
 
 ## License
 

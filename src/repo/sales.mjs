@@ -10,7 +10,7 @@
 //
 // 銷貨成本採當下移動平均：出貨時讀取商品 avg_cost_twd，寫入 sale_items.cost_twd 快照。
 // 銷貨只扣減 products.stock_qty，不改變 avg_cost_twd。
-// 不使用 sale_allocations / stock_lots。
+// 成本採加權移動平均：銷貨時以 products.avg_cost_twd 計算 COGS，不回寫平均成本。
 //
 // 庫存檢查先合併「同商品多列」的總需求量再比對，不足時整張單不儲存。
 import { AppError } from '../errors.mjs';

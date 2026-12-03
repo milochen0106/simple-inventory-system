@@ -67,7 +67,7 @@ export function dashboard(db, today) {
 }
 
 /**
- * 商品歷史：進貨單、銷貨單（移動平均法，無 FIFO 批次）。
+ * 商品歷史：進貨單、銷貨單（加權移動平均法）。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id

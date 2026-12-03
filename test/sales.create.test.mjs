@@ -98,7 +98,7 @@ function captureError(fn) {
   return assert.fail('預期會丟出錯誤，但沒有');
 }
 
-test('sale cost uses current avg cost, not FIFO lot; stock decreases; avg unchanged', () => {
+test('sale cost uses current avg cost; stock decreases; avg unchanged', () => {
   const { db, supplierId, customerId, productId } = setup();
   seedMovingAverageStock(db, supplierId, productId);
 

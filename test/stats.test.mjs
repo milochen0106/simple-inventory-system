@@ -94,7 +94,7 @@ test('dashboard computes gross_profit and margin from allocations', () => {
   assert.equal(d.margin, 23.5);
 });
 
-test('productHistory has no FIFO lot dependency and still returns purchase/sale rows', () => {
+test('productHistory returns purchase/sale rows with moving-average model', () => {
   const { db, supplierId, customerId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
