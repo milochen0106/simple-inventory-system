@@ -71,17 +71,19 @@ function renderApp() {
 
   app.replaceChildren(navEl, mainEl);
 
+  const navHash = `#/${currentParams.view}`;
+
   // 高亮對應的 nav 連結
   const links = navEl.querySelectorAll('a');
   for (const link of links) {
-    if (link.getAttribute('href') === hash) {
+    if (link.getAttribute('href') === navHash) {
       link.classList.add('active');
     }
   }
 
   // 更新頁面標題
   const titleEl = document.getElementById('page-title');
-  const label = NAV_ITEMS.find((n) => n.hash === hash)?.label || '總覽';
+  const label = NAV_ITEMS.find((n) => n.hash === navHash)?.label || '總覽';
   if (titleEl) titleEl.textContent = label;
 
   // 載入視圖

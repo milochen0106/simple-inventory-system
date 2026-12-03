@@ -32,11 +32,23 @@ export async function renderDashboard(element, params) {
   );
 
   let dashboard = null;
+  let recentPurchases = [];
+  let recentSales = [];
+  let lowStockProducts = [];
 
   async function load() {
     try {
       const today = new Date().toISOString().slice(0, 10);
-      dashboard = await api.get(`/api/dashboard?today=${today}`);
+      const [dash, purchases, sales, lowProducts] = await Promise.all([
+        api.get(`/api/dashboard?today=${today}`),
+        api.get('/api/purchases'),
+        api.get('/api/sales'),
+        api.get('/api/products?low=true'),
+      ]);
+      dashboard = dash;
+      recentPurchases = (purchases || []).slice(0, 5);
+      recentSales = (sales || []).slice(0, 5);
+      lowStockProducts = lowProducts || [];
 
       renderCards();
       renderRecent();
@@ -63,32 +75,101 @@ export async function renderDashboard(element, params) {
   }
 
   function renderRecent() {
-    // 最近進貨與銷貨從 API 取得（這裡簡化：用空資料顯示空狀態）
-    const recentPurchases = [];
-    const recentSales = [];
-
     if (recentPurchases.length === 0 && recentSales.length === 0) {
       recentWrap.replaceChildren(
         el('h3', { style: { marginTop: '0', fontSize: '16px' } }, '最近進貨 / 銷貨'),
-        el('div', { class: 'empty-state' }, '本期尚無進貨或銷貨紀錄。'),
+        el('div', { class: 'empty-state' }, '尚無進貨或銷貨紀錄。'),
       );
       return;
     }
 
-    // 簡化：若有資料，這裡可擴展成表格
+    const combined = [
+      ...recentPurchases.map((p) => ({
+        kind: '進貨',
+        date: p.date,
+        doc_no: p.doc_no,
+        party: p.supplier_name,
+        amount: money(p.total_cost_twd),
+        hash: `#/purchases/${p.id}`,
+      })),
+      ...recentSales.map((s) => ({
+        kind: '銷貨',
+        date: s.date,
+        doc_no: s.doc_no,
+        party: s.customer_name,
+        amount: money(s.total_twd),
+        hash: `#/sales/${s.id}`,
+      })),
+    ].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 8);
+
     recentWrap.replaceChildren(
       el('h3', { style: { marginTop: '0', fontSize: '16px' } }, '最近進貨 / 銷貨'),
-      el('div', { class: 'empty-state' }, '最近紀錄顯示中…'),
+      el('table', {},
+        el('thead', {},
+          el('tr', {},
+            el('th', {}, '類型'),
+            el('th', {}, '日期'),
+            el('th', {}, '單號'),
+            el('th', {}, '對象'),
+            el('th', { class: 'numeric' }, '金額（TWD）'),
+          )
+        ),
+        el('tbody', {},
+          ...combined.map((row) => el('tr', {
+            style: { cursor: 'pointer' },
+            onclick: () => { location.hash = row.hash; },
+          },
+            el('td', {}, row.kind),
+            el('td', {}, row.date),
+            el('td', {}, row.doc_no),
+            el('td', {}, row.party ?? '—'),
+            el('td', { class: 'numeric' }, row.amount),
+          ))
+        )
+      )
     );
   }
 
   function renderLowStock() {
-    // 低庫存清單從 API /api/products?low=true 取得（這裡簡化）
+    if (lowStockProducts.length === 0) {
+      lowStockWrap.replaceChildren(
+        el('h3', { style: { marginTop: '0', fontSize: '16px' } }, '低於安全庫存'),
+        el('div', { class: 'empty-state' }, '目前無低於安全庫存的商品。'),
+      );
+      return;
+    }
+
     lowStockWrap.replaceChildren(
-      el('h3', { style: { marginTop: '0', fontSize: '16px' } }, '低於安全庫存'),
-      el('div', { class: 'empty-state' }, '目前無低於安全庫存的商品。'),
+      el('h3', { style: { marginTop: '0', fontSize: '16px', color: '#b3261e' } }, `低於安全庫存（${lowStockProducts.length} 項）`),
+      el('table', {},
+        el('thead', {},
+          el('tr', {},
+            el('th', {}, '品名'),
+            el('th', {}, '規格'),
+            el('th', {}, '材質'),
+            el('th', { class: 'numeric' }, '目前庫存'),
+            el('th', { class: 'numeric' }, '安全庫存'),
+          )
+        ),
+        el('tbody', {},
+          ...lowStockProducts.map((p) => el('tr', {
+            style: { background: '#fdecec', cursor: 'pointer' },
+            onclick: () => { location.hash = `#/products/${p.id}`; },
+          },
+            el('td', {}, p.name),
+            el('td', {}, p.spec ?? ''),
+            el('td', {}, p.material ?? ''),
+            el('td', { class: 'numeric', style: { color: '#b3261e', fontWeight: '600' } }, String(p.stock_qty ?? 0)),
+            el('td', { class: 'numeric' }, String(p.safety_stock ?? 0)),
+          ))
+        )
+      )
     );
   }
 
   await load();
+}
+
+export async function render(element, params) {
+  return renderDashboard(element, params);
 }

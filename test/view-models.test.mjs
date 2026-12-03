@@ -196,3 +196,20 @@ test('buildDashboardCards renders margin 0 without NaN on an empty database', ()
   });
   assert.ok(cards.every((c) => !String(c.value).includes('NaN')));
 });
+
+test('all view modules export a render function', async () => {
+  const viewPaths = [
+    '../public/views/dashboard.js',
+    '../public/views/products.js',
+    '../public/views/purchases.js',
+    '../public/views/sales.js',
+    '../public/views/suppliers.js',
+    '../public/views/customers.js',
+    '../public/views/statements.js',
+    '../public/views/settings.js',
+  ];
+  for (const p of viewPaths) {
+    const mod = await import(p);
+    assert.equal(typeof mod.render, 'function', `${p} must export render()`);
+  }
+});

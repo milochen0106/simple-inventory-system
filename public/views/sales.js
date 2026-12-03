@@ -2,7 +2,7 @@
 import { api } from '../lib/api.mjs';
 import { el, money, mount } from '../lib/dom.mjs';
 import {
-  lineAmount, taxOf, netFromGross, roundHalfUp,
+  lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
 
 /** 由表單資料算出銷貨總金額（稅對單據總額計算）。 */
@@ -94,9 +94,11 @@ export async function renderSales(element, params) {
     tableWrap,
   );
 
+  let sales = [];
+
   async function load() {
     try {
-      const sales = await api.get('/api/sales');
+      sales = await api.get('/api/sales');
       renderTable(sales);
     } catch (err) {
       tableWrap.replaceChildren(
@@ -146,12 +148,14 @@ export async function renderSales(element, params) {
     tableWrap.replaceChildren(el('table', {}, header, tbody));
   }
 
+  searchInput.addEventListener('input', () => renderTable(sales));
+
   await load();
 }
 
 /** 銷貨單表單視圖。 */
 export async function renderSaleForm(element, params) {
-  const isNew = !params.id;
+  const isNew = !params?.id || params.id === 'new';
   element.replaceChildren(
     el('h2', {}, isNew ? '新增銷貨' : '編輯銷貨'),
     el('div', { id: 'sale-form-wrap' }, '載入中…'),
@@ -159,13 +163,15 @@ export async function renderSaleForm(element, params) {
 
   const wrap = document.getElementById('sale-form-wrap');
 
-  // 載入客戶與商品
+  // 載入客戶、商品與預設設定
   let customers = [];
   let products = [];
+  let settings = {};
   try {
-    [customers, products] = await Promise.all([
+    [customers, products, settings] = await Promise.all([
       api.get('/api/customers'),
       api.get('/api/products'),
+      api.get('/api/settings').catch(() => ({})),
     ]);
   } catch (err) {
     wrap.replaceChildren(
@@ -174,33 +180,72 @@ export async function renderSaleForm(element, params) {
     return;
   }
 
+  function centsToInput(cents) {
+    if (cents == null) return '';
+    return (Number(cents) / 100).toFixed(2).replace(/\.?0+$/, '');
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+
   const customerSelect = el('select', {
     style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '100%' },
   }, ...customers.map((c) => el('option', { value: c.id }, c.name)));
 
   const dateInput = el('input', {
-    type: 'date', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '140px' },
+    type: 'date',
+    value: isNew ? today : '',
+    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '140px' },
   });
 
   const taxRateInput = el('input', {
-    type: 'text', value: '0.05', placeholder: '稅率', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '120px' },
+    type: 'text',
+    value: isNew ? (settings.default_tax_rate || '0.05') : '0.05',
+    placeholder: '稅率（如 0.05）',
+    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '120px' },
   });
+
+  const taxModeSelect = el('select', { style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } },
+    el('option', { value: 'net' }, '輸入未稅單價'),
+    el('option', { value: 'gross' }, '輸入含稅單價'),
+  );
+
+  const noteInput = el('input', {
+    type: 'text',
+    placeholder: '備註（選填）',
+    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '100%' },
+  });
+
+  const errorBox = el('div', { class: 'field-error', style: { display: 'none', fontSize: '14px' } });
+
+  // 記錄編輯前本單佔用的庫存，驗證時加回可用庫存
+  const originalQtyByProduct = new Map();
 
   // 明細
   const itemsContainer = el('div', { style: { marginTop: '16px' } });
   const itemsRows = [];
 
+  function resolveNetUnitPriceCents(rawPrice) {
+    if (rawPrice === '' || rawPrice == null) return 0;
+    const enteredCents = parseAmountOrThrow(String(rawPrice), '單價');
+    if (taxModeSelect.value === 'gross') {
+      const rate = Number(taxRateInput.value || 0);
+      return netFromGross(enteredCents, rate);
+    }
+    return enteredCents;
+  }
+
   function addItemRow(item = {}) {
     const productSelect = el('select', { style: { padding: '4px 8px', fontSize: '13px', width: '180px' } });
     const stockHint = el('span', { style: { fontSize: '11px', color: '#6b6b6b', marginLeft: '6px' } });
     const qtyInput = el('input', { type: 'text', placeholder: '數量', style: { padding: '4px 8px', fontSize: '13px', width: '100px' } });
-    const priceInput = el('input', { type: 'text', placeholder: '單價（TWD 分）', style: { padding: '4px 8px', fontSize: '13px', width: '140px' } });
+    const priceInput = el('input', { type: 'text', placeholder: '單價（TWD 元）', style: { padding: '4px 8px', fontSize: '13px', width: '140px' } });
     const unitSelect = el('select', { style: { padding: '4px 8px', fontSize: '13px' } },
       el('option', { value: 'pcs' }, 'pcs'),
       el('option', { value: '100pcs' }, '100pcs'),
     );
     const amountDisplay = el('span', { style: { fontFamily: 'monospace', marginLeft: '8px' } }, '0');
     const removeBtn = el('button', {
+      type: 'button',
       class: 'btn btn-danger',
       style: { padding: '4px 8px', fontSize: '13px' },
       onclick: () => {
@@ -218,8 +263,9 @@ export async function renderSaleForm(element, params) {
     const rowData = {
       product_id: item.product_id || '',
       qty: item.qty || '',
-      unit_price_twd: item.unit_price_twd || '',
+      unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
+      updateAmount: null,
     };
 
     for (const p of products) {
@@ -227,39 +273,24 @@ export async function renderSaleForm(element, params) {
       productSelect.appendChild(el('option', {
         value: p.id,
         'data-stock': stock,
+        'data-unit': p.price_unit || 'pcs',
       }, `${p.name}（${p.spec || ''}）`));
     }
 
     function updateStockHint() {
-      const pid = productSelect.value;
+      const pid = Number(productSelect.value);
       const opt = productSelect.options[productSelect.selectedIndex];
-      const stock = Number(opt?.dataset?.stock ?? 0);
+      const baseStock = Number(opt?.dataset?.stock ?? 0);
+      const stock = baseStock + (originalQtyByProduct.get(pid) ?? 0);
       stockHint.textContent = stock > 0 ? `(可出貨 ${stock} 個)` : '(無庫存)';
       stockHint.style.color = stock > 0 ? '#6b6b6b' : '#b3261e';
     }
 
-    productSelect.addEventListener('change', updateStockHint);
-    qtyInput.addEventListener('input', updateAmount);
-    priceInput.addEventListener('input', updateAmount);
-    unitSelect.addEventListener('change', updateAmount);
-    productSelect.addEventListener('change', () => { rowData.product_id = productSelect.value; updateStockHint(); });
-    qtyInput.addEventListener('input', (e) => { rowData.qty = e.target.value; });
-    priceInput.addEventListener('input', (e) => { rowData.unit_price_twd = e.target.value; });
-    unitSelect.addEventListener('change', (e) => { rowData.price_unit = e.target.value; });
-
-    if (item.product_id) productSelect.value = item.product_id;
-    if (item.qty) qtyInput.value = item.qty;
-    if (item.unit_price_twd) priceInput.value = item.unit_price_twd;
-    if (item.price_unit) unitSelect.value = item.price_unit;
-    updateStockHint();
-
     function updateAmount() {
       try {
-        const amt = lineAmount(
-          Number(qtyInput.value),
-          Number(priceInput.value),
-          unitSelect.value,
-        );
+        const qty = Number(qtyInput.value);
+        const unitCents = resolveNetUnitPriceCents(priceInput.value);
+        const amt = qty > 0 ? lineAmount(qty, unitCents, unitSelect.value) : 0;
         amountDisplay.textContent = money(amt);
         rowData.amount_twd = amt;
       } catch {
@@ -267,6 +298,32 @@ export async function renderSaleForm(element, params) {
       }
       updateTotals();
     }
+    rowData.updateAmount = updateAmount;
+
+    productSelect.addEventListener('change', () => {
+      rowData.product_id = productSelect.value;
+      const opt = productSelect.options[productSelect.selectedIndex];
+      if (opt?.dataset?.unit) {
+        unitSelect.value = opt.dataset.unit;
+        rowData.price_unit = unitSelect.value;
+      }
+      updateStockHint();
+      updateAmount();
+    });
+    qtyInput.addEventListener('input', (e) => { rowData.qty = e.target.value; updateAmount(); });
+    priceInput.addEventListener('input', (e) => { rowData.unit_price_twd = e.target.value; updateAmount(); });
+    unitSelect.addEventListener('change', (e) => { rowData.price_unit = e.target.value; updateAmount(); });
+
+    if (item.product_id) {
+      productSelect.value = item.product_id;
+    } else if (products.length > 0) {
+      rowData.product_id = productSelect.value;
+      rowData.price_unit = products[0].price_unit || 'pcs';
+    }
+    if (item.qty != null) qtyInput.value = item.qty;
+    if (rowData.unit_price_twd !== '') priceInput.value = rowData.unit_price_twd;
+    unitSelect.value = item.price_unit || rowData.price_unit || 'pcs';
+    updateStockHint();
 
     updateAmount();
     itemsContainer.appendChild(rowEl);
@@ -274,21 +331,20 @@ export async function renderSaleForm(element, params) {
     return rowData;
   }
 
-  const taxModeSelect = el('select', { style: { padding: '4px 8px', fontSize: '13px' } },
-    el('option', { value: 'gross' }, '輸入含稅單價'),
-    el('option', { value: 'net' }, '輸入未稅單價'),
-  );
-
   const totalsDisplay = el('div', {
     style: { marginTop: '16px', fontFamily: 'monospace', fontSize: '14px', color: '#6b6b6b' },
-  }, '未稅：0 | 稅額：0 | 含稅：0');
+  }, '未稅：0.00 | 稅額：0.00 | 含稅：0.00');
 
   function updateTotals() {
-    const form = {
-      tax_rate: taxRateInput.value,
-      items: itemsRows,
-    };
     try {
+      const form = {
+        tax_rate: Number(taxRateInput.value || 0),
+        items: itemsRows.map((it) => ({
+          ...it,
+          qty: Number(it.qty || 0),
+          unit_price_twd: resolveNetUnitPriceCents(it.unit_price_twd),
+        })),
+      };
       const t = buildSaleTotals(form);
       totalsDisplay.textContent = `未稅：${money(t.subtotal_twd)} | 稅額：${money(t.tax_twd)} | 含稅：${money(t.total_twd)}`;
     } catch {
@@ -296,36 +352,67 @@ export async function renderSaleForm(element, params) {
     }
   }
 
-  taxRateInput.addEventListener('input', updateTotals);
+  taxRateInput.addEventListener('input', () => {
+    for (const r of itemsRows) r.updateAmount?.();
+    updateTotals();
+  });
+  taxModeSelect.addEventListener('change', () => {
+    for (const r of itemsRows) r.updateAmount?.();
+    updateTotals();
+  });
+
+  const deleteBtn = !isNew ? el('button', {
+    type: 'button',
+    class: 'btn btn-danger',
+    onclick: async () => {
+      if (!confirm('確定要刪除此銷貨單嗎？庫存將會自動回沖。')) return;
+      errorBox.style.display = 'none';
+      try {
+        await api.del(`/api/sales/${params.id}`);
+        location.hash = '#/sales';
+      } catch (err) {
+        errorBox.textContent = err.message || '刪除失敗';
+        errorBox.style.display = 'block';
+      }
+    },
+  }, '刪除') : null;
 
   const formEl = el('form', {
-    style: { display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '700px' },
+    style: { display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '760px' },
     onsubmit: async (e) => {
       e.preventDefault();
+      errorBox.style.display = 'none';
 
-      // 建構 stockMap 供驗證
+      // 建構 stockMap 供驗證（編輯時加回本單原佔用數量）
       const stockMap = {};
       for (const p of products) {
-        stockMap[p.id] = Number(p.stock_qty ?? 0);
+        stockMap[p.id] = Number(p.stock_qty ?? 0) + (originalQtyByProduct.get(p.id) ?? 0);
       }
 
-      // 扣除已選明細中的現有數量（編輯時不扣除本單原有數量）
-      // 簡化：直接驗證總需求不超過目前庫存
-      const formData = {
-        customer_id: Number(customerSelect.value),
-        date: dateInput.value,
-        tax_rate: parseFloat(taxRateInput.value),
-        items: itemsRows.map((it) => ({
-          product_id: Number(it.product_id),
-          qty: Number(it.qty),
-          price_unit: it.price_unit,
-          unit_price_twd: Number(it.unit_price_twd),
-        })),
-      };
+      let formData;
+      try {
+        formData = {
+          customer_id: Number(customerSelect.value),
+          date: dateInput.value,
+          tax_rate: Number(taxRateInput.value || 0),
+          note: noteInput.value.trim(),
+          items: itemsRows.map((it) => ({
+            product_id: Number(it.product_id),
+            qty: Number(it.qty),
+            price_unit: it.price_unit,
+            unit_price_twd: resolveNetUnitPriceCents(it.unit_price_twd),
+          })),
+        };
+      } catch (err) {
+        errorBox.textContent = err.message || '金額格式不正確';
+        errorBox.style.display = 'block';
+        return;
+      }
 
       const validation = validateSaleForm(formData, stockMap);
       if (!validation.ok) {
-        alert('銷貨有誤：\n' + validation.errors.join('\n'));
+        errorBox.textContent = '銷貨有誤：' + validation.errors.join('；');
+        errorBox.style.display = 'block';
         return;
       }
 
@@ -337,7 +424,8 @@ export async function renderSaleForm(element, params) {
         }
         location.hash = '#/sales';
       } catch (err) {
-        alert(err.message || '儲存失敗');
+        errorBox.textContent = err.message || '儲存失敗';
+        errorBox.style.display = 'block';
       }
     },
   },
@@ -354,10 +442,14 @@ export async function renderSaleForm(element, params) {
         el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '稅率'),
         taxRateInput,
       ),
-      el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'center' } },
+      el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
         el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '單價輸入模式'),
         taxModeSelect,
       ),
+    ),
+    el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+      el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '備註'),
+      noteInput,
     ),
     el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
       el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '明細'),
@@ -370,7 +462,9 @@ export async function renderSaleForm(element, params) {
       itemsContainer,
     ),
     totalsDisplay,
+    errorBox,
     el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '16px' } },
+      deleteBtn,
       el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { location.hash = '#/sales'; } }, '取消'),
       el('button', { class: 'btn btn-primary', type: 'submit' }, isNew ? '新增' : '儲存'),
     ),
@@ -386,6 +480,15 @@ export async function renderSaleForm(element, params) {
       customerSelect.value = sale.customer_id;
       dateInput.value = sale.date;
       taxRateInput.value = sale.tax_rate;
+      noteInput.value = sale.note || '';
+
+      originalQtyByProduct.clear();
+      for (const item of sale.items || []) {
+        originalQtyByProduct.set(
+          item.product_id,
+          (originalQtyByProduct.get(item.product_id) ?? 0) + Number(item.qty),
+        );
+      }
 
       itemsContainer.replaceChildren();
       itemsRows.length = 0;
@@ -394,7 +497,18 @@ export async function renderSaleForm(element, params) {
       }
       updateTotals();
     } catch (err) {
-      alert(`載入銷貨單失敗：${err.message}`);
+      errorBox.textContent = `載入銷貨單失敗：${err.message}`;
+      errorBox.style.display = 'block';
     }
   }
+}
+
+export async function render(element, params) {
+  if (params?.id === 'new') {
+    return renderSaleForm(element, { ...params, id: null });
+  }
+  if (params?.id) {
+    return renderSaleForm(element, params);
+  }
+  return renderSales(element, params);
 }

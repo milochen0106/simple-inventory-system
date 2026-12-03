@@ -168,11 +168,11 @@ export async function renderProducts(element, params) {
     // 簡易新增：彈出表單
     const nameInput = el('input', { placeholder: '品名', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
     const specInput = el('input', { placeholder: '規格（如 UN 27*35*5）', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
-    const materialSelect2 = el('select', { style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } },
+    const materialInput = el('input', { placeholder: '如 NBR / FKM', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
+    const priceUnitSelect = el('select', { style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } },
       el('option', { value: 'pcs' }, 'pcs'),
       el('option', { value: '100pcs' }, '100pcs')
     );
-    // materialSelect2 is actually price_unit, rename conceptually
     const safetyInput = el('input', { type: 'number', placeholder: '安全庫存', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } });
 
     const dlg = el('div', {
@@ -183,7 +183,8 @@ export async function renderProducts(element, params) {
         el('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
           el('label', {}, '品名'), nameInput,
           el('label', {}, '規格'), specInput,
-          el('label', {}, '材質'), el('input', { placeholder: '如 NBR / FKM', style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' } }),
+          el('label', {}, '材質'), materialInput,
+          el('label', {}, '計價單位'), priceUnitSelect,
           el('label', {}, '安全庫存'), safetyInput,
           el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '8px' } },
             el('button', { class: 'btn btn-ghost', onclick: () => dlg.remove() }, '取消'),
@@ -192,8 +193,8 @@ export async function renderProducts(element, params) {
                 await api.post('/api/products', {
                   name: nameInput.value,
                   spec: specInput.value,
-                  material: document.querySelector('input[placeholder="如 NBR / FKM"]').value,
-                  price_unit: materialSelect2.value,
+                  material: materialInput.value,
+                  price_unit: priceUnitSelect.value,
                   safety_stock: Number(safetyInput.value) || 0,
                 });
                 dlg.remove();
@@ -208,6 +209,10 @@ export async function renderProducts(element, params) {
     );
     document.body.appendChild(dlg);
   }
+
+  searchInput.addEventListener('input', renderTable);
+  materialSelect.addEventListener('change', renderTable);
+  lowCheckbox.addEventListener('change', renderTable);
 
   await load();
 }
@@ -302,4 +307,11 @@ export async function renderProductDetail(element, params) {
       el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = '#/products'; } }, '← 回列表'),
     );
   }
+}
+
+export async function render(element, params) {
+  if (params?.id) {
+    return renderProductDetail(element, params);
+  }
+  return renderProducts(element, params);
 }

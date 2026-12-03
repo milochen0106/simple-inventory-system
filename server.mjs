@@ -42,8 +42,10 @@ const DEFAULT_PORT = 3847;
 const MAX_PORT_RETRIES = 20;
 const HOST = '127.0.0.1';
 
-// 靜態檔允許的根目錄
-const STATIC_ROOTS = [resolve(__dirname, 'public'), resolve(__dirname, 'shared')];
+// 靜態檔允許的根目錄與特定公開共用檔
+const PUBLIC_ROOT = resolve(__dirname, 'public');
+const SHARED_ROOT = resolve(__dirname, 'shared');
+const ERRORS_FILE = resolve(__dirname, 'src', 'errors.mjs');
 
 /** 組合所有 repo 模組成單一物件。 */
 function createRepo(db) {
@@ -94,29 +96,45 @@ export function createApp({ db }) {
   };
 }
 
+/** 嘗試讀取單一檔案並輸出回應；成功回傳 true。 */
+function sendStaticFile(res, target) {
+  try {
+    const stat = statSync(target);
+    if (stat.isFile()) {
+      const content = readFileSync(target);
+      const ext = target.slice(target.lastIndexOf('.'));
+      const mime = MIME_TYPES[ext] || 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': `${mime}; charset=utf-8` });
+      res.end(content);
+      return true;
+    }
+  } catch {
+    // 檔案不存在
+  }
+  return false;
+}
+
 /** 提供靜態檔，防止路徑遍歷。 */
 function serveStatic(req, res) {
   let pathname = req.url.split('?')[0];
   if (pathname === '/') pathname = '/index.html';
 
-  // 嘗試每個根目錄
-  for (const root of STATIC_ROOTS) {
-    const target = resolve(root, pathname.slice(1));
-    // 路徑遍歷防護：解析後必須仍在根目錄內
-    if (!target.startsWith(root + sep) && target !== root) continue;
-    try {
-      const stat = statSync(target);
-      if (stat.isFile()) {
-        const content = readFileSync(target);
-        const ext = target.slice(target.lastIndexOf('.'));
-        const mime = MIME_TYPES[ext] || 'application/octet-stream';
-        res.writeHead(200, { 'Content-Type': `${mime}; charset=utf-8` });
-        res.end(content);
-        return;
-      }
-    } catch {
-      // 檔案不存在，嘗試下一個根目錄
-    }
+  // 共用錯誤類別（瀏覽器載入 /shared/domain.mjs 時會依賴 /src/errors.mjs）
+  if (pathname === '/src/errors.mjs') {
+    if (sendStaticFile(res, ERRORS_FILE)) return;
+    sendJson(res, 404, { error: '找不到此檔案' });
+    return;
+  }
+
+  // 對應根目錄：/shared/* → shared/，其餘 → public/
+  const isShared = pathname.startsWith('/shared/');
+  const root = isShared ? SHARED_ROOT : PUBLIC_ROOT;
+  const relPath = isShared ? pathname.slice('/shared/'.length) : pathname.slice(1);
+  const target = resolve(root, relPath);
+
+  // 路徑遍歷防護：解析後必須仍在根目錄內
+  if ((target.startsWith(root + sep) || target === root) && sendStaticFile(res, target)) {
+    return;
   }
 
   sendJson(res, 404, { error: '找不到此檔案' });
@@ -125,6 +143,7 @@ function serveStatic(req, res) {
 const MIME_TYPES = {
   '.html': 'text/html',
   '.js': 'application/javascript',
+  '.mjs': 'application/javascript',
   '.css': 'text/css',
   '.json': 'application/json',
   '.png': 'image/png',
@@ -157,6 +176,7 @@ export async function startServer({
           resolve();
         });
       });
+      lastError = null;
       break;
     } catch (err) {
       lastError = err;

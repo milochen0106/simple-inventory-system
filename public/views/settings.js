@@ -13,8 +13,7 @@ export async function render(element, params) {
   // 載入設定
   let settings = {};
   try {
-    const data = await api.get('/api/settings');
-    settings = data.data || {};
+    settings = (await api.get('/api/settings')) || {};
   } catch (err) {
     wrap.replaceChildren(
       el('div', { class: 'field-error', style: { color: '#b3261e' } }, `載入設定失敗：${err.message}`)
@@ -122,8 +121,8 @@ export async function render(element, params) {
             try {
               const data = await api.post('/api/settings/backup', {});
               lastBackupDisplay.textContent = new Date().toLocaleString();
-              backupDirDisplay.textContent = data.data?.path || 'backups/';
-              alert(`已備份至：${data.data?.path}`);
+              backupDirDisplay.textContent = data?.path || 'backups/';
+              alert(`已備份至：${data?.path || 'backups/'}`);
             } catch (err) {
               alert(err.message || '備份失敗');
             }
@@ -150,8 +149,7 @@ export async function render(element, params) {
 
   // 載入稽核紀錄
   try {
-    const data = await api.get('/api/settings/audit?limit=50');
-    const rows = data.data || [];
+    const rows = (await api.get('/api/settings/audit?limit=50')) || [];
     const auditWrap = document.getElementById('audit-wrap');
     if (rows.length === 0) {
       auditWrap.replaceChildren(el('div', { class: 'empty-state' }, '尚無稽核紀錄。'));
@@ -177,8 +175,8 @@ export async function render(element, params) {
             ))
           )
         )
-      )
-    );
+      );
+    }
   } catch (err) {
     document.getElementById('audit-wrap').replaceChildren(
       el('div', { class: 'field-error', style: { color: '#b3261e' } }, `載入稽核失敗：${err.message}`)

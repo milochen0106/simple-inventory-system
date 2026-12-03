@@ -56,6 +56,16 @@ test('HTTP API server', async (t) => {
     await t.test('static file handler refuses path traversal', async () => {
       const res = await fetch(`${baseUrl}/../../src/db.mjs`);
       assert.equal(res.status, 404);
+      const resDb = await fetch(`${baseUrl}/src/db.mjs`);
+      assert.equal(resDb.status, 404);
+    });
+
+    await t.test('static file handler serves .mjs, /shared/domain.mjs, and /src/errors.mjs with JS MIME type', async () => {
+      for (const path of ['/lib/dom.mjs', '/lib/api.mjs', '/shared/domain.mjs', '/src/errors.mjs']) {
+        const res = await fetch(`${baseUrl}${path}`);
+        assert.equal(res.status, 200, `expected 200 for ${path}`);
+        assert.match(res.headers.get('content-type') || '', /application\/javascript/, `expected JS mime for ${path}`);
+      }
     });
 
     await t.test('POST /api/suppliers creates supplier', async () => {
