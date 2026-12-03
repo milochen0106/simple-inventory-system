@@ -1,0 +1,49 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb, migrate, nextDocNo, tx, writeAudit } from '../src/db.mjs';
+
+test('migrate creates all tables and is idempotent', () => {
+  const db = openDb();
+  migrate(db); // 第二次不得爆
+  const names = db.prepare(
+    "select name from sqlite_master where type='table' order by name"
+  ).all().map(r => r.name);
+  for (const t of ['products','suppliers','customers','purchases','purchase_items',
+                   'stock_lots','sales','sale_items','sale_allocations',
+                   'statements','settings','doc_sequences','audit_log']) {
+    assert.ok(names.includes(t), `missing table ${t}`);
+  }
+});
+
+test('foreign keys are enforced', () => {
+  const db = openDb();
+  assert.throws(() => {
+    db.prepare("insert into purchase_items (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd) values (999, 999, 1, 'pcs', 1, 1, 1)").run();
+  });
+});
+
+test('nextDocNo increments per day and resets on new day', () => {
+  const db = openDb();
+  assert.equal(nextDocNo(db, 'purchase', '2026-12-03'), 'P-20261203-01');
+  assert.equal(nextDocNo(db, 'purchase', '2026-12-03'), 'P-20261203-02');
+  assert.equal(nextDocNo(db, 'purchase', '2026-12-04'), 'P-20261204-01');
+  assert.equal(nextDocNo(db, 'sale', '2026-12-03'), 'S-20261203-01');
+});
+
+test('tx rolls back on throw', () => {
+  const db = openDb();
+  assert.throws(() => tx(db, () => {
+    db.prepare("insert into settings (key, value) values ('a','1')").run();
+    throw new Error('boom');
+  }));
+  assert.equal(db.prepare("select count(*) c from settings where key='a'").get().c, 0);
+});
+
+test('writeAudit stores before/after as JSON and accepts null', () => {
+  const db = openDb();
+  writeAudit(db, { action: 'delete', table: 'sales', recordId: 7, before: { total: 100 }, after: null });
+  const row = db.prepare('select * from audit_log').get();
+  assert.equal(row.record_id, 7);
+  assert.deepEqual(JSON.parse(row.before_json), { total: 100 });
+  assert.equal(row.after_json, null);
+});
