@@ -1,0 +1,276 @@
+// 供應商 / 客戶主檔 CRUD。
+//
+// 兩張表結構相同，對外共用一支 API。表名只從下方常數取得，
+// 任何情況都不把使用者輸入拼進 SQL 的表名。
+import { AppError } from '../errors.mjs';
+import { nowIso, tx } from '../db.mjs';
+
+const PARTY_TABLES = Object.freeze({
+  supplier: 'suppliers',
+  customer: 'customers',
+});
+
+// 各類型對應的交易單據與累計金額表示式。
+// 供應商應付 = 含稅貨款（CNY）× 該筆匯率；關稅與運費付給海關／報關行，不算應付。
+const PARTY_DOCS = Object.freeze({
+  supplier: {
+    table: 'purchases',
+    column: 'supplier_id',
+    label: '進貨',
+    totalExpr: 'cast(round(total_cny * exchange_rate) as integer)',
+  },
+  customer: {
+    table: 'sales',
+    column: 'customer_id',
+    label: '銷貨',
+    totalExpr: 'total_twd',
+  },
+});
+
+function partyTable(kind) {
+  const table = PARTY_TABLES[kind];
+  if (!table) {
+    throw new AppError(
+      `往來對象類型「${kind}」不正確，必須是 supplier 或 customer`,
+      'BAD_REQUEST',
+      { kind },
+    );
+  }
+  return table;
+}
+
+function partyLabel(kind) {
+  return kind === 'supplier' ? '供應商' : '客戶';
+}
+
+function notFound(kind, id) {
+  return new AppError(`找不到${partyLabel(kind)}（id：${id}）`, 'NOT_FOUND', { kind, id });
+}
+
+function requireName(value) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new AppError('名稱不可空白', 'BAD_REQUEST');
+  }
+  return value.trim();
+}
+
+function normalizePaymentType(kind, value) {
+  if (kind === 'customer') {
+    if (value != null && value !== 'monthly') {
+      throw new AppError(
+        '客戶的結帳方式固定為 monthly（月結）',
+        'BAD_REQUEST',
+        { payment_type: value },
+      );
+    }
+    return 'monthly';
+  }
+
+  const type = value ?? 'monthly';
+  if (type !== 'prepaid' && type !== 'monthly') {
+    throw new AppError(
+      `結帳方式「${type}」不正確，必須是 prepaid（現付）或 monthly（月結）`,
+      'BAD_REQUEST',
+      { payment_type: type },
+    );
+  }
+  return type;
+}
+
+function normalizeIsActive(value) {
+  if (value !== 0 && value !== 1) {
+    throw new AppError(
+      '啟用狀態必須是 0（停用）或 1（啟用）',
+      'BAD_REQUEST',
+      { is_active: value },
+    );
+  }
+  return value;
+}
+
+function optionalText(value) {
+  if (value == null || value === '') return null;
+  return String(value);
+}
+
+/**
+ * 列出供應商或客戶。q 對公司名 / 聯絡人 / 電話 / 統編 / 備註做 LIKE 模糊比對。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {'supplier'|'customer'} kind
+ * @param {{ q?: string, includeInactive?: boolean }} [opts]
+ */
+export function listParties(db, kind, { q = '', includeInactive = false } = {}) {
+  const table = partyTable(kind);
+  const where = [];
+  const params = [];
+
+  if (!includeInactive) where.push('is_active = 1');
+
+  const keyword = typeof q === 'string' ? q.trim() : '';
+  if (keyword) {
+    const like = `%${keyword}%`;
+    where.push('(name like ? or contact like ? or phone like ? or tax_id like ? or note like ?)');
+    params.push(like, like, like, like, like);
+  }
+
+  const sql = `select * from ${table}${where.length ? ` where ${where.join(' and ')}` : ''} order by id`;
+  return db.prepare(sql).all(...params);
+}
+
+/**
+ * 取得單一供應商 / 客戶，附累計金額與單據筆數。
+ *
+ * total_cents / unpaid_cents 一律為台幣分：
+ *   - 供應商：Σ(含稅貨款 CNY × 匯率)，不含關稅與運費。
+ *   - 客戶：Σ(含稅銷貨 TWD)。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {'supplier'|'customer'} kind
+ * @param {number} id
+ */
+export function getParty(db, kind, id) {
+  const table = partyTable(kind);
+  const party = db.prepare(`select * from ${table} where id = ?`).get(id);
+  if (!party) throw notFound(kind, id);
+
+  const docs = PARTY_DOCS[kind];
+  const totals = db.prepare(
+    `select
+       coalesce(sum(${docs.totalExpr}), 0) as total_cents,
+       coalesce(sum(case when paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
+       count(*) as doc_count
+     from ${docs.table}
+     where ${docs.column} = ?`,
+  ).get(id);
+
+  return {
+    ...party,
+    total_cents: Number(totals.total_cents),
+    unpaid_cents: Number(totals.unpaid_cents),
+    doc_count: Number(totals.doc_count),
+  };
+}
+
+/**
+ * 新增供應商或客戶，回傳新 id。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {'supplier'|'customer'} kind
+ * @param {{ name: string, contact?: string|null, phone?: string|null,
+ *           tax_id?: string|null, payment_type?: 'prepaid'|'monthly',
+ *           note?: string|null }} data
+ */
+export function createParty(db, kind, data = {}) {
+  const table = partyTable(kind);
+  const name = requireName(data.name);
+  const paymentType = normalizePaymentType(kind, data.payment_type);
+
+  const result = db.prepare(
+    `insert into ${table} (name, contact, phone, tax_id, payment_type, note, is_active)
+          values (?, ?, ?, ?, ?, ?, 1)`,
+  ).run(
+    name,
+    optionalText(data.contact),
+    optionalText(data.phone),
+    optionalText(data.tax_id),
+    paymentType,
+    optionalText(data.note),
+  );
+
+  return Number(result.lastInsertRowid);
+}
+
+/**
+ * 更新供應商或客戶。支援部分更新（例如只切換 is_active）。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {'supplier'|'customer'} kind
+ * @param {number} id
+ * @param {object} data
+ */
+export function updateParty(db, kind, id, data = {}) {
+  const table = partyTable(kind);
+  const exists = db.prepare(`select id from ${table} where id = ?`).get(id);
+  if (!exists) throw notFound(kind, id);
+
+  const sets = [];
+  const params = [];
+
+  if (Object.hasOwn(data, 'name')) {
+    sets.push('name = ?');
+    params.push(requireName(data.name));
+  }
+  if (Object.hasOwn(data, 'contact')) {
+    sets.push('contact = ?');
+    params.push(optionalText(data.contact));
+  }
+  if (Object.hasOwn(data, 'phone')) {
+    sets.push('phone = ?');
+    params.push(optionalText(data.phone));
+  }
+  if (Object.hasOwn(data, 'tax_id')) {
+    sets.push('tax_id = ?');
+    params.push(optionalText(data.tax_id));
+  }
+  if (Object.hasOwn(data, 'payment_type')) {
+    sets.push('payment_type = ?');
+    params.push(normalizePaymentType(kind, data.payment_type));
+  }
+  if (Object.hasOwn(data, 'note')) {
+    sets.push('note = ?');
+    params.push(optionalText(data.note));
+  }
+  if (Object.hasOwn(data, 'is_active')) {
+    sets.push('is_active = ?');
+    params.push(normalizeIsActive(data.is_active));
+  }
+
+  if (sets.length === 0) return;
+
+  sets.push('updated_at = ?');
+  params.push(nowIso(), id);
+
+  db.prepare(`update ${table} set ${sets.join(', ')} where id = ?`).run(...params);
+}
+
+/**
+ * 刪除供應商或客戶。有交易單據或對帳單引用時不可刪除，只能停用。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {'supplier'|'customer'} kind
+ * @param {number} id
+ */
+export function deleteParty(db, kind, id) {
+  const table = partyTable(kind);
+  const docs = PARTY_DOCS[kind];
+
+  tx(db, () => {
+    const exists = db.prepare(`select id from ${table} where id = ?`).get(id);
+    if (!exists) throw notFound(kind, id);
+
+    const docRefs = Number(
+      db.prepare(`select count(*) as c from ${docs.table} where ${docs.column} = ?`).get(id).c,
+    );
+    if (docRefs > 0) {
+      throw new AppError(
+        `此${partyLabel(kind)}已有${docs.label}紀錄，不能刪除，請改為停用`,
+        'CONFLICT',
+        { kind, id },
+      );
+    }
+
+    const statementRefs = Number(
+      db.prepare('select count(*) as c from statements where type = ? and party_id = ?').get(kind, id).c,
+    );
+    if (statementRefs > 0) {
+      throw new AppError(
+        `此${partyLabel(kind)}已有對帳單紀錄，不能刪除，請改為停用`,
+        'CONFLICT',
+        { kind, id },
+      );
+    }
+
+    db.prepare(`delete from ${table} where id = ?`).run(id);
+  });
+}
