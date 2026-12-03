@@ -4,7 +4,7 @@ import { buildProductRows, buildProductListQuery } from '../public/views/product
 import { buildPurchaseTotals, validatePurchaseForm, buildPurchaseListQuery, purchaseRowClass } from '../public/views/purchases.js';
 import { buildSaleTotals, validateSaleForm, buildSaleListQuery, saleRowClass } from '../public/views/sales.js';
 import { buildPartySummary, buildPartyRows, buildPartyPayload } from '../public/views/_party.js';
-import { statementUrl, groupRowsForPrint } from '../public/views/statements.js';
+import { statementUrl, groupRowsForPrint, buildStatementSummaryCards } from '../public/views/statements.js';
 import { buildDashboardCards } from '../public/views/dashboard.js';
 
 test('buildProductRows marks low stock with a warning flag', () => {
@@ -306,4 +306,34 @@ test('buildPartyPayload omits payment_type for customers', () => {
   assert.equal(payload.mobile, '');
   assert.equal(payload.fax, '');
   assert.equal(payload.address, '');
+});
+
+test('buildStatementSummaryCards returns reconciliation cards with doc count and totals', () => {
+  const cards = buildStatementSummaryCards({
+    rows: [
+      { doc_id: 10, net: 10000, tax: 500, gross: 10500 },
+      { doc_id: 10, net: 5000, tax: 250, gross: 5250 },
+      { doc_id: 11, net: 20000, tax: 1000, gross: 21000 },
+    ],
+    totals: { net: 35000, tax: 1750, gross: 36750, paid: 10500, balance: 26250, currency: 'TWD' },
+  }, 'customer');
+  assert.equal(cards.length, 6);
+  assert.deepEqual(cards.map((c) => c.label), ['單據數', '未稅金額', '稅額', '含稅金額', '已收款', '應收餘額']);
+  assert.equal(cards[0].value, '2');
+  assert.equal(cards[1].value, '350.00');
+  assert.equal(cards[2].value, '17.50');
+  assert.equal(cards[3].value, '367.50');
+  assert.equal(cards[4].value, '105.00');
+  assert.equal(cards[5].value, '262.50');
+  assert.equal(cards[5].tone, 'danger');
+});
+
+test('buildStatementSummaryCards uses supplier labels and no danger tone when settled', () => {
+  const cards = buildStatementSummaryCards({
+    rows: [],
+    totals: { net: 0, tax: 0, gross: 0, paid: 0, balance: 0, currency: 'CNY' },
+  }, 'supplier');
+  assert.deepEqual(cards.map((c) => c.label), ['單據數', '未稅金額', '稅額', '含稅金額', '已付款', '應付餘額']);
+  assert.equal(cards[0].value, '0');
+  assert.equal(cards[5].tone, '');
 });
