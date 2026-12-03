@@ -111,8 +111,8 @@ export function listParties(db, kind, { q = '', includeInactive = false } = {}) 
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
-    where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.tax_id like ? or p.note like ?)');
-    params.push(like, like, like, like, like);
+    where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.mobile like ? or p.fax like ? or p.address like ? or p.tax_id like ? or p.note like ?)');
+    params.push(like, like, like, like, like, like, like, like);
   }
 
   const sql = `
@@ -174,6 +174,7 @@ export function getParty(db, kind, id) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {'supplier'|'customer'} kind
  * @param {{ name: string, contact?: string|null, phone?: string|null,
+ *           mobile?: string|null, fax?: string|null, address?: string|null,
  *           tax_id?: string|null, payment_type?: 'prepaid'|'monthly',
  *           note?: string|null }} data
  */
@@ -183,12 +184,15 @@ export function createParty(db, kind, data = {}) {
   const paymentType = normalizePaymentType(kind, data.payment_type);
 
   const result = db.prepare(
-    `insert into ${table} (name, contact, phone, tax_id, payment_type, note, is_active)
-          values (?, ?, ?, ?, ?, ?, 1)`,
+    `insert into ${table} (name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active)
+          values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
   ).run(
     name,
     optionalText(data.contact),
     optionalText(data.phone),
+    optionalText(data.mobile),
+    optionalText(data.fax),
+    optionalText(data.address),
     optionalText(data.tax_id),
     paymentType,
     optionalText(data.note),
@@ -224,6 +228,18 @@ export function updateParty(db, kind, id, data = {}) {
   if (Object.hasOwn(data, 'phone')) {
     sets.push('phone = ?');
     params.push(optionalText(data.phone));
+  }
+  if (Object.hasOwn(data, 'mobile')) {
+    sets.push('mobile = ?');
+    params.push(optionalText(data.mobile));
+  }
+  if (Object.hasOwn(data, 'fax')) {
+    sets.push('fax = ?');
+    params.push(optionalText(data.fax));
+  }
+  if (Object.hasOwn(data, 'address')) {
+    sets.push('address = ?');
+    params.push(optionalText(data.address));
   }
   if (Object.hasOwn(data, 'tax_id')) {
     sets.push('tax_id = ?');

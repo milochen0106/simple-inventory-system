@@ -148,6 +148,69 @@ test('HTTP API server', async (t) => {
       const prodBody = await prodRes.json();
       assert.ok(prodBody.data.some((p) => p.recent_purchase_price != null && p.recent_sale_price != null));
     });
+
+    await t.test('supplier/customer API supports mobile, fax, address', async () => {
+      const createRes = await fetch(`${baseUrl}/api/suppliers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'API供應商',
+          contact: '聯絡人',
+          phone: '02-11110000',
+          mobile: '0912-000-001',
+          fax: '02-22220000',
+          address: '台北市信義區測試路1號',
+          payment_type: 'monthly',
+        }),
+      });
+      assert.equal(createRes.status, 200);
+      const created = await createRes.json();
+      const id = created.data.id;
+      assert.ok(id);
+
+      const getRes = await fetch(`${baseUrl}/api/suppliers/${id}`);
+      assert.equal(getRes.status, 200);
+      const got = await getRes.json();
+      assert.equal(got.data.mobile, '0912-000-001');
+      assert.equal(got.data.fax, '02-22220000');
+      assert.equal(got.data.address, '台北市信義區測試路1號');
+      assert.equal(got.data.phone, '02-11110000');
+
+      const listRes = await fetch(`${baseUrl}/api/suppliers?q=0912-000-001`);
+      assert.equal(listRes.status, 200);
+      const listed = await listRes.json();
+      assert.ok(listed.data.some((s) => s.id === id && s.mobile === '0912-000-001' && s.address === '台北市信義區測試路1號'));
+
+      const putRes = await fetch(`${baseUrl}/api/suppliers/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '0933-444-555', fax: null, address: '新地址' }),
+      });
+      assert.equal(putRes.status, 200);
+      const afterPut = await (await fetch(`${baseUrl}/api/suppliers/${id}`)).json();
+      assert.equal(afterPut.data.mobile, '0933-444-555');
+      assert.equal(afterPut.data.fax, null);
+      assert.equal(afterPut.data.address, '新地址');
+      assert.equal(afterPut.data.phone, '02-11110000');
+
+      const cRes = await fetch(`${baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'API客戶',
+          phone: '03-1234567',
+          mobile: '0955-666-777',
+          fax: '03-7654321',
+          address: '桃園市中壢區範例街9號',
+        }),
+      });
+      assert.equal(cRes.status, 200);
+      const cid = (await cRes.json()).data.id;
+      const cGot = await (await fetch(`${baseUrl}/api/customers/${cid}`)).json();
+      assert.equal(cGot.data.mobile, '0955-666-777');
+      assert.equal(cGot.data.fax, '03-7654321');
+      assert.equal(cGot.data.address, '桃園市中壢區範例街9號');
+    });
   } finally {
     await close();
     rmSync(tmpDir, { recursive: true, force: true });
