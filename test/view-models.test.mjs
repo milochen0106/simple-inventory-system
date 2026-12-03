@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildProductRows } from '../public/views/products.js';
 import { buildPurchaseTotals, validatePurchaseForm } from '../public/views/purchases.js';
+import { buildSaleTotals, validateSaleForm } from '../public/views/sales.js';
 
 test('buildProductRows marks low stock with a warning flag', () => {
   const rows = buildProductRows([{ id: 1, name: 'O-Ring', stock_qty: 80, safety_stock: 100 }]);
@@ -98,4 +99,30 @@ test('form accepts valid purchase', () => {
     items: [{ product_id: 1, qty: 10, unit_price_cny: 1000, price_unit: 'pcs' }],
   });
   assert.equal(result.ok, true);
+});
+
+test('buildSaleTotals computes tax on the document total', () => {
+  const t = buildSaleTotals({ tax_rate: 0.05, items: [
+    { qty: 500, unit_price_twd: 120, price_unit: 'pcs' },
+    { qty: 300, unit_price_twd: 12000, price_unit: '100pcs' },
+  ]});
+  assert.equal(t.subtotal_twd, 96000);
+  assert.equal(t.tax_twd, 4800);
+  assert.equal(t.total_twd, 100800);
+});
+
+test('validateSaleForm flags a line exceeding available stock', () => {
+  const v = validateSaleForm({ customer_id: 1, date: '2026-12-03', items: [{ product_id: 1, qty: 600 }] }, { 1: 420 });
+  assert.equal(v.ok, false);
+  assert.match(v.errors[0], /庫存不足/);
+});
+
+test('validateSaleForm sums duplicate lines of the same product before checking stock', () => {
+  const v = validateSaleForm({ customer_id: 1, date: '2026-12-03', items: [{ product_id: 1, qty: 300 }, { product_id: 1, qty: 300 }] }, { 1: 420 });
+  assert.equal(v.ok, false);
+});
+
+test('validateSaleForm passes when stock is sufficient', () => {
+  const v = validateSaleForm({ customer_id: 1, date: '2026-12-03', items: [{ product_id: 1, qty: 100 }] }, { 1: 420 });
+  assert.equal(v.ok, true);
 });
