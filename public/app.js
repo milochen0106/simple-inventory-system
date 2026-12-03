@@ -7,8 +7,8 @@ const VIEWS = {
   products: () => import('./views/products.js'),
   purchases: () => import('./views/purchases.js'),
   sales: () => import('./views/sales.js'),
-  suppliers: () => import('./views/suppliers.mjs'),
-  customers: () => import('./views/customers.mjs'),
+  suppliers: () => import('./views/suppliers.js'),
+  customers: () => import('./views/customers.js'),
   statements: () => import('./views/statements.mjs'),
   settings: () => import('./views/settings.mjs'),
 };

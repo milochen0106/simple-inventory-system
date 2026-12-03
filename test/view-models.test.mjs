@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { buildProductRows } from '../public/views/products.js';
 import { buildPurchaseTotals, validatePurchaseForm } from '../public/views/purchases.js';
 import { buildSaleTotals, validateSaleForm } from '../public/views/sales.js';
+import { buildPartySummary } from '../public/views/_party.js';
 
 test('buildProductRows marks low stock with a warning flag', () => {
   const rows = buildProductRows([{ id: 1, name: 'O-Ring', stock_qty: 80, safety_stock: 100 }]);
@@ -125,4 +126,17 @@ test('validateSaleForm sums duplicate lines of the same product before checking 
 test('validateSaleForm passes when stock is sufficient', () => {
   const v = validateSaleForm({ customer_id: 1, date: '2026-12-03', items: [{ product_id: 1, qty: 100 }] }, { 1: 420 });
   assert.equal(v.ok, true);
+});
+
+test('buildPartySummary renders unpaid in red flag when over zero', () => {
+  const s = buildPartySummary({ total_cents: 500000, unpaid_cents: 120000 });
+  assert.equal(s.isOverdue, true);
+  assert.equal(s.unpaidText, '1,200.00');
+});
+
+test('buildPartySummary handles zero documents', () => {
+  const s = buildPartySummary({ total_cents: 0, unpaid_cents: 0 });
+  assert.equal(s.isOverdue, false);
+  assert.equal(s.totalText, '0.00');
+  assert.equal(s.unpaidText, '0.00');
 });
