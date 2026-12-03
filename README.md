@@ -106,7 +106,7 @@ powershell -ExecutionPolicy Bypass -File scripts/make-runtime.ps1
 ## Design Decisions
 
 - **All money as integer cents**: Avoids floating-point errors; display divides by 100
-- **Weighted moving average costing**: `products.stock_qty` and `products.avg_cost_twd` are updated on purchase create/edit/delete; sales snapshot COGS as `roundHalfUp(qty × avg_cost_twd)` without changing avg cost
+- **Weighted moving average costing**: `products.stock_qty` and `products.avg_cost_twd` are updated on purchase create/edit/delete; sales snapshot COGS as `roundHalfUp(qty × avg_cost_twd)` without changing avg cost. **Editing a sale's items** restores old stock and reissues at the **current** `avg_cost_twd` (COGS is recalculated at re-edit time), while header/tax-only edits keep existing cost snapshots.
 - **Exchange rate locked per purchase**: Historical costs are never rewritten by rate changes
 - **Monthly accounting period**: 26th–25th, not calendar month
 - **Statement locking**: `issued` and `paid` statements lock the period; must void before editing

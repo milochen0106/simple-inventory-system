@@ -337,3 +337,30 @@ test('reversal guard rejects negative remain_avg with CONFLICT and rollback', ()
     { stock_qty: 11, avg_cost_twd: 50 },
   );
 });
+
+test('reversal tolerates tiny negative floating-point remain_avg as zero', () => {
+  const { db, supplierId, productId } = setup();
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_cny: 3 }],
+      { exchange_rate: 1, tax_rate: 0, tax_in_cost: false, customs_duty_twd: 0, freight_twd: 0 },
+    ),
+  );
+
+  // Construct boundary state: (0.3*1 - 0.1*3) / (0.3-0.1) yields a tiny negative
+  // float due to IEEE-754 representation; mathematically it is 0.
+  db.prepare(
+    'update purchase_items set landed_unit_cost_twd = 3 where purchase_id = ?',
+  ).run(created.id);
+  db.prepare(
+    'update products set stock_qty = 0.3, avg_cost_twd = 1 where id = ?',
+  ).run(productId);
+
+  deletePurchase(db, created.id);
+
+  const product = getProduct(db, productId);
+  assert.ok(Math.abs(product.stock_qty - 0.2) < 1e-9);
+  assert.equal(product.avg_cost_twd, 0);
+});

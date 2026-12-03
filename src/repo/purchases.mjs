@@ -423,7 +423,7 @@ export function assertPurchaseMutable(db, id) {
  * remain_qty <= QTY_EPSILON => stock 0, avg 0
  * else remain_avg = roundHalfUp((current_qty*current_avg - in_qty*in_cost) / remain_qty)
  *
- * remain_avg < 0 或非有限數 => CONFLICT 回滾。
+ * remain_avg < -QTY_EPSILON 或非有限數 => CONFLICT 回滾；|remain_avg| 的極小浮點誤差視為 0。
  */
 function reversePurchaseStock(db, purchaseId) {
   const items = db.prepare(
@@ -471,7 +471,8 @@ function reversePurchaseStock(db, purchaseId) {
       remainAvg = 0;
     } else {
       const rawRemainAvg = (currentQty * currentAvg - inQty * inCost) / remainQty;
-      if (!Number.isFinite(rawRemainAvg) || rawRemainAvg < 0) {
+      // 浮點運算可能在理論為 0 時產生極小負值；容忍 QTY_EPSILON 內的誤差。
+      if (!Number.isFinite(rawRemainAvg) || rawRemainAvg < -QTY_EPSILON) {
         const product = getProductName.get(item.product_id);
         throw new AppError(
           `回沖商品「${product.name}」的移動平均成本異常，已回滾此操作`,
@@ -484,7 +485,8 @@ function reversePurchaseStock(db, purchaseId) {
           },
         );
       }
-      remainAvg = roundHalfUp(rawRemainAvg);
+      const safeRemainAvg = rawRemainAvg < 0 ? 0 : rawRemainAvg;
+      remainAvg = roundHalfUp(safeRemainAvg);
     }
 
     updateStock.run(finalQty, remainAvg, nowIso(), item.product_id);
