@@ -10,7 +10,7 @@ const VIEWS = {
   suppliers: () => import('./views/suppliers.js'),
   customers: () => import('./views/customers.js'),
   statements: () => import('./views/statements.js'),
-  settings: () => import('./views/settings.mjs'),
+  settings: () => import('./views/settings.js'),
 };
 
 const NAV_ITEMS = [

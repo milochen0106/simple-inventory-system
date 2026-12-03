@@ -6,6 +6,7 @@
 //   500 時只回「系統發生錯誤，請重試」，完整錯誤寫 console.error，不洩漏堆疊。
 
 import { AppError } from '../errors.mjs';
+import { backupDb, pruneBackups } from '../backup.mjs';
 
 const STATUS_BY_CODE = {
   BAD_REQUEST: 400,
@@ -364,8 +365,20 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/settings/backup', async (req, res) => {
-    // 實作在 Task 19；這裡先回傳 ok，前端可呼叫後續補完整。
-    sendJson(res, 200, { data: { ok: true, note: 'backup 將在後續任務完成' } });
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const dir = q.dir || 'backups';
+    const path = backupDb(db, dir);
+    pruneBackups(dir, 7);
+    sendJson(res, 200, { data: { path } });
+  });
+
+  router.add('GET', '/api/settings/audit', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const limit = Number(q.limit ?? 50);
+    const rows = db.prepare(
+      'select at, action, table_name, record_id, note from audit_log order by at desc limit ?',
+    ).all(limit);
+    sendJson(res, 200, { data: rows });
   });
 
   return r;
