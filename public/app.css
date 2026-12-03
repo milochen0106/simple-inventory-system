@@ -1,6 +1,6 @@
 /* 簡易進銷存系統 — 視覺系統 */
 :root {
-  /* 色彩：暖紙底、墨色文字、深苔綠主色、琥珀輔色 */
+  /* 色彩：暖紙底、墨色文字、深苔綠主色、警示橘 */
   --bg: #f4f1ea;
   --bg-deep: #ebe6dc;
   --surface: #fffdf9;
@@ -15,13 +15,16 @@
   --primary-hover: #1b5043;
   --primary-soft: #e7f0ec;
   --primary-muted: #d5e5de;
-  --accent: #b07a2a;
-  --accent-soft: #f5ecd9;
+  --purchase: #246353;
+  --purchase-soft: #e7f0ec;
+  --sale: #4f46e5;
+  --sale-soft: #eef2ff;
   --danger: #b83a2f;
   --danger-hover: #962e25;
   --danger-soft: #fdeae8;
   --success: #246353;
-  --warning: #b07a2a;
+  --warning: #b45309;
+  --warning-soft: #fffbeb;
 
   /* 導覽 */
   --nav-bg: #1c2521;
@@ -614,8 +617,10 @@ textarea:focus {
 }
 
 .stat-card.is-accent::before { background: var(--primary); }
-.stat-card.is-warn::before { background: var(--accent); }
+.stat-card.is-warn::before { background: var(--warning); }
 .stat-card.is-danger::before { background: var(--danger); }
+.stat-card.is-purchase::before { background: var(--purchase); }
+.stat-card.is-sale::before { background: var(--sale); }
 
 .stat-label {
   font-size: 12px;
@@ -748,8 +753,8 @@ textarea:focus {
 }
 
 .badge-warn {
-  color: #8a5a10;
-  background: var(--accent-soft);
+  color: #9a3412;
+  background: var(--warning-soft);
 }
 
 .badge-danger {
@@ -760,6 +765,16 @@ textarea:focus {
 .badge-muted {
   color: var(--muted);
   background: #efece5;
+}
+
+.badge-purchase {
+  color: var(--purchase);
+  background: var(--purchase-soft);
+}
+
+.badge-sale {
+  color: var(--sale);
+  background: var(--sale-soft);
 }
 
 /* ========== 詳情頁 ========== */
@@ -897,6 +912,23 @@ tr.row-low td {
 tr.row-low:hover td {
   background: #fff1ef;
 }
+
+tr.row-purchase > td:first-child,
+tr.row-sale > td:first-child {
+  position: relative;
+}
+tr.row-purchase > td:first-child::before,
+tr.row-sale > td:first-child::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+}
+tr.row-purchase > td:first-child::before { background: var(--purchase); }
+tr.row-sale > td:first-child::before { background: var(--sale); }
 
 /* ========== 表單內聯排版輔助 ========== */
 .form-row {
