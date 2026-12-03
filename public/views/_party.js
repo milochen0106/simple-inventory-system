@@ -14,6 +14,22 @@ export function buildPartySummary(party) {
   };
 }
 
+/** 將表單值整理成 API payload（純函式，可測）。 */
+export function buildPartyPayload(form, kind) {
+  const payload = {
+    name: String(form.name ?? '').trim(),
+    contact: String(form.contact ?? '').trim(),
+    phone: String(form.phone ?? '').trim(),
+    mobile: String(form.mobile ?? '').trim(),
+    fax: String(form.fax ?? '').trim(),
+    address: String(form.address ?? '').trim(),
+    tax_id: String(form.tax_id ?? '').trim(),
+    note: String(form.note ?? '').trim(),
+  };
+  if (kind === 'supplier') payload.payment_type = String(form.payment_type ?? 'monthly').trim() || 'monthly';
+  return payload;
+}
+
 /** 建立供應商／客戶列表列資料。 */
 export function buildPartyRows(parties) {
   return parties.map((p) => ({
@@ -21,6 +37,9 @@ export function buildPartyRows(parties) {
     name: p.name,
     contact: p.contact ?? '',
     phone: p.phone ?? '',
+    mobile: p.mobile ?? '',
+    fax: p.fax ?? '',
+    address: p.address ?? '',
     tax_id: p.tax_id ?? '',
     payment_type: p.payment_type ?? '',
     is_active: p.is_active ?? 1,
@@ -47,7 +66,7 @@ async function renderPartyList(kind, element) {
   const searchInput = el('input', {
     type: 'search',
     class: 'search-input',
-    placeholder: `搜尋${partyLabel}名稱、聯絡人、電話…`,
+    placeholder: `搜尋${partyLabel}名稱、聯絡人、電話、手機、地址…`,
   });
 
   const activeOnly = el('input', { type: 'checkbox', checked: true, id: `${kind}-active-only` });
@@ -98,6 +117,9 @@ async function renderPartyList(kind, element) {
       return String(p.name ?? '').toLowerCase().includes(q)
         || String(p.contact ?? '').toLowerCase().includes(q)
         || String(p.phone ?? '').toLowerCase().includes(q)
+        || String(p.mobile ?? '').toLowerCase().includes(q)
+        || String(p.fax ?? '').toLowerCase().includes(q)
+        || String(p.address ?? '').toLowerCase().includes(q)
         || String(p.tax_id ?? '').toLowerCase().includes(q);
     });
 
@@ -116,14 +138,13 @@ async function renderPartyList(kind, element) {
     const headerCols = [
       el('th', {}, '名稱'),
       el('th', {}, '聯絡人'),
-      el('th', {}, '電話'),
-      el('th', {}, '統編'),
-      kind === 'supplier' ? el('th', {}, '結帳方式') : el('th', {}, '狀態'),
-      el('th', { class: 'numeric' }, '單據數'),
-      el('th', { class: 'numeric' }, '累計金額'),
+      el('th', {}, '手機/家用電話'),
+      el('th', {}, '地址'),
+      kind === 'supplier' ? el('th', {}, '結帳方式') : null,
       el('th', { class: 'numeric' }, kind === 'supplier' ? '未付款' : '未收款'),
+      el('th', {}, '狀態'),
       el('th', {}, '操作'),
-    ];
+    ].filter(Boolean);
 
     const header = el('thead', {}, el('tr', {}, ...headerCols));
 
@@ -132,20 +153,23 @@ async function renderPartyList(kind, element) {
       const statusBadge = row.is_active
         ? el('span', { class: 'badge badge-ok' }, '啟用')
         : el('span', { class: 'badge badge-muted' }, '停用');
+      const phoneText = row.mobile || row.phone || '—';
+      const addressText = row.address
+        ? (row.address.length > 18 ? `${row.address.slice(0, 18)}…` : row.address)
+        : '—';
 
       return el('tr', {},
         el('td', { style: { fontWeight: '600' } }, row.name),
         el('td', {}, row.contact || '—'),
-        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.phone || '—'),
-        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.tax_id || '—'),
-        kind === 'supplier'
-          ? el('td', {}, el('span', { class: row.payment_type === 'prepaid' ? 'badge badge-warn' : 'badge badge-muted' }, row.payment_type === 'prepaid' ? '現付' : '月結'))
-          : el('td', {}, statusBadge),
-        el('td', { class: 'numeric' }, row.doc_count.toString()),
-        el('td', { class: 'numeric' }, summary.totalText),
+        el('td', { class: 'mono', style: { fontSize: '13px' } }, phoneText),
+        el('td', { style: { fontSize: '13px', maxWidth: '220px' } }, addressText),
+        ...(kind === 'supplier'
+          ? [el('td', {}, el('span', { class: row.payment_type === 'prepaid' ? 'badge badge-warn' : 'badge badge-muted' }, row.payment_type === 'prepaid' ? '現付' : '月結'))]
+          : []),
         el('td', { class: 'numeric', style: summary.isOverdue ? { color: 'var(--danger)', fontWeight: '600' } : {} },
           summary.unpaidText,
         ),
+        el('td', {}, statusBadge),
         el('td', {},
           el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
             el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/${kind}s/${row.id}`; } }, '詳情'),
@@ -186,8 +210,11 @@ async function renderPartyForm(kind, element, party) {
 
   const nameInput = el('input', { type: 'text', value: party?.name ?? '', placeholder: `${partyLabel}名稱（必填）` });
   const contactInput = el('input', { type: 'text', value: party?.contact ?? '', placeholder: '聯絡人' });
-  const phoneInput = el('input', { type: 'text', value: party?.phone ?? '', placeholder: '電話' });
+  const phoneInput = el('input', { type: 'text', value: party?.phone ?? '', placeholder: '家用電話' });
+  const mobileInput = el('input', { type: 'text', value: party?.mobile ?? '', placeholder: '手機號碼' });
+  const faxInput = el('input', { type: 'text', value: party?.fax ?? '', placeholder: '傳真號碼' });
   const taxIdInput = el('input', { type: 'text', value: party?.tax_id ?? '', placeholder: '統一編號' });
+  const addressInput = el('input', { type: 'text', value: party?.address ?? '', placeholder: '地址' });
   const paymentSelect = el('select', {},
     el('option', { value: 'monthly' }, '月結'),
     el('option', { value: 'prepaid' }, '現付'),
@@ -202,14 +229,17 @@ async function renderPartyForm(kind, element, party) {
     onsubmit: async (e) => {
       e.preventDefault();
       errorBox.style.display = 'none';
-      const payload = {
-        name: nameInput.value.trim(),
-        contact: contactInput.value.trim(),
-        phone: phoneInput.value.trim(),
-        tax_id: taxIdInput.value.trim(),
-        note: noteInput.value.trim(),
-      };
-      if (kind === 'supplier') payload.payment_type = paymentSelect.value;
+      const payload = buildPartyPayload({
+        name: nameInput.value,
+        contact: contactInput.value,
+        phone: phoneInput.value,
+        mobile: mobileInput.value,
+        fax: faxInput.value,
+        address: addressInput.value,
+        tax_id: taxIdInput.value,
+        note: noteInput.value,
+        payment_type: paymentSelect.value,
+      }, kind);
 
       if (!payload.name) {
         errorBox.textContent = '名稱不可空白';
@@ -232,8 +262,11 @@ async function renderPartyForm(kind, element, party) {
   },
     formField('名稱 *', nameInput),
     formField('聯絡人', contactInput),
-    formField('電話', phoneInput),
+    formField('家用電話', phoneInput),
+    formField('手機', mobileInput),
+    formField('傳真', faxInput),
     formField('統編', taxIdInput),
+    formField('地址', addressInput),
     ...(kind === 'supplier' ? [formField('結帳方式', paymentSelect)] : []),
     formField('備註', noteInput),
     el('div', { style: { gridColumn: '1 / -1' } }, errorBox),

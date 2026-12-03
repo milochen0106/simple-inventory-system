@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { buildProductRows, buildProductListQuery } from '../public/views/products.js';
 import { buildPurchaseTotals, validatePurchaseForm, buildPurchaseListQuery, purchaseRowClass } from '../public/views/purchases.js';
 import { buildSaleTotals, validateSaleForm, buildSaleListQuery, saleRowClass } from '../public/views/sales.js';
-import { buildPartySummary } from '../public/views/_party.js';
+import { buildPartySummary, buildPartyRows, buildPartyPayload } from '../public/views/_party.js';
 import { statementUrl, groupRowsForPrint } from '../public/views/statements.js';
 import { buildDashboardCards } from '../public/views/dashboard.js';
 
@@ -256,4 +256,54 @@ test('buildSaleListQuery supports date range exact date status and sort', () => 
 test('purchase and sale row classes provide visual distinction', () => {
   assert.equal(purchaseRowClass(), 'row-purchase');
   assert.equal(saleRowClass(), 'row-sale');
+});
+
+test('buildPartyRows includes home phone, mobile, fax, address', () => {
+  const rows = buildPartyRows([{
+    id: 1, name: '供應商A', contact: '王小姐', phone: '02-11112222', mobile: '0912-345-678',
+    fax: '02-33334444', address: '台中市西屯區工業一路1號', tax_id: '12345678',
+    payment_type: 'monthly', is_active: 1, total_cents: 10000, unpaid_cents: 2000, doc_count: 2,
+  }]);
+  assert.equal(rows[0].phone, '02-11112222');
+  assert.equal(rows[0].mobile, '0912-345-678');
+  assert.equal(rows[0].fax, '02-33334444');
+  assert.equal(rows[0].address, '台中市西屯區工業一路1號');
+});
+
+test('buildPartyRows defaults missing contact fields to empty strings', () => {
+  const rows = buildPartyRows([{ id: 2, name: '客戶B' }]);
+  assert.equal(rows[0].phone, '');
+  assert.equal(rows[0].mobile, '');
+  assert.equal(rows[0].fax, '');
+  assert.equal(rows[0].address, '');
+});
+
+test('buildPartyPayload maps and trims home phone, mobile, fax, address', () => {
+  const payload = buildPartyPayload({
+    name: ' 名稱 ', contact: ' 聯絡人 ', phone: ' 02-1111 ', mobile: ' 0912 ',
+    fax: ' 02-2222 ', address: ' 台北市信義區 ', tax_id: ' A123 ', note: ' 備註 ',
+    payment_type: 'prepaid',
+  }, 'supplier');
+  assert.deepEqual(payload, {
+    name: '名稱',
+    contact: '聯絡人',
+    phone: '02-1111',
+    mobile: '0912',
+    fax: '02-2222',
+    address: '台北市信義區',
+    tax_id: 'A123',
+    note: '備註',
+    payment_type: 'prepaid',
+  });
+});
+
+test('buildPartyPayload omits payment_type for customers', () => {
+  const payload = buildPartyPayload({
+    name: '客戶', contact: '', phone: '', mobile: '', fax: '', address: '', tax_id: '', note: '',
+    payment_type: 'monthly',
+  }, 'customer');
+  assert.equal(Object.hasOwn(payload, 'payment_type'), false);
+  assert.equal(payload.mobile, '');
+  assert.equal(payload.fax, '');
+  assert.equal(payload.address, '');
 });
