@@ -195,8 +195,10 @@ export async function startServer({
   return { server, port: actualPort, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
-// 直接執行時啟動伺服器
-if (import.meta.url === `file://${process.argv[1]}`) {
+// 直接執行時啟動伺服器（Windows 路徑格式與 file:// URL 不完全相同，
+// 所以以 argv[1] 是否為本檔路徑來判斷）
+const scriptPath = process.argv[1] || '';
+if (scriptPath.toLowerCase().endsWith('server.mjs')) {
   const cliPort = Number(process.argv[2]) || DEFAULT_PORT;
   startServer({ port: cliPort }).then(({ port }) => {
     console.log(`伺服器已啟動：http://${HOST}:${port}/`);
