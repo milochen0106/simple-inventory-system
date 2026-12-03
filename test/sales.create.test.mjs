@@ -341,3 +341,16 @@ test('listSales sorts by amount asc/desc with whitelist fallback', () => {
   // injection/unknown falls back to default date desc
   assert.deepEqual(listSales(db, { sort: 'total_twd; DROP TABLE sales', dir: 'asc' }).map((r) => r.date), ['2026-12-03', '2026-12-02', '2026-12-01']);
 });
+
+test('listSales paid filter: empty paid does not shadow status', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  seedMovingAverageStock(db, supplierId, productId);
+  const line = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }];
+  createSale(db, payload(customerId, line, { date: '2026-12-01' }));
+  createSale(db, payload(customerId, line, { date: '2026-12-02' }));
+  db.prepare("update sales set paid = 1, paid_at = '2026-12-02T00:00:00Z' where date = '2026-12-02'").run();
+
+  assert.deepEqual(listSales(db, { paid: '', status: 'paid' }).map((r) => r.date), ['2026-12-02']);
+  assert.deepEqual(listSales(db, { paid: '', status: 'unpaid' }).map((r) => r.date), ['2026-12-01']);
+  assert.deepEqual(listSales(db, { paid: 0, status: 'paid' }).map((r) => r.date), ['2026-12-01']);
+});

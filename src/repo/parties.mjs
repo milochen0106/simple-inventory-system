@@ -118,6 +118,9 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
 
   if (!includeInactive) where.push('p.is_active = 1');
 
+  // Explicit param: payment_type. Backward-compat alias: status, but ONLY when it is
+  // a party payment type (prepaid|monthly). Other status values are ignored here to
+  // avoid semantic overload with purchases/sales paid-status filtering.
   const paymentTypeFilter = [payment_type, status]
     .map((v) => (typeof v === 'string' ? v.trim() : ''))
     .find((v) => v === 'prepaid' || v === 'monthly');

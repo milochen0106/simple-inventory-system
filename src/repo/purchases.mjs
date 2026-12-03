@@ -755,7 +755,11 @@ export function listPurchases(db, {
     params.push(supplier_id);
   }
 
-  const paidFilter = normalizePaidFilter(paid !== undefined ? paid : status);
+  // paid/status: explicit `paid` wins when it normalizes to a meaningful filter;
+  // empty/invalid `paid` does not shadow `status` (backward-compatible alias).
+  const paidVal = normalizePaidFilter(paid);
+  const statusVal = normalizePaidFilter(status);
+  const paidFilter = paidVal !== null ? paidVal : statusVal;
   if (paidFilter !== null) {
     where.push('p.paid = ?');
     params.push(paidFilter);

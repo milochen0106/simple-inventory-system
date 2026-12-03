@@ -254,6 +254,16 @@ test('HTTP API server', async (t) => {
       assert.deepEqual(saleOn.data.map((r) => r.date), ['2026-11-01']);
       const saleDesc = await (await fetch(`${baseUrl}/api/sales?customer_id=${cid}&sort=total_twd&dir=desc`)).json();
       assert.deepEqual(saleDesc.data.map((r) => r.total_twd), [300, 100]);
+
+      // paid/status pass-through (purchases/sales)
+      const purchaseUnpaid = await (await fetch(`${baseUrl}/api/purchases?supplier_id=${supId}&paid=0`)).json();
+      assert.equal(purchaseUnpaid.data.length, 3);
+      const purchasePaidStatus = await (await fetch(`${baseUrl}/api/purchases?supplier_id=${supId}&status=paid`)).json();
+      assert.equal(purchasePaidStatus.data.length, 0);
+      const saleUnpaidStatus = await (await fetch(`${baseUrl}/api/sales?customer_id=${cid}&status=unpaid`)).json();
+      assert.equal(saleUnpaidStatus.data.length, 2);
+      const salePaid = await (await fetch(`${baseUrl}/api/sales?customer_id=${cid}&paid=1`)).json();
+      assert.equal(salePaid.data.length, 0);
     });
   } finally {
     await close();

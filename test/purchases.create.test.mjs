@@ -398,3 +398,16 @@ test('listPurchases sorts by amount and respects dir with whitelist', () => {
   const fallback = listPurchases(db, { sort: 'bad_column;drop table', dir: 'asc' });
   assert.deepEqual(fallback.map((r) => r.date), ['2026-12-03', '2026-12-02', '2026-12-01']);
 });
+
+test('listPurchases paid filter: empty paid does not shadow status', () => {
+  const { db, supplierId, productId } = setup();
+  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
+  createPurchase(db, basePayload(supplierId, items, { date: '2026-12-01' })); // unpaid
+  createPurchase(db, basePayload(supplierId, items, { date: '2026-12-02' }));
+  db.prepare("update purchases set paid = 1, paid_at = '2026-12-02T00:00:00Z' where date = '2026-12-02'").run();
+
+  assert.deepEqual(listPurchases(db, { paid: '', status: 'paid' }).map((r) => r.date), ['2026-12-02']);
+  assert.deepEqual(listPurchases(db, { paid: '', status: 'unpaid' }).map((r) => r.date), ['2026-12-01']);
+  // explicit paid takes precedence over status
+  assert.deepEqual(listPurchases(db, { paid: 0, status: 'paid' }).map((r) => r.date), ['2026-12-01']);
+});
