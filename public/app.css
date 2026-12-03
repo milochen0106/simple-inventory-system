@@ -1,0 +1,291 @@
+/* 簡易進銷存系統 — 設計 Token（spec §8.1） */
+:root {
+  --nav-bg: #1f3a34;
+  --nav-width: 232px;
+  --primary: #1f6f5c;
+  --primary-hover: #155a49;
+  --danger: #b3261e;
+  --danger-hover: #8f1d16;
+  --bg: #f7f5f0;
+  --surface: #ffffff;
+  --border: #d8d4c8;
+  --text: #222222;
+  --text-muted: #6b6b6b;
+  --row-height: 48px;
+  --font-size-body: 16px;
+  --font-size-table: 15px;
+  --font-size-heading: 24px;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+html, body, #app {
+  margin: 0; padding: 0;
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans TC', '微軟正黑體', sans-serif;
+  font-size: var(--font-size-body);
+  color: var(--text);
+  background: var(--bg);
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------- 導覽列 ---------- */
+nav {
+  position: fixed;
+  top: 0; left: 0; bottom: 0;
+  width: var(--nav-width);
+  background: var(--nav-bg);
+  color: #e8e8e8;
+  display: flex;
+  flex-direction: column;
+  z-index: 100;
+}
+
+.nav-brand {
+  padding: 16px 20px;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: #ffffff;
+  border-bottom: 1px solid #2a4a42;
+}
+
+.nav-list {
+  list-style: none;
+  padding: 0; margin: 0;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.nav-list li {
+  border-bottom: 1px solid #2a4a42;
+}
+
+.nav-list a {
+  display: block;
+  padding: 14px 20px;
+  color: #c9d6d0;
+  text-decoration: none;
+  font-size: 15px;
+  transition: background 0.1s, color 0.1s;
+}
+
+.nav-list a:hover {
+  background: #2a4a42;
+  color: #ffffff;
+}
+
+.nav-list a.active {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+.nav-footer {
+  padding: 16px 20px;
+  font-size: 13px;
+  color: #8fb0a8;
+  border-top: 1px solid #2a4a42;
+}
+
+/* ---------- 主內容 ---------- */
+main {
+  margin-left: var(--nav-width);
+  padding: 24px;
+  min-height: 100vh;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.page-title {
+  font-size: var(--font-size-heading);
+  margin: 0;
+  color: var(--nav-bg);
+}
+
+.breadcrumbs {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+/* ---------- 按鈕 ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  font-size: 14px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s;
+  text-decoration: none;
+}
+
+.btn-primary {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+.btn-primary:hover {
+  background: var(--primary-hover);
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.btn-danger:hover {
+  background: var(--danger-hover);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.btn-ghost:hover {
+  background: #f0eee6;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ---------- 表格 ---------- */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-table);
+  background: var(--surface);
+}
+
+th, td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+th {
+  background: #f0eee6;
+  font-weight: 600;
+  color: var(--nav-bg);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+tr:nth-child(even) td {
+  background: #faf9f6;
+}
+
+tr:hover td {
+  background: #f3f1ec;
+}
+
+td.numeric, th.numeric {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+td.amount, th.amount {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+/* ---------- 列高 48px ---------- */
+.row-48 {
+  height: var(--row-height);
+}
+
+/* ---------- 表單 ---------- */
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 16px;
+  background: var(--surface);
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-field label {
+  font-size: 14px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.form-field input,
+.form-field select {
+  padding: 8px 10px;
+  font-size: 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.form-field input:focus,
+.form-field select:focus {
+  outline: 2px solid var(--primary);
+  border-color: var(--primary);
+}
+
+.form-field input.error,
+.form-field select.error {
+  border-color: var(--danger);
+}
+
+.field-error {
+  font-size: 12px;
+  color: var(--danger);
+  margin-top: 4px;
+}
+
+/* ---------- 空狀態 ---------- */
+.empty-state {
+  text-align: center;
+  padding: 60px 20px;
+  color: var(--text-muted);
+}
+
+/* ---------- 通知 ---------- */
+.toast {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  padding: 12px 16px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+  z-index: 200;
+  font-size: 14px;
+}
+
+.toast.error { border-color: var(--danger); color: var(--danger); }
+
+/* ---------- 列印 ---------- */
+@media print {
+  nav, .btn, .no-print { display: none !important; }
+  main { margin-left: 0; padding: 0; }
+  body { background: #ffffff; }
+  table { border: 1px solid #000; }
+  th, td { border-color: #000; padding: 6px 8px; }
+}
