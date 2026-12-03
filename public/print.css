@@ -12,7 +12,7 @@
   }
 
   /* 隱藏非列印元素 */
-  nav, .no-print, .btn, .toolbar, .nav-footer, #app > div:not(.print-view) {
+  nav, .page-header, .no-print, .btn, .toolbar, .nav-footer, .toast {
     display: none !important;
   }
 
@@ -25,10 +25,6 @@
 
   #app {
     display: block !important;
-  }
-
-  #app > * {
-    display: none !important;
   }
 
   /* 只顯示預覽區塊 */

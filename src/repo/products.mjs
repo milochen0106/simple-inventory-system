@@ -59,7 +59,21 @@ function optionalText(value) {
 }
 
 function productSelect() {
-  return `select p.*, ${STOCK_QTY_SQL} as stock_qty from products p`;
+  return `select p.*,
+                 ${STOCK_QTY_SQL} as stock_qty,
+                 (select pi.unit_price_cny
+                    from purchase_items pi
+                    join purchases pch on pch.id = pi.purchase_id
+                   where pi.product_id = p.id
+                   order by pch.date desc, pch.id desc, pi.id desc
+                   limit 1) as recent_purchase_price,
+                 (select si.unit_price_twd
+                    from sale_items si
+                    join sales sl on sl.id = si.sale_id
+                   where si.product_id = p.id
+                   order by sl.date desc, sl.id desc, si.id desc
+                   limit 1) as recent_sale_price
+            from products p`;
 }
 
 /**

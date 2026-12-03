@@ -102,20 +102,36 @@ function optionalText(value) {
  */
 export function listParties(db, kind, { q = '', includeInactive = false } = {}) {
   const table = partyTable(kind);
+  const docs = PARTY_DOCS[kind];
   const where = [];
   const params = [];
 
-  if (!includeInactive) where.push('is_active = 1');
+  if (!includeInactive) where.push('p.is_active = 1');
 
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
-    where.push('(name like ? or contact like ? or phone like ? or tax_id like ? or note like ?)');
+    where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.tax_id like ? or p.note like ?)');
     params.push(like, like, like, like, like);
   }
 
-  const sql = `select * from ${table}${where.length ? ` where ${where.join(' and ')}` : ''} order by id`;
-  return db.prepare(sql).all(...params);
+  const sql = `
+    select p.*,
+           coalesce(sum(${docs.totalExpr}), 0) as total_cents,
+           coalesce(sum(case when d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
+           count(d.id) as doc_count
+      from ${table} p
+      left join ${docs.table} d on d.${docs.column} = p.id
+     ${where.length ? `where ${where.join(' and ')}` : ''}
+     group by p.id
+     order by p.id
+  `;
+  return db.prepare(sql).all(...params).map((row) => ({
+    ...row,
+    total_cents: Number(row.total_cents),
+    unpaid_cents: Number(row.unpaid_cents),
+    doc_count: Number(row.doc_count),
+  }));
 }
 
 /**

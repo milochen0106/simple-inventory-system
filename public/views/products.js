@@ -50,6 +50,8 @@ export async function renderProducts(element, params) {
   });
   const lowCheckbox = el('input', { type: 'checkbox' });
   const lowLabel = el('label', { style: { marginLeft: '6px', fontSize: '14px' } }, '只看低於安全庫存');
+  const inactiveCheckbox = el('input', { type: 'checkbox' });
+  const inactiveLabel = el('label', { style: { marginLeft: '6px', fontSize: '14px' } }, '顯示已停用');
 
   materialSelect.appendChild(el('option', { value: '' }, '全部材質'));
   for (const m of ['NBR', 'FKM', 'Silicone', 'EPDM', 'PU']) {
@@ -65,6 +67,8 @@ export async function renderProducts(element, params) {
     materialSelect,
     lowCheckbox,
     lowLabel,
+    inactiveCheckbox,
+    inactiveLabel,
     el('button', {
       class: 'btn btn-primary',
       onclick: async () => { await addProduct(element); },
@@ -84,7 +88,8 @@ export async function renderProducts(element, params) {
 
   async function load() {
     try {
-      products = await api.get('/api/products');
+      const qs = inactiveCheckbox.checked ? '?includeInactive=true' : '';
+      products = await api.get(`/api/products${qs}`);
       for (const p of products) {
         if (p.material) materials.add(p.material);
       }
@@ -122,8 +127,8 @@ export async function renderProducts(element, params) {
         el('th', {}, '材質'),
         el('th', { class: 'numeric' }, '庫存'),
         el('th', { class: 'numeric' }, '安全庫存'),
-        el('th', { class: 'numeric' }, '最近進價'),
-        el('th', { class: 'numeric' }, '最近售價'),
+        el('th', { class: 'numeric' }, '最近進價(CNY)'),
+        el('th', { class: 'numeric' }, '最近售價(TWD)'),
         el('th', {}, '備註'),
         el('th', {}, '操作'),
       )
@@ -213,6 +218,7 @@ export async function renderProducts(element, params) {
   searchInput.addEventListener('input', renderTable);
   materialSelect.addEventListener('change', renderTable);
   lowCheckbox.addEventListener('change', renderTable);
+  inactiveCheckbox.addEventListener('change', load);
 
   await load();
 }
@@ -266,6 +272,7 @@ export async function renderProductDetail(element, params) {
           el('tr', {},
             el('th', {}, '日期'),
             el('th', {}, '供應商'),
+            el('th', { class: 'numeric' }, '數量'),
             el('th', { class: 'numeric' }, '單價（CNY）'),
             el('th', { class: 'numeric' }, '匯率'),
           )
@@ -274,6 +281,7 @@ export async function renderProductDetail(element, params) {
           ...(history.purchases ?? []).map((p) => el('tr', {},
             el('td', {}, p.date),
             el('td', {}, p.supplier_name),
+            el('td', { class: 'numeric' }, `${p.qty} (${p.price_unit})`),
             el('td', { class: 'numeric' }, money(p.unit_price_cny)),
             el('td', { class: 'numeric' }, p.exchange_rate?.toFixed(2) ?? '—'),
           ))
@@ -285,6 +293,7 @@ export async function renderProductDetail(element, params) {
           el('tr', {},
             el('th', {}, '日期'),
             el('th', {}, '客戶'),
+            el('th', { class: 'numeric' }, '數量'),
             el('th', { class: 'numeric' }, '單價（TWD）'),
             el('th', { class: 'numeric' }, '毛利'),
           )
@@ -293,6 +302,7 @@ export async function renderProductDetail(element, params) {
           ...(history.sales ?? []).map((s) => el('tr', {},
             el('td', {}, s.date),
             el('td', {}, s.customer_name),
+            el('td', { class: 'numeric' }, `${s.qty} (${s.price_unit})`),
             el('td', { class: 'numeric' }, money(s.unit_price_twd)),
             el('td', { class: 'numeric' }, money(s.profit_cents)),
           ))

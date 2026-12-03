@@ -77,7 +77,8 @@ async function renderPartyList(kind, element) {
 
   async function load() {
     try {
-      parties = await api.get(`/api/${kind}s`);
+      const qs = activeOnly.checked ? '' : '?includeInactive=true';
+      parties = await api.get(`/api/${kind}s${qs}`);
       renderTable();
     } catch (err) {
       tableWrap.replaceChildren(
@@ -162,7 +163,7 @@ async function renderPartyList(kind, element) {
   }
 
   searchInput.addEventListener('input', renderTable);
-  activeOnly.addEventListener('change', renderTable);
+  activeOnly.addEventListener('change', load);
 
   await load();
 }

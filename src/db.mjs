@@ -1,7 +1,8 @@
 // 資料庫核心：連線、遷移、交易、單號、稽核紀錄。
 //
 // 只用 Node.js 內建模組（node:sqlite），沒有任何 npm 依賴。
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 
@@ -26,6 +27,9 @@ export function openDb(file = ':memory:') {
   const memory = file === ':memory:';
   let db;
   try {
+    if (!memory) {
+      mkdirSync(dirname(file), { recursive: true });
+    }
     db = new DatabaseSync(file);
   } catch (err) {
     throw new AppError(

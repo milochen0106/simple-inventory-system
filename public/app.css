@@ -280,8 +280,3 @@ td.amount, th.amount {
 }
 
 .toast.error { border-color: var(--danger); color: var(--danger); }
-
-/* ---------- 列印 ---------- */
-@media print {
-  @import url('print.css');
-}

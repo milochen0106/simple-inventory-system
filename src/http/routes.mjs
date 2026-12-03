@@ -201,7 +201,7 @@ export function createRoutes({ router, repo, db }) {
     const purchases = r.listPurchases(db, {
       from: q.from ?? '',
       to: q.to ?? '',
-      supplier_id: q.supplier_id != null ? Number(q.supplier_id) : null,
+      supplier_id: q.supplier_id ? Number(q.supplier_id) : null,
       q: q.q ?? '',
     });
     sendJson(res, 200, { data: purchases });
@@ -247,7 +247,7 @@ export function createRoutes({ router, repo, db }) {
     const sales = r.listSales(db, {
       from: q.from ?? '',
       to: q.to ?? '',
-      customer_id: q.customer_id != null ? Number(q.customer_id) : null,
+      customer_id: q.customer_id ? Number(q.customer_id) : null,
       q: q.q ?? '',
     });
     sendJson(res, 200, { data: sales });
@@ -331,7 +331,9 @@ export function createRoutes({ router, repo, db }) {
   // ---------- 總覽 ----------
   router.add('GET', '/api/dashboard', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    const dashboard = r.dashboard(db, q.today ?? new Date().toISOString().slice(0, 10));
+    const d = new Date();
+    const localToday = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const dashboard = r.dashboard(db, q.today ?? localToday);
     sendJson(res, 200, { data: dashboard });
   });
 

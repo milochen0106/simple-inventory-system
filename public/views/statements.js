@@ -43,7 +43,8 @@ export async function renderStatements(element, params) {
     style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px' },
   });
 
-  const today = new Date().toISOString().slice(0, 10);
+  const _now = new Date();
+  const today = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
   const { start, end } = periodFor(today);
 
   const startInput = el('input', {
@@ -161,10 +162,9 @@ export async function renderStatements(element, params) {
   }
 
   const STATUS_LABEL = {
-    draft: '草稿',
+    draft: '草稿／已作廢',
     issued: '已開立（鎖定期間）',
     paid: '已結清（鎖定期間）',
-    void: '已作廢',
   };
 
   async function loadList() {
@@ -213,14 +213,14 @@ export async function renderStatements(element, params) {
             }, s.type === 'customer' ? '標記已收款' : '標記已付款'),
             el('button', {
               class: 'btn btn-ghost',
-              onclick: () => changeStatus(s.id, 'void'),
+              onclick: () => changeStatus(s.id, 'draft'),
             }, '作廢'),
           );
         } else if (s.status === 'paid') {
           actions.push(
             el('button', {
               class: 'btn btn-ghost',
-              onclick: () => changeStatus(s.id, 'void'),
+              onclick: () => changeStatus(s.id, 'draft'),
             }, '作廢'),
           );
         }

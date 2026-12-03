@@ -185,7 +185,8 @@ export async function renderSaleForm(element, params) {
     return (Number(cents) / 100).toFixed(2).replace(/\.?0+$/, '');
   }
 
-  const today = new Date().toISOString().slice(0, 10);
+  const _now = new Date();
+  const today = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
 
   const customerSelect = el('select', {
     style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '100%' },
@@ -208,6 +209,8 @@ export async function renderSaleForm(element, params) {
     el('option', { value: 'net' }, '輸入未稅單價'),
     el('option', { value: 'gross' }, '輸入含稅單價'),
   );
+
+  const paidCheckbox = el('input', { type: 'checkbox' });
 
   const noteInput = el('input', {
     type: 'text',
@@ -395,6 +398,7 @@ export async function renderSaleForm(element, params) {
           customer_id: Number(customerSelect.value),
           date: dateInput.value,
           tax_rate: Number(taxRateInput.value || 0),
+          ...(isNew ? {} : { paid: paidCheckbox.checked ? 1 : 0 }),
           note: noteInput.value.trim(),
           items: itemsRows.map((it) => ({
             product_id: Number(it.product_id),
@@ -446,6 +450,10 @@ export async function renderSaleForm(element, params) {
         el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '單價輸入模式'),
         taxModeSelect,
       ),
+      ...(!isNew ? [el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'center' } },
+        paidCheckbox,
+        el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '已收款'),
+      )] : []),
     ),
     el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
       el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '備註'),
@@ -477,10 +485,12 @@ export async function renderSaleForm(element, params) {
   if (!isNew) {
     try {
       const sale = await api.get(`/api/sales/${params.id}`);
-      customerSelect.value = sale.customer_id;
-      dateInput.value = sale.date;
-      taxRateInput.value = sale.tax_rate;
-      noteInput.value = sale.note || '';
+      const h = sale.header || sale;
+      customerSelect.value = h.customer_id;
+      dateInput.value = h.date;
+      taxRateInput.value = h.tax_rate;
+      paidCheckbox.checked = h.paid === 1;
+      noteInput.value = h.note || '';
 
       originalQtyByProduct.clear();
       for (const item of sale.items || []) {

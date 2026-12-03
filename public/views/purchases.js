@@ -159,10 +159,10 @@ export async function renderPurchases(element, params) {
         el('th', {}, '日期'),
         el('th', {}, '供應商'),
         el('th', { class: 'numeric' }, '匯率'),
-        el('th', { class: 'numeric' }, '未稅'),
-        el('th', { class: 'numeric' }, '稅額'),
-        el('th', { class: 'numeric' }, '含稅'),
-        el('th', { class: 'numeric' }, '總成本'),
+        el('th', { class: 'numeric' }, '未稅(CNY)'),
+        el('th', { class: 'numeric' }, '稅額(CNY)'),
+        el('th', { class: 'numeric' }, '含稅(CNY)'),
+        el('th', { class: 'numeric' }, '總成本(TWD)'),
         el('th', {}, '狀態'),
         el('th', {}, '操作'),
       )
@@ -224,7 +224,8 @@ export async function renderPurchaseForm(element, params) {
     return (Number(cents) / 100).toFixed(2).replace(/\.?0+$/, '');
   }
 
-  const today = new Date().toISOString().slice(0, 10);
+  const _now = new Date();
+  const today = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
 
   const supplierSelect = el('select', {
     style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '100%' },
@@ -513,19 +514,20 @@ export async function renderPurchaseForm(element, params) {
   if (itemsRows.length === 0) addItemRow();
   if (isNew) await applyLastRate();
 
-  // 如果是編輯，載入現有資料
+  // 如果是編輯，載入現有資料（API 回傳 { header, items }）
   if (!isNew) {
     try {
       const purchase = await api.get(`/api/purchases/${params.id}`);
-      supplierSelect.value = purchase.supplier_id;
-      dateInput.value = purchase.date;
-      exchangeRateInput.value = purchase.exchange_rate;
-      taxRateInput.value = purchase.tax_rate;
-      taxInCostCheckbox.checked = purchase.tax_in_cost === 1;
-      paidCheckbox.checked = purchase.paid === 1;
-      customsDutyInput.value = centsToInput(purchase.customs_duty_twd);
-      freightInput.value = centsToInput(purchase.freight_twd);
-      noteInput.value = purchase.note || '';
+      const h = purchase.header || purchase;
+      supplierSelect.value = h.supplier_id;
+      dateInput.value = h.date;
+      exchangeRateInput.value = h.exchange_rate;
+      taxRateInput.value = h.tax_rate;
+      taxInCostCheckbox.checked = h.tax_in_cost === 1;
+      paidCheckbox.checked = h.paid === 1;
+      customsDutyInput.value = centsToInput(h.customs_duty_twd);
+      freightInput.value = centsToInput(h.freight_twd);
+      noteInput.value = h.note || '';
 
       // 替換明細
       itemsContainer.replaceChildren();
