@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
-import { createProduct } from '../src/repo/products.mjs';
+import { createProduct, getProduct } from '../src/repo/products.mjs';
 import { createParty } from '../src/repo/parties.mjs';
 import { createPurchase } from '../src/repo/purchases.mjs';
 import {
@@ -54,10 +54,12 @@ function receiveLot(db, supplierId, productId, {
 }
 
 /**
- * 兩個批次：A 2026-10-08 500 個 @612、B 2026-11-18 300 個 @655。
- * 成本推導：A (60000×4.35 + 45000)/500 = 612；B (45000×4.35 + 750)/300 = 655。
+ * 兩筆進貨建立移動平均庫存：
+ * A 2026-10-08 500 個 landed 612
+ * B 2026-11-18 300 個 landed 655
+ * => stock 800, avg roundHalfUp((500*612 + 300*655) / 800) = 628
  */
-function twoLots(db, supplierId, productId) {
+function seedMovingAverageStock(db, supplierId, productId) {
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08',
     qty: 500,
@@ -70,12 +72,10 @@ function twoLots(db, supplierId, productId) {
     unitPriceCny: 15000,
     overhead: 750,
   });
-
-  const lots = db.prepare(
-    'select id, received_date, unit_cost_twd from stock_lots order by received_date, id',
-  ).all();
-  assert.deepEqual(lots.map((lot) => lot.unit_cost_twd), [612, 655]);
-  return lots;
+  const p = getProduct(db, productId);
+  assert.equal(p.stock_qty, 800);
+  assert.equal(p.avg_cost_twd, 628);
+  return p;
 }
 
 function salePayload(customerId, items, overrides = {}) {
@@ -103,17 +103,6 @@ function count(db, table) {
   return Number(db.prepare(`select count(*) as c from ${table}`).get().c);
 }
 
-function remaining(db, lotId) {
-  return Number(
-    db.prepare('select qty_remaining from stock_lots where id = ?').get(lotId)
-      .qty_remaining,
-  );
-}
-
-function lotSnapshot(db) {
-  return db.prepare('select id, qty_remaining from stock_lots order by id').all();
-}
-
 function captureError(fn) {
   try {
     fn();
@@ -123,22 +112,23 @@ function captureError(fn) {
   return assert.fail('預期會丟出錯誤，但沒有');
 }
 
-test('editing quantity down returns the difference to the original lot', () => {
+test('editing sale qty/items restores stock then reapplies with current avg cost', () => {
   const {
     db, supplierId, customerId, productId,
   } = setup();
-  const [lotA, lotB] = twoLots(db, supplierId, productId);
+  seedMovingAverageStock(db, supplierId, productId);
 
   const created = createSale(db, salePayload(customerId, [line(productId, 120)]));
   const before = getSale(db, created.id);
-  assert.equal(remaining(db, lotA.id), 380);
-  assert.equal(remaining(db, lotB.id), 300);
+  assert.equal(getProduct(db, productId).stock_qty, 680);
+  assert.equal(before.header.cost_twd, 75360); // roundHalfUp(120*628)
 
   updateSale(db, created.id, {
-    items: [line(productId, 100)],
+    items: [line(productId, 100, { unit_price_twd: 900 })],
   });
 
   const after = getSale(db, created.id);
+  const product = getProduct(db, productId);
 
   // 同一張單：單號、建立時間不動，內容與金額重算。
   assert.equal(after.header.id, created.id);
@@ -146,53 +136,40 @@ test('editing quantity down returns the difference to the original lot', () => {
   assert.equal(after.header.created_at, before.header.created_at);
   assert.ok(after.header.updated_at >= before.header.updated_at);
 
-  assert.equal(after.header.subtotal_twd, 80000);
-  assert.equal(after.header.tax_twd, 4000);
-  assert.equal(after.header.total_twd, 84000);
-  assert.equal(after.header.cost_twd, 61200);
+  assert.equal(after.header.subtotal_twd, 90000); // 100*900
+  assert.equal(after.header.tax_twd, 4500);
+  assert.equal(after.header.total_twd, 94500);
+  assert.equal(after.header.cost_twd, 62800); // roundHalfUp(100*628), avg unchanged
 
-  // 舊明細被取代，不是多一列。
   assert.equal(after.items.length, 1);
   assert.equal(after.items[0].qty, 100);
-  assert.equal(after.items[0].cost_twd, 61200);
-  assert.deepEqual(
-    after.items[0].allocations.map((alloc) => ({
-      lot_id: alloc.lot_id,
-      qty: alloc.qty,
-      unit_cost_twd: alloc.unit_cost_twd,
-    })),
-    [{ lot_id: lotA.id, qty: 100, unit_cost_twd: 612 }],
-  );
+  assert.equal(after.items[0].unit_price_twd, 900);
+  assert.equal(after.items[0].cost_twd, 62800);
   assert.equal(count(db, 'sale_items'), 1);
-  assert.equal(count(db, 'sale_allocations'), 1);
 
-  // 少掉的 20 個回到原本的批次 A。
-  assert.equal(remaining(db, lotA.id), 400);
-  assert.equal(remaining(db, lotB.id), 300);
+  // 120 sold -> restored then 100 sold = net 100 sold from 800
+  assert.equal(product.stock_qty, 700);
+  assert.equal(product.avg_cost_twd, 628);
 });
 
-test('deleting a sale restores every allocation', () => {
+test('delete sale restores stock; avg cost unchanged', () => {
   const {
     db, supplierId, customerId, productId,
   } = setup();
-  const [lotA, lotB] = twoLots(db, supplierId, productId);
+  seedMovingAverageStock(db, supplierId, productId);
 
-  const created = createSale(db, salePayload(customerId, [line(productId, 600)]));
-  assert.equal(remaining(db, lotA.id), 0);
-  assert.equal(remaining(db, lotB.id), 200);
+  const created = createSale(db, salePayload(customerId, [line(productId, 120)]));
+  assert.equal(getProduct(db, productId).stock_qty, 680);
 
   const before = getSale(db, created.id);
-  assert.equal(before.items[0].allocations.length, 2);
-
   deleteSale(db, created.id);
 
-  assert.equal(remaining(db, lotA.id), 500);
-  assert.equal(remaining(db, lotB.id), 300);
+  const product = getProduct(db, productId);
+  assert.equal(product.stock_qty, 800);
+  assert.equal(product.avg_cost_twd, 628);
   assert.equal(count(db, 'sales'), 0);
   assert.equal(count(db, 'sale_items'), 0);
-  assert.equal(count(db, 'sale_allocations'), 0);
 
-  // 刪除前的完整內容留在稽核紀錄，after 為 null。
   const audit = db.prepare(
     "select * from audit_log where action = 'delete' and table_name = 'sales'",
   ).get();
@@ -202,58 +179,79 @@ test('deleting a sale restores every allocation', () => {
   const auditedBefore = JSON.parse(audit.before_json);
   assert.equal(auditedBefore.header.doc_no, before.header.doc_no);
   assert.equal(auditedBefore.items.length, 1);
-  assert.equal(auditedBefore.items[0].allocations.length, 2);
+  assert.equal(auditedBefore.items[0].qty, 120);
 });
 
-test('failed edit leaves the original sale and stock untouched', () => {
+test('edit blocked when new qty exceeds available stock including restored qty; state unchanged', () => {
   const {
     db, supplierId, customerId, productId,
   } = setup();
-  const [lotA, lotB] = twoLots(db, supplierId, productId);
+  seedMovingAverageStock(db, supplierId, productId);
 
   const created = createSale(db, salePayload(customerId, [line(productId, 120)]));
-
   const saleBefore = getSale(db, created.id);
-  const lotsBefore = lotSnapshot(db);
+  const productBefore = getProduct(db, productId);
 
   const err = captureError(() => updateSale(db, created.id, {
-    items: [line(productId, 9999)],
+    items: [line(productId, 801)],
   }));
 
   assert.equal(err.code, 'CONFLICT');
   assert.match(err.message, /庫存不足/);
-  assert.match(err.message, /需要 9999 個/);
-  // 自己的 120 個已先回沖，因此可用量是 800 而不是 680。
-  assert.match(err.message, /現有 800 個/);
+  assert.match(err.message, /需要 801 個/);
+  assert.match(err.message, /現有 800 個/); // 680 on hand + 120 restored
   assert.deepEqual(err.details, [
     {
       product_id: productId,
       product_name: 'UN 27*35*5',
-      need: 9999,
+      need: 801,
       have: 800,
     },
   ]);
 
-  // 整筆回滾：舊單、舊明細、舊分配、批次數量全部原封不動。
   assert.deepEqual(getSale(db, created.id), saleBefore);
-  assert.deepEqual(lotSnapshot(db), lotsBefore);
-  assert.equal(remaining(db, lotA.id), 380);
-  assert.equal(remaining(db, lotB.id), 300);
+  const productAfter = getProduct(db, productId);
+  assert.equal(productAfter.stock_qty, productBefore.stock_qty);
+  assert.equal(productAfter.avg_cost_twd, productBefore.avg_cost_twd);
   assert.equal(count(db, 'sale_items'), 1);
-  assert.equal(count(db, 'sale_allocations'), 1);
 });
 
-test('a header-only edit leaves every allocation and lot quantity untouched', () => {
+test('cost snapshot uses avg at reapply time', () => {
+  const {
+    db, supplierId, customerId, productId,
+  } = setup();
+  seedMovingAverageStock(db, supplierId, productId); // avg 628
+
+  const created = createSale(db, salePayload(customerId, [line(productId, 100)]));
+  assert.equal(getSale(db, created.id).header.cost_twd, 62800);
+
+  // Simulate avg cost change (e.g. later purchase adjusted avg). Sales don't change avg,
+  // but reapply should snapshot current avg at edit time.
+  db.prepare('update products set avg_cost_twd = 700, updated_at = ? where id = ?')
+    .run(new Date().toISOString(), productId);
+
+  updateSale(db, created.id, {
+    items: [line(productId, 100)],
+  });
+
+  const after = getSale(db, created.id);
+  assert.equal(after.header.cost_twd, 70000); // roundHalfUp(100*700)
+  assert.equal(after.items[0].cost_twd, 70000);
+  const product = getProduct(db, productId);
+  assert.equal(product.stock_qty, 700); // 800 - 100
+  assert.equal(product.avg_cost_twd, 700);
+});
+
+test('a header-only edit leaves stock and cost snapshots untouched', () => {
   const {
     db, supplierId, customerId, otherCustomerId, productId,
   } = setup();
-  const [lotA] = twoLots(db, supplierId, productId);
+  seedMovingAverageStock(db, supplierId, productId);
 
   const created = createSale(db, salePayload(customerId, [line(productId, 120)]));
   const before = getSale(db, created.id);
-  const lotsBefore = lotSnapshot(db);
+  const productBefore = getProduct(db, productId);
 
-  // 只改單頭：備註、客戶、日期、稅率、收款狀態，完全不帶 items。
   updateSale(db, created.id, {
     note: '客戶要求補開三聯式',
     customer_id: otherCustomerId,
@@ -263,33 +261,29 @@ test('a header-only edit leaves every allocation and lot quantity untouched', ()
   });
 
   const after = getSale(db, created.id);
-
   assert.equal(after.header.note, '客戶要求補開三聯式');
   assert.equal(after.header.customer_id, otherCustomerId);
   assert.equal(after.header.customer_name, '高雄客戶');
   assert.equal(after.header.date, '2026-12-10');
-  // 改日期不會換單號。
   assert.equal(after.header.doc_no, before.header.doc_no);
   assert.equal(after.header.created_at, before.header.created_at);
 
-  // 稅率 5% → 0：未稅小計不動，稅額與總額重算。
   assert.equal(after.header.tax_rate, 0);
   assert.equal(after.header.subtotal_twd, 96000);
   assert.equal(after.header.tax_twd, 0);
   assert.equal(after.header.total_twd, 96000);
+  assert.equal(after.header.cost_twd, before.header.cost_twd);
 
-  // 0 → 1 自動補 paid_at；1 → 0 清回 null。
   assert.equal(after.header.paid, 1);
   assert.equal(typeof after.header.paid_at, 'string');
   updateSale(db, created.id, { paid: 0 });
   assert.equal(getSale(db, created.id).header.paid_at, null);
 
-  // 明細、批次分配、庫存數量都必須原封不動。
-  assert.deepEqual(getSale(db, created.id).items, before.items);
-  assert.deepEqual(lotSnapshot(db), lotsBefore);
-  assert.equal(remaining(db, lotA.id), 380);
-  assert.equal(count(db, 'sale_items'), 1);
-  assert.equal(count(db, 'sale_allocations'), 1);
+  const final = getSale(db, created.id);
+  assert.deepEqual(final.items, before.items);
+  const productAfter = getProduct(db, productId);
+  assert.equal(productAfter.stock_qty, productBefore.stock_qty);
+  assert.equal(productAfter.avg_cost_twd, productBefore.avg_cost_twd);
 });
 
 test('editing and deleting an unknown sale reports NOT_FOUND', () => {
@@ -303,15 +297,13 @@ test('editing and deleting an unknown sale reports NOT_FOUND', () => {
   assert.equal(deleteErr.code, 'NOT_FOUND');
   assert.match(deleteErr.message, /找不到銷貨單/);
 
-  // 驗證不會意外建立任何資料。
   assert.equal(count(db, 'sales'), 0);
   assert.equal(count(db, 'sale_items'), 0);
 });
 
-
 test('editing a sale whose period is locked by an issued statement is refused', () => {
   const { db, supplierId, customerId, productId } = setup();
-  twoLots(db, supplierId, productId);
+  seedMovingAverageStock(db, supplierId, productId);
 
   const created = createSale(db, salePayload(customerId, [line(productId, 120)]));
 
@@ -334,4 +326,3 @@ test('editing a sale whose period is locked by an issued statement is refused', 
   const after = getSale(db, created.id);
   assert.equal(after.header.note, null);
 });
-
