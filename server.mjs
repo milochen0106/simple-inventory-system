@@ -21,6 +21,21 @@ import * as statementsRepo from './src/repo/statements.mjs';
 import * as statsRepo from './src/repo/stats.mjs';
 import { seedIfEmpty } from './src/seed.mjs';
 
+// 檢查 node:sqlite 是否可用（需要 Node.js v22+）
+try {
+  await import('node:sqlite');
+} catch {
+  console.error('╔══════════════════════════════════════════════════════════════╗');
+  console.error('║  錯誤：本程式需要 Node.js v22+（因為使用 node:sqlite）          ║');
+  console.error('║  目前版本：' + process.version.padEnd(42) + '║');
+  console.error('║                                                                  ║');
+  console.error('║  請執行：                                                        ║');
+  console.error('║    powershell -ExecutionPolicy Bypass -File scripts/make-runtime.ps1 ║');
+  console.error('║  或安裝 Node.js v22 以上後重新啟動。                              ║');
+  console.error('╚══════════════════════════════════════════════════════════════╝');
+  process.exit(1);
+}
+
 const __dirname = resolve(fileURLToPath(import.meta.url), '..');
 
 const DEFAULT_PORT = 3847;
