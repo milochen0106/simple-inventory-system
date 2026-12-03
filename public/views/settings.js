@@ -4,90 +4,54 @@ import { el, money, mount } from '../lib/dom.mjs';
 
 export async function render(element, params) {
   element.replaceChildren(
-    el('h2', {}, '設定'),
-    el('div', { id: 'settings-wrap' }, '載入中…'),
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
   );
-
-  const wrap = document.getElementById('settings-wrap');
 
   // 載入設定
   let settings = {};
   try {
     settings = (await api.get('/api/settings')) || {};
   } catch (err) {
-    wrap.replaceChildren(
-      el('div', { class: 'field-error', style: { color: '#b3261e' } }, `載入設定失敗：${err.message}`)
+    element.replaceChildren(
+      el('div', { class: 'empty-state' },
+        el('div', { class: 'empty-state-title' }, '載入設定失敗'),
+        el('div', { class: 'empty-state-desc' }, err.message),
+      )
     );
     return;
   }
 
-  const companyNameInput = el('input', {
-    type: 'text', value: settings.company_name || '',
-    placeholder: '公司名稱',
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '260px' },
-  });
-  const companyTaxIdInput = el('input', {
-    type: 'text', value: settings.company_tax_id || '',
-    placeholder: '統編',
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '160px' },
-  });
-  const companyPhoneInput = el('input', {
-    type: 'text', value: settings.company_phone || '',
-    placeholder: '電話',
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '160px' },
-  });
-  const companyAddressInput = el('input', {
-    type: 'text', value: settings.company_address || '',
-    placeholder: '地址',
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '300px' },
-  });
-  const defaultTaxRateInput = el('input', {
-    type: 'text', value: settings.default_tax_rate || '0.05',
-    placeholder: '預設稅率',
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '120px' },
-  });
-  const defaultExchangeRateInput = el('input', {
-    type: 'text', value: settings.default_exchange_rate || '',
-    placeholder: '預設匯率',
-    style: { padding: '6px 10px', fontSize: '14px', border: '1px solid #d8d4c8', borderRadius: '6px', width: '120px' },
-  });
+  const companyNameInput = el('input', { type: 'text', value: settings.company_name || '', placeholder: '例如：〇〇企業行' });
+  const companyTaxIdInput = el('input', { type: 'text', value: settings.company_tax_id || '', placeholder: '8 碼統編' });
+  const companyPhoneInput = el('input', { type: 'text', value: settings.company_phone || '', placeholder: '聯絡電話' });
+  const companyAddressInput = el('input', { type: 'text', value: settings.company_address || '', placeholder: '公司地址' });
+  const defaultTaxRateInput = el('input', { type: 'text', value: settings.default_tax_rate || '0.05', placeholder: '0.05' });
+  const defaultExchangeRateInput = el('input', { type: 'text', value: settings.default_exchange_rate || '', placeholder: '例如 4.35' });
 
-  const backupDirDisplay = el('span', { style: { fontFamily: 'monospace', fontSize: '12px' } }, 'backups/');
-  const lastBackupDisplay = el('span', { style: { fontSize: '13px', color: '#6b6b6b' } }, '尚未備份');
+  const backupDirDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, 'backups/');
+  const lastBackupDisplay = el('span', { class: 'text-muted', style: { fontSize: '13px' } }, '尚未備份');
+  const saveMsg = el('span', { style: { fontSize: '13px', color: 'var(--primary)', display: 'none' } }, '已儲存');
+
+  const auditWrap = el('div', { id: 'audit-wrap' },
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+  );
 
   element.replaceChildren(
-    el('h2', {}, '設定'),
-    el('div', { style: { background: '#ffffff', padding: '20px', border: '1px solid #d8d4c8', borderRadius: '8px', marginBottom: '24px' } },
-      el('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px' } },
-        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '公司名稱'),
-          companyNameInput,
-        ),
-        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '統編'),
-          companyTaxIdInput,
-        ),
-        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '電話'),
-          companyPhoneInput,
-        ),
-        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '地址'),
-          companyAddressInput,
-        ),
-        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '預設稅率'),
-          defaultTaxRateInput,
-        ),
-        el('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          el('label', { style: { fontSize: '13px', color: '#6b6b6b' } }, '預設匯率'),
-          defaultExchangeRateInput,
-        ),
+    el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '公司資料'),
+      el('div', { class: 'form-grid', style: { padding: '0', border: 'none', boxShadow: 'none', background: 'transparent' } },
+        field('公司名稱', companyNameInput),
+        field('統一編號', companyTaxIdInput),
+        field('電話', companyPhoneInput),
+        field('地址', companyAddressInput),
+        field('預設稅率', defaultTaxRateInput),
+        field('預設匯率', defaultExchangeRateInput),
       ),
-      el('div', { style: { marginTop: '16px', display: 'flex', gap: '8px', alignItems: 'center' } },
+      el('div', { style: { marginTop: '20px', display: 'flex', gap: '10px', alignItems: 'center' } },
         el('button', {
           class: 'btn btn-primary',
           onclick: async () => {
+            saveMsg.style.display = 'none';
             try {
               await api.put('/api/settings', {
                 company_name: companyNameInput.value,
@@ -97,30 +61,41 @@ export async function render(element, params) {
                 default_tax_rate: defaultTaxRateInput.value,
                 default_exchange_rate: defaultExchangeRateInput.value,
               });
-              alert('設定已儲存');
+              saveMsg.textContent = '設定已儲存';
+              saveMsg.style.display = 'inline';
+              setTimeout(() => { saveMsg.style.display = 'none'; }, 2500);
             } catch (err) {
               alert(err.message || '儲存失敗');
             }
           },
         }, '儲存設定'),
+        saveMsg,
       ),
     ),
-    el('div', { style: { background: '#ffffff', padding: '20px', border: '1px solid #d8d4c8', borderRadius: '8px' } },
-      el('h3', { style: { marginTop: '0', fontSize: '16px' } }, '資料庫備份'),
-      el('p', { style: { fontSize: '13px', color: '#6b6b6b', marginBottom: '12px' } }, '備份至 backups/ 目錄，檔名含時間戳，可排序。最多保留 7 個備份。'),
-      el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '12px' } },
-        el('span', { style: { fontSize: '13px', color: '#6b6b6b' } }, '備份目錄：'),
-        backupDirDisplay,
-        el('span', { style: { fontSize: '13px', color: '#6b6b6b', marginLeft: '8px' } }, '最後備份：'),
-        lastBackupDisplay,
+
+    el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '資料庫備份'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
+        '備份至 backups/ 目錄，檔名含時間戳記。系統會自動保留最近 7 份備份。'
       ),
-      el('div', { style: { display: 'flex', gap: '8px' } },
+      el('div', { class: 'info-bar', style: { marginBottom: '16px' } },
+        el('div', { class: 'info-bar-item' },
+          el('span', { class: 'info-bar-label' }, '備份目錄'),
+          backupDirDisplay,
+        ),
+        el('div', { class: 'info-bar-item' },
+          el('span', { class: 'info-bar-label' }, '最後備份'),
+          lastBackupDisplay,
+        ),
+      ),
+      el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
         el('button', {
           class: 'btn btn-primary',
           onclick: async () => {
             try {
               const data = await api.post('/api/settings/backup', {});
-              lastBackupDisplay.textContent = new Date().toLocaleString();
+              lastBackupDisplay.textContent = new Date().toLocaleString('zh-TW');
+              lastBackupDisplay.style.color = 'var(--ink-soft)';
               backupDirDisplay.textContent = data?.path || 'backups/';
               alert(`已備份至：${data?.path || 'backups/'}`);
             } catch (err) {
@@ -133,7 +108,6 @@ export async function render(element, params) {
           onclick: async () => {
             if (!confirm('重建會清空所有資料，且無法復原。確定要重建空白資料庫嗎？')) return;
             try {
-              // 重建：備份現有資料庫，刪除，重新初始化
               await api.post('/api/settings/backup', {});
               alert('資料庫已備份。重建功能需關閉伺服器後手動刪除 data/進銷存.db 並重新啟動。');
             } catch (err) {
@@ -142,44 +116,61 @@ export async function render(element, params) {
           },
         }, '重建空白資料庫'),
       ),
-      el('h3', { style: { marginTop: '24px', fontSize: '16px' } }, '稽核紀錄（最近 50 筆）'),
-      el('div', { id: 'audit-wrap' }, '載入中…'),
+    ),
+
+    el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '稽核紀錄'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0' } }, '最近 50 筆操作紀錄。'),
+      auditWrap,
     ),
   );
 
   // 載入稽核紀錄
   try {
     const rows = (await api.get('/api/settings/audit?limit=50')) || [];
-    const auditWrap = document.getElementById('audit-wrap');
     if (rows.length === 0) {
-      auditWrap.replaceChildren(el('div', { class: 'empty-state' }, '尚無稽核紀錄。'));
+      auditWrap.replaceChildren(
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-title' }, '尚無稽核紀錄'),
+          el('div', { class: 'empty-state-desc' }, '進行操作後，紀錄會顯示在這裡。'),
+        )
+      );
     } else {
       auditWrap.replaceChildren(
-        el('table', {},
-          el('thead', {},
-            el('tr', {},
-              el('th', {}, '時間'),
-              el('th', {}, '動作'),
-              el('th', {}, '表名'),
-              el('th', { class: 'numeric' }, '記錄 ID'),
-              el('th', {}, '備註'),
+        el('div', { class: 'table-wrap' },
+          el('table', {},
+            el('thead', {},
+              el('tr', {},
+                el('th', {}, '時間'),
+                el('th', {}, '動作'),
+                el('th', {}, '資料表'),
+                el('th', { class: 'numeric' }, '記錄 ID'),
+                el('th', {}, '備註'),
+              )
+            ),
+            el('tbody', {},
+              ...rows.map((row) => el('tr', {},
+                el('td', { style: { fontSize: '13px', whiteSpace: 'nowrap' } }, row.at),
+                el('td', {}, el('span', { class: 'badge badge-muted' }, row.action)),
+                el('td', { class: 'mono', style: { fontSize: '13px' } }, row.table_name),
+                el('td', { class: 'numeric' }, row.record_id ?? '—'),
+                el('td', { style: { color: 'var(--muted)', fontSize: '13px' } }, row.note ?? '—'),
+              ))
             )
-          ),
-          el('tbody', {},
-            ...rows.map((row) => el('tr', {},
-              el('td', {}, row.at),
-              el('td', {}, row.action),
-              el('td', {}, row.table_name),
-              el('td', { class: 'numeric' }, row.record_id ?? '—'),
-              el('td', {}, row.note ?? '—'),
-            ))
           )
         )
       );
     }
   } catch (err) {
-    document.getElementById('audit-wrap').replaceChildren(
-      el('div', { class: 'field-error', style: { color: '#b3261e' } }, `載入稽核失敗：${err.message}`)
+    auditWrap.replaceChildren(
+      el('div', { class: 'field-error' }, `載入稽核失敗：${err.message}`)
     );
   }
+}
+
+function field(label, input) {
+  return el('div', { class: 'form-field' },
+    el('label', {}, label),
+    input,
+  );
 }

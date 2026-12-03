@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { startServer } from '../server.mjs';
 
 test('HTTP API server', async (t) => {
-  const { port, close } = await startServer({ port: 0, openBrowser: false });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'inv-api-test-'));
+  const dbFile = join(tmpDir, 'test.db');
+  const { port, close } = await startServer({ dbFile, port: 0, openBrowser: false });
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
@@ -101,7 +106,7 @@ test('HTTP API server', async (t) => {
       assert.equal(res.status, 400);
     });
 
-    await t.test('POST /api/statements creates statement', async () => {
+    await t.test('POST /api/statements creates statement and allows status transitions including draft void', async () => {
       const res = await fetch(`${baseUrl}/api/statements`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -116,8 +121,35 @@ test('HTTP API server', async (t) => {
       assert.equal(res.status, 200);
       const body = await res.json();
       assert.ok(body.data.id);
+
+      const issueRes = await fetch(`${baseUrl}/api/statements/${body.data.id}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'issued' }),
+      });
+      assert.equal(issueRes.status, 200);
+
+      const voidRes = await fetch(`${baseUrl}/api/statements/${body.data.id}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'draft' }),
+      });
+      assert.equal(voidRes.status, 200);
+    });
+
+    await t.test('GET /api/suppliers and /api/products include aggregated totals and recent prices', async () => {
+      const supRes = await fetch(`${baseUrl}/api/suppliers`);
+      assert.equal(supRes.status, 200);
+      const supBody = await supRes.json();
+      assert.ok(supBody.data.some((s) => s.doc_count > 0 && s.total_cents > 0));
+
+      const prodRes = await fetch(`${baseUrl}/api/products`);
+      assert.equal(prodRes.status, 200);
+      const prodBody = await prodRes.json();
+      assert.ok(prodBody.data.some((p) => p.recent_purchase_price != null && p.recent_sale_price != null));
     });
   } finally {
     await close();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

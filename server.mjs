@@ -195,7 +195,7 @@ export async function startServer({
   const actualPort = typeof address === 'string' ? currentPort : address.port;
 
   if (openBrowser) {
-    const url = `http://${HOST}:${currentPort}/`;
+    const url = `http://${HOST}:${actualPort}/`;
     try {
       if (process.platform === 'win32') {
         spawn('cmd', ['/c', 'start', '', url], {
@@ -212,7 +212,14 @@ export async function startServer({
     }
   }
 
-  return { server, port: actualPort, close: () => new Promise((resolve) => server.close(resolve)) };
+  return {
+    server,
+    port: actualPort,
+    close: () => new Promise((resolve) => server.close(() => {
+      try { db.close(); } catch { /* ignore */ }
+      resolve();
+    })),
+  };
 }
 
 // 直接執行時啟動伺服器（Windows 路徑格式與 file:// URL 不完全相同，
