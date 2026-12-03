@@ -1,0 +1,17 @@
+# 執行時產生，不納入版本控制
+data/
+runtime/node.exe
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 節點
+node_modules/
+
+# 但保留 data/ 資料夾本身（空資料夾不會被 git 追蹤，若需要可加 .gitkeep）
+# data/.gitkeep

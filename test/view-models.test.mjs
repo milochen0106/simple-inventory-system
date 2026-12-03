@@ -1,0 +1,215 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildProductRows } from '../public/views/products.js';
+import { buildPurchaseTotals, validatePurchaseForm } from '../public/views/purchases.js';
+import { buildSaleTotals, validateSaleForm } from '../public/views/sales.js';
+import { buildPartySummary } from '../public/views/_party.js';
+import { statementUrl, groupRowsForPrint } from '../public/views/statements.js';
+import { buildDashboardCards } from '../public/views/dashboard.js';
+
+test('buildProductRows marks low stock with a warning flag', () => {
+  const rows = buildProductRows([{ id: 1, name: 'O-Ring', stock_qty: 80, safety_stock: 100 }]);
+  assert.equal(rows[0].isLow, true);
+});
+
+test('buildProductRows shows 0 stock without crashing when there are no lots', () => {
+  const rows = buildProductRows([{ id: 1, stock_qty: 0, safety_stock: 0 }]);
+  assert.equal(rows[0].stockText, '0');
+  assert.equal(rows[0].isLow, false);
+});
+
+test('rows sort by stock ascending when requested', () => {
+  const rows = buildProductRows(
+    [
+      { id: 1, name: 'A', stock_qty: 50, safety_stock: 10 },
+      { id: 2, name: 'B', stock_qty: 10, safety_stock: 10 },
+      { id: 3, name: 'C', stock_qty: 100, safety_stock: 10 },
+    ],
+    { sortBy: 'stock_qty', sortDir: 'asc' }
+  );
+  assert.equal(rows[0].id, 2);
+  assert.equal(rows[1].id, 1);
+  assert.equal(rows[2].id, 3);
+});
+
+test('rows sort by stock descending when requested', () => {
+  const rows = buildProductRows(
+    [
+      { id: 1, name: 'A', stock_qty: 50, safety_stock: 10 },
+      { id: 2, name: 'B', stock_qty: 10, safety_stock: 10 },
+    ],
+    { sortBy: 'stock_qty', sortDir: 'desc' }
+  );
+  assert.equal(rows[0].id, 1);
+  assert.equal(rows[1].id, 2);
+});
+
+test('buildProductRows handles missing stock_qty safely', () => {
+  const rows = buildProductRows([{ id: 1, name: 'A' }]);
+  assert.equal(rows[0].stock_qty, 0);
+  assert.equal(rows[0].stockText, '0');
+});
+
+test('buildProductRows preserves product fields', () => {
+  const rows = buildProductRows([{
+    id: 7, name: 'UN 27*35*5', spec: 'UN', material: 'PU',
+    stock_qty: 420, safety_stock: 100, note: '常用',
+  }]);
+  assert.equal(rows[0].name, 'UN 27*35*5');
+  assert.equal(rows[0].spec, 'UN');
+  assert.equal(rows[0].material, 'PU');
+  assert.equal(rows[0].isLow, false);
+  assert.equal(rows[0].note, '常用');
+});
+
+test('buildPurchaseTotals matches the spec example exactly', () => {
+  const t = buildPurchaseTotals({
+    exchange_rate: 4.35, tax_rate: 0, tax_in_cost: false,
+    customs_duty_twd: 30000, freight_twd: 15000,
+    items: [{ qty: 500, unit_price_cny: 12000, price_unit: '100pcs' }],
+  });
+  assert.equal(t.subtotal_cny, 60000);
+  assert.equal(t.total_cost_twd, 306000);
+});
+
+test('buildPurchaseTotals adds tax into cost when tax_in_cost is true', () => {
+  const t = buildPurchaseTotals({ exchange_rate: 4.3, tax_rate: 0.05, tax_in_cost: true,
+    customs_duty_twd: 0, freight_twd: 0, items: [{ qty: 100, unit_price_cny: 100, price_unit: 'pcs' }] });
+  // subtotal 10000, tax 500 → overhead 500*4.3 = 2150
+  assert.equal(t.total_cost_twd, 10000 * 4.3 + 2150);
+});
+
+test('form rejects a line with qty 0 before sending', () => {
+  const result = validatePurchaseForm({ items: [{ qty: 0 }] });
+  assert.equal(result.ok, false);
+});
+
+test('form rejects negative unit price', () => {
+  const result = validatePurchaseForm({ items: [{ qty: 10, unit_price_cny: -5 }] });
+  assert.equal(result.ok, false);
+});
+
+test('form rejects exchange_rate <= 0', () => {
+  const result = validatePurchaseForm({ exchange_rate: 0, items: [{ qty: 10, unit_price_cny: 100 }] });
+  assert.equal(result.ok, false);
+});
+
+test('form accepts valid purchase', () => {
+  const result = validatePurchaseForm({
+    supplier_id: 1,
+    date: '2026-12-03',
+    exchange_rate: 4.35,
+    items: [{ product_id: 1, qty: 10, unit_price_cny: 1000, price_unit: 'pcs' }],
+  });
+  assert.equal(result.ok, true);
+});
+
+test('buildSaleTotals computes tax on the document total', () => {
+  const t = buildSaleTotals({ tax_rate: 0.05, items: [
+    { qty: 500, unit_price_twd: 120, price_unit: 'pcs' },
+    { qty: 300, unit_price_twd: 12000, price_unit: '100pcs' },
+  ]});
+  assert.equal(t.subtotal_twd, 96000);
+  assert.equal(t.tax_twd, 4800);
+  assert.equal(t.total_twd, 100800);
+});
+
+test('validateSaleForm flags a line exceeding available stock', () => {
+  const v = validateSaleForm({ customer_id: 1, date: '2026-12-03', items: [{ product_id: 1, qty: 600 }] }, { 1: 420 });
+  assert.equal(v.ok, false);
+  assert.match(v.errors[0], /庫存不足/);
+});
+
+test('validateSaleForm sums duplicate lines of the same product before checking stock', () => {
+  const v = validateSaleForm({ customer_id: 1, date: '2026-12-03', items: [{ product_id: 1, qty: 300 }, { product_id: 1, qty: 300 }] }, { 1: 420 });
+  assert.equal(v.ok, false);
+});
+
+test('validateSaleForm passes when stock is sufficient', () => {
+  const v = validateSaleForm({ customer_id: 1, date: '2026-12-03', items: [{ product_id: 1, qty: 100 }] }, { 1: 420 });
+  assert.equal(v.ok, true);
+});
+
+test('buildPartySummary renders unpaid in red flag when over zero', () => {
+  const s = buildPartySummary({ total_cents: 500000, unpaid_cents: 120000 });
+  assert.equal(s.isOverdue, true);
+  assert.equal(s.unpaidText, '1,200.00');
+});
+
+test('buildPartySummary handles zero documents', () => {
+  const s = buildPartySummary({ total_cents: 0, unpaid_cents: 0 });
+  assert.equal(s.isOverdue, false);
+  assert.equal(s.totalText, '0.00');
+  assert.equal(s.unpaidText, '0.00');
+});
+
+test('statementUrl builds the preview query from the 26-25 period', () => {
+  const q = statementUrl({ type: 'customer', party_id: 3, start: '2026-11-26', end: '2026-12-25' });
+  assert.match(q, /type=customer/);
+  assert.match(q, /party_id=3/);
+  assert.match(q, /start=2026-11-26/);
+  assert.match(q, /end=2026-12-25/);
+});
+
+test('groupRowsForPrint repeats the header and puts totals only on the last page', () => {
+  const rows = Array.from({ length: 45 }, (_, i) => ({ doc_no: String(i) }));
+  const g = groupRowsForPrint(rows, 20);
+  assert.equal(g.pages.length, 3);
+  assert.equal(g.showTotalsOnLast, true);
+  assert.equal(g.pages[0].rows.length, 20);
+  assert.equal(g.pages[1].rows.length, 20);
+  assert.equal(g.pages[2].rows.length, 5);
+  assert.equal(g.pages[0].showTotals, false);
+  assert.equal(g.pages[1].showTotals, false);
+  assert.equal(g.pages[2].showTotals, true);
+});
+
+test('groupRowsForPrint on zero rows still yields one page with zero totals', () => {
+  const g = groupRowsForPrint([], 20);
+  assert.equal(g.pages.length, 1);
+  assert.equal(g.pages[0].rows.length, 0);
+  assert.equal(g.pages[0].showTotals, true);
+  assert.equal(g.showTotalsOnLast, true);
+});
+
+test('buildDashboardCards labels the period on every period card', () => {
+  const cards = buildDashboardCards({
+    period: { start: '2026-11-26', end: '2026-12-25', label: '2026-12 月結' },
+    purchases: { net: 0, count: 0 },
+    sales: { net: 0, gross: 0, count: 0 },
+    gross_profit: 0,
+    margin: 0,
+    receivable: 0,
+  });
+  assert.equal(cards.length, 4);
+  assert.match(cards[0].title, /11\/26/);
+});
+
+test('buildDashboardCards renders margin 0 without NaN on an empty database', () => {
+  const cards = buildDashboardCards({
+    period: { start: '2026-11-26', end: '2026-12-25', label: '2026-12 月結' },
+    purchases: { net: 0, count: 0 },
+    sales: { net: 0, gross: 0, count: 0 },
+    gross_profit: 0,
+    margin: 0,
+    receivable: 0,
+  });
+  assert.ok(cards.every((c) => !String(c.value).includes('NaN')));
+});
+
+test('all view modules export a render function', async () => {
+  const viewPaths = [
+    '../public/views/dashboard.js',
+    '../public/views/products.js',
+    '../public/views/purchases.js',
+    '../public/views/sales.js',
+    '../public/views/suppliers.js',
+    '../public/views/customers.js',
+    '../public/views/statements.js',
+    '../public/views/settings.js',
+  ];
+  for (const p of viewPaths) {
+    const mod = await import(p);
+    assert.equal(typeof mod.render, 'function', `${p} must export render()`);
+  }
+});

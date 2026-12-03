@@ -1,0 +1,96 @@
+/* 列印樣式（spec §8.7）：A4 直式，隱藏導覽與按鈕，表頭每頁重複，合計只在最後一頁 */
+@page {
+  size: A4 portrait;
+  margin: 14mm 12mm 16mm 12mm;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 12pt;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  body::before { display: none !important; }
+
+  /* 隱藏非列印元素 */
+  nav, .page-header, .no-print, .btn, .toolbar, .nav-footer, .toast, .modal-overlay {
+    display: none !important;
+  }
+
+  /* 主內容佔滿寬度 */
+  main {
+    margin-left: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  #app {
+    display: block !important;
+  }
+
+  /* 只顯示預覽區塊 */
+  #statements-preview-wrap {
+    display: block !important;
+  }
+
+  .card {
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+  }
+
+  .table-wrap {
+    border: none !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+
+  /* 表格邊框 */
+  table {
+    border-collapse: collapse !important;
+    width: 100% !important;
+    page-break-inside: auto;
+  }
+
+  th, td {
+    border: 1px solid #333 !important;
+    padding: 4px 6px !important;
+    font-size: 10pt !important;
+    background: #fff !important;
+    color: #000 !important;
+  }
+
+  th {
+    font-weight: 700 !important;
+  }
+
+  /* 表頭每頁重複 */
+  thead {
+    display: table-header-group !important;
+  }
+
+  /* 合計區不跨頁 */
+  tfoot, tr.total-row, .totals-area, .balance-row {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  tr.total-row td {
+    font-weight: 600 !important;
+  }
+
+  .statement-header {
+    margin-bottom: 12px;
+  }
+
+  /* 每頁頁碼 */
+  @bottom-center {
+    content: "第 " counter(page) " 頁，共 " counter(pages) " 頁";
+    font-size: 9pt;
+    color: #666666;
+  }
+}

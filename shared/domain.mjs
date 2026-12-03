@@ -1,0 +1,199 @@
+// 共用計算模組：金額、稅、分攤、帳務期間與數字解析。
+//
+// 這個檔案同時被 Node 伺服器與瀏覽器載入（瀏覽器路徑 /shared/domain.mjs），
+// 因此：不得 import node:* 或碰觸 DOM、不得有副作用、不得修改傳入的物件。
+//
+// 單位約定：
+//   - 所有金額一律是「分」整數（TWD cents 或 CNY cents，由呼叫端自行辨識幣別）。
+//   - 所有日期一律是 'YYYY-MM-DD' 字串。
+//   - 稅率以自然比例表示（5% → 0.05）。
+import { AppError } from '../src/errors.mjs';
+
+/**
+ * 四捨五入（half up，遠離零）。負數以絕對值處理，與會計慣例一致。
+ * @param {number} n
+ * @returns {number} 整數
+ */
+export function roundHalfUp(n) {
+  if (!Number.isFinite(n)) throw new AppError('「數值」不是有效數字');
+  return n >= 0 ? Math.floor(n + 0.5) : -Math.floor(-n + 0.5);
+}
+
+/** 全形數字、小數點、逗號轉半形。 */
+function toHalfWidth(str) {
+  return str.replace(/[０-９．，]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+}
+
+/**
+ * 將已驗證的十進位字串精確轉成分（字串運算，避免二進位浮點誤差）。
+ * 只保留小數前三位做 half-up 判斷，其餘位數不影響結果。
+ * @param {string} s 符合 /^[+-]?(\d+(\.\d*)?|\.\d+)$/ 的字串
+ * @returns {number} 分
+ */
+function decimalStringToCents(s) {
+  let sign = 1;
+  if (s[0] === '+' || s[0] === '-') {
+    if (s[0] === '-') sign = -1;
+    s = s.slice(1);
+  }
+  const [intPart, fracPart = ''] = s.split('.');
+  const frac = `${fracPart}000`.slice(0, 3);
+  let cents = Number(intPart || '0') * 100 + Number(frac.slice(0, 2));
+  if (Number(frac[2]) >= 5) cents += 1;
+  if (!Number.isSafeInteger(cents)) throw new AppError('「數值」過大');
+  return sign * cents;
+}
+
+/**
+ * 解析使用者輸入的數字，回傳「分」整數。
+ * 輸入值以自然單位表示（元／比例），結果乘以 100 並 half-up：0.05 → 5、1,200 → 120000。
+ * 接受千分位逗號、全形數字、前後空白、NT$ / $ 前綴；不合法一律丟 AppError。
+ * @param {string|number} input
+ * @param {string} [label='數值'] 欄位名稱，用於錯誤訊息
+ * @returns {number} 分
+ */
+export function parseAmountOrThrow(input, label = '數值') {
+  const fail = () => {
+    throw new AppError(`「${label}」不是有效數字`);
+  };
+
+  if (typeof input === 'number') {
+    if (!Number.isFinite(input)) fail();
+    return roundHalfUp(input * 100);
+  }
+  if (typeof input !== 'string') fail();
+
+  const cleaned = toHalfWidth(input).replace(/NT\$|\$|,|\s/g, '');
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(cleaned)) fail();
+  return decimalStringToCents(cleaned);
+}
+
+/** parseAmountOrThrow 的別名，供「已確定要丟錯」的呼叫端使用。 */
+export function parseAmount(input, label = '數值') {
+  return parseAmountOrThrow(input, label);
+}
+
+/**
+ * 單行金額（分）。
+ * priceUnit='pcs' 表示單價為「每個」；'100pcs' 表示單價為「每 100 個」。
+ * @param {number} qty 數量（可為小數）
+ * @param {number} unitPriceCents 單價（分）
+ * @param {'pcs'|'100pcs'} [priceUnit='pcs']
+ * @returns {number} 分
+ */
+export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs') {
+  if (priceUnit !== 'pcs' && priceUnit !== '100pcs') {
+    throw new AppError(`「計價單位」不支援：${priceUnit}`);
+  }
+  const divisor = priceUnit === '100pcs' ? 100 : 1;
+  return roundHalfUp((qty * unitPriceCents) / divisor);
+}
+
+/**
+ * 由未稅金額計算稅額（分），對單據總額做 half-up。
+ * @param {number} netCents
+ * @param {number} rate 例：0.05
+ * @returns {number} 分
+ */
+export function taxOf(netCents, rate) {
+  return roundHalfUp(netCents * rate);
+}
+
+/**
+ * 由含稅總額回推未稅金額（分）。
+ * @param {number} grossCents
+ * @param {number} rate 例：0.05
+ * @returns {number} 分
+ */
+export function netFromGross(grossCents, rate) {
+  if (!Number.isFinite(rate) || rate <= -1) {
+    throw new AppError('「稅率」不是有效數字');
+  }
+  return roundHalfUp(grossCents / (1 + rate));
+}
+
+/**
+ * 依各明細的 amountCny 權重分攤 overheadCents，最後一項吸收尾差，總和必等於 overheadCents。
+ * 全部權重為 0 時改為平均分攤（不得除以零）。空陣列回傳空陣列。
+ * @param {{amountCny:number}[]} items
+ * @param {number} overheadCents 分
+ * @returns {number[]} 各明細分攤到的分
+ */
+export function apportion(items, overheadCents) {
+  const n = items.length;
+  if (n === 0) return [];
+
+  const weights = items.map((item) => {
+    const w = Number(item.amountCny);
+    if (!Number.isFinite(w)) throw new AppError('「明細金額」不是有效數字');
+    return w;
+  });
+  const total = weights.reduce((a, b) => a + b, 0);
+  const useEqual = total === 0;
+
+  const parts = [];
+  let allocated = 0;
+  for (let i = 0; i < n - 1; i++) {
+    const share = useEqual
+      ? overheadCents / n
+      : (overheadCents * weights[i]) / total;
+    const part = roundHalfUp(share);
+    parts.push(part);
+    allocated += part;
+  }
+  // 最後一項吸收尾差，確保總和精確等於 overheadCents。
+  parts.push(overheadCents - allocated);
+  return parts;
+}
+
+/** 將年月日補零成 'YYYY-MM-DD'。 */
+function isoDate(year, month, day) {
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * 回傳日期所屬的帳務期間（每月 26 日至次月 25 日）。
+ * 以字串分量做年月加減，不經過 Date，避免時區位移。
+ * @param {string} dateStr 'YYYY-MM-DD'
+ * @returns {{start:string, end:string, label:string}}
+ */
+export function periodFor(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim());
+  if (!m) throw new AppError('「日期」格式不正確（需 YYYY-MM-DD）');
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    throw new AppError('「日期」不是有效日期');
+  }
+
+  let start;
+  let end;
+  if (day <= 25) {
+    const prevYear = month === 1 ? year - 1 : year;
+    const prevMonth = month === 1 ? 12 : month - 1;
+    start = isoDate(prevYear, prevMonth, 26);
+    end = isoDate(year, month, 25);
+  } else {
+    const nextYear = month === 12 ? year + 1 : year;
+    const nextMonth = month === 12 ? 1 : month + 1;
+    start = isoDate(year, month, 26);
+    end = isoDate(nextYear, nextMonth, 25);
+  }
+  return { start, end, label: `${end.slice(0, 7)} 月結` };
+}
+
+/** 金額顯示：分 → '1,200.00'（zh-TW 千分位、固定兩位小數）。 */
+export function fmtMoney(cents) {
+  if (!Number.isFinite(cents)) throw new AppError('「金額」不是有效數字');
+  return (cents / 100).toLocaleString('zh-TW', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+/** 數量顯示：最多三位小數、不補尾零，例：100 → '100'、0.5 → '0.5'。 */
+export function fmtQty(n) {
+  if (!Number.isFinite(n)) throw new AppError('「數量」不是有效數字');
+  return n.toLocaleString('zh-TW', { maximumFractionDigits: 3 });
+}

@@ -1,0 +1,344 @@
+// 供應商／客戶共用：供應商／客戶詳情的骨架與純函式。
+import { api } from '../lib/api.mjs';
+import { el, money, mount } from '../lib/dom.mjs';
+
+/** 將 getParty 回傳的總額轉成顯示用文字（純函式，可測）。 */
+export function buildPartySummary(party) {
+  const totalCents = Number(party.total_cents ?? 0);
+  const unpaidCents = Number(party.unpaid_cents ?? 0);
+
+  return {
+    totalText: money(totalCents),
+    unpaidText: money(unpaidCents),
+    isOverdue: unpaidCents > 0,
+  };
+}
+
+/** 建立供應商／客戶列表列資料。 */
+export function buildPartyRows(parties) {
+  return parties.map((p) => ({
+    id: p.id,
+    name: p.name,
+    contact: p.contact ?? '',
+    phone: p.phone ?? '',
+    tax_id: p.tax_id ?? '',
+    payment_type: p.payment_type ?? '',
+    is_active: p.is_active ?? 1,
+    total_cents: Number(p.total_cents ?? 0),
+    unpaid_cents: Number(p.unpaid_cents ?? 0),
+    doc_count: Number(p.doc_count ?? 0),
+    summary: buildPartySummary(p),
+  }));
+}
+
+/** 渲染供應商／客戶列表、新增與詳情頁面（kind = 'supplier' 或 'customer'）。 */
+export async function renderParties(kind, element, params) {
+  if (params?.id === 'new') {
+    return renderPartyForm(kind, element, null);
+  }
+  if (params?.id) {
+    return renderPartyDetail(kind, element, params.id);
+  }
+  return renderPartyList(kind, element);
+}
+
+async function renderPartyList(kind, element) {
+  const partyLabel = kind === 'supplier' ? '供應商' : '客戶';
+  const searchInput = el('input', {
+    type: 'search',
+    class: 'search-input',
+    placeholder: `搜尋${partyLabel}名稱、聯絡人、電話…`,
+  });
+
+  const activeOnly = el('input', { type: 'checkbox', checked: true, id: `${kind}-active-only` });
+
+  const toolbar = el('div', { class: 'toolbar' },
+    el('div', { class: 'toolbar-group' },
+      el('label', { class: 'toolbar-label' }, '搜尋'),
+      searchInput,
+    ),
+    el('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: 'var(--ink-soft)' } },
+      activeOnly, '只顯示啟用',
+    ),
+    el('div', { class: 'toolbar-spacer' }),
+    el('button', {
+      class: 'btn btn-primary',
+      onclick: () => { location.hash = `#/${kind}s/new`; },
+    }, `+ 新增${partyLabel}`),
+  );
+
+  const tableWrap = el('div', { id: `${kind}-table-wrap` });
+
+  element.replaceChildren(toolbar, tableWrap);
+
+  let parties = [];
+
+  async function load() {
+    try {
+      const qs = activeOnly.checked ? '' : '?includeInactive=true';
+      parties = await api.get(`/api/${kind}s${qs}`);
+      renderTable();
+    } catch (err) {
+      tableWrap.replaceChildren(
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-title' }, '載入失敗'),
+          el('div', { class: 'empty-state-desc' }, err.message),
+        )
+      );
+    }
+  }
+
+  function renderTable() {
+    const q = searchInput.value.toLowerCase();
+    const showActive = activeOnly.checked;
+
+    let filtered = parties.filter((p) => {
+      if (showActive && !p.is_active) return false;
+      if (!q) return true;
+      return String(p.name ?? '').toLowerCase().includes(q)
+        || String(p.contact ?? '').toLowerCase().includes(q)
+        || String(p.phone ?? '').toLowerCase().includes(q)
+        || String(p.tax_id ?? '').toLowerCase().includes(q);
+    });
+
+    const rows = buildPartyRows(filtered);
+
+    if (rows.length === 0) {
+      tableWrap.replaceChildren(
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-title' }, `沒有符合的${partyLabel}`),
+          el('div', { class: 'empty-state-desc' }, '調整搜尋條件，或新增一筆資料。'),
+        )
+      );
+      return;
+    }
+
+    const headerCols = [
+      el('th', {}, '名稱'),
+      el('th', {}, '聯絡人'),
+      el('th', {}, '電話'),
+      el('th', {}, '統編'),
+      kind === 'supplier' ? el('th', {}, '結帳方式') : el('th', {}, '狀態'),
+      el('th', { class: 'numeric' }, '單據數'),
+      el('th', { class: 'numeric' }, '累計金額'),
+      el('th', { class: 'numeric' }, kind === 'supplier' ? '未付款' : '未收款'),
+      el('th', {}, '操作'),
+    ];
+
+    const header = el('thead', {}, el('tr', {}, ...headerCols));
+
+    const bodyRows = rows.map((row) => {
+      const summary = row.summary;
+      const statusBadge = row.is_active
+        ? el('span', { class: 'badge badge-ok' }, '啟用')
+        : el('span', { class: 'badge badge-muted' }, '停用');
+
+      return el('tr', {},
+        el('td', { style: { fontWeight: '600' } }, row.name),
+        el('td', {}, row.contact || '—'),
+        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.phone || '—'),
+        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.tax_id || '—'),
+        kind === 'supplier'
+          ? el('td', {}, el('span', { class: row.payment_type === 'prepaid' ? 'badge badge-warn' : 'badge badge-muted' }, row.payment_type === 'prepaid' ? '現付' : '月結'))
+          : el('td', {}, statusBadge),
+        el('td', { class: 'numeric' }, row.doc_count.toString()),
+        el('td', { class: 'numeric' }, summary.totalText),
+        el('td', { class: 'numeric', style: summary.isOverdue ? { color: 'var(--danger)', fontWeight: '600' } : {} },
+          summary.unpaidText,
+        ),
+        el('td', {},
+          el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+            el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/${kind}s/${row.id}`; } }, '詳情'),
+            el('button', {
+              class: row.is_active ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm',
+              onclick: () => toggleActive(row.id, !row.is_active),
+            }, row.is_active ? '停用' : '啟用'),
+          )
+        )
+      );
+    });
+
+    tableWrap.replaceChildren(
+      el('div', { class: 'table-wrap' },
+        el('table', {}, header, el('tbody', {}, ...bodyRows))
+      )
+    );
+  }
+
+  async function toggleActive(id, isActive) {
+    try {
+      await api.put(`/api/${kind}s/${id}`, { is_active: isActive ? 1 : 0 });
+      await load();
+    } catch (err) {
+      alert(err.message || '操作失敗');
+    }
+  }
+
+  searchInput.addEventListener('input', renderTable);
+  activeOnly.addEventListener('change', load);
+
+  await load();
+}
+
+async function renderPartyForm(kind, element, party) {
+  const partyLabel = kind === 'supplier' ? '供應商' : '客戶';
+  const isNew = !party;
+
+  const nameInput = el('input', { type: 'text', value: party?.name ?? '', placeholder: `${partyLabel}名稱（必填）` });
+  const contactInput = el('input', { type: 'text', value: party?.contact ?? '', placeholder: '聯絡人' });
+  const phoneInput = el('input', { type: 'text', value: party?.phone ?? '', placeholder: '電話' });
+  const taxIdInput = el('input', { type: 'text', value: party?.tax_id ?? '', placeholder: '統一編號' });
+  const paymentSelect = el('select', {},
+    el('option', { value: 'monthly' }, '月結'),
+    el('option', { value: 'prepaid' }, '現付'),
+  );
+  if (party?.payment_type) paymentSelect.value = party.payment_type;
+  const noteInput = el('input', { type: 'text', value: party?.note ?? '', placeholder: '備註' });
+  const errorBox = el('div', { class: 'field-error', style: { display: 'none' } });
+
+  const form = el('form', {
+    class: 'form-grid',
+    style: { maxWidth: '720px' },
+    onsubmit: async (e) => {
+      e.preventDefault();
+      errorBox.style.display = 'none';
+      const payload = {
+        name: nameInput.value.trim(),
+        contact: contactInput.value.trim(),
+        phone: phoneInput.value.trim(),
+        tax_id: taxIdInput.value.trim(),
+        note: noteInput.value.trim(),
+      };
+      if (kind === 'supplier') payload.payment_type = paymentSelect.value;
+
+      if (!payload.name) {
+        errorBox.textContent = '名稱不可空白';
+        errorBox.style.display = 'block';
+        return;
+      }
+
+      try {
+        if (isNew) {
+          await api.post(`/api/${kind}s`, payload);
+        } else {
+          await api.put(`/api/${kind}s/${party.id}`, payload);
+        }
+        location.hash = `#/${kind}s`;
+      } catch (err) {
+        errorBox.textContent = err.message || '儲存失敗';
+        errorBox.style.display = 'block';
+      }
+    },
+  },
+    formField('名稱 *', nameInput),
+    formField('聯絡人', contactInput),
+    formField('電話', phoneInput),
+    formField('統編', taxIdInput),
+    ...(kind === 'supplier' ? [formField('結帳方式', paymentSelect)] : []),
+    formField('備註', noteInput),
+    el('div', { style: { gridColumn: '1 / -1' } }, errorBox),
+    el('div', { style: { gridColumn: '1 / -1', display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
+      el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = `#/${kind}s`; } }, '取消'),
+      el('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? `新增${partyLabel}` : '儲存變更'),
+    ),
+  );
+
+  if (isNew) {
+    element.replaceChildren(
+      el('div', { class: 'section-header', style: { marginBottom: '20px' } },
+        el('h2', { class: 'section-title' }, `新增${partyLabel}`),
+        el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = `#/${kind}s`; } }, '← 返回列表'),
+      ),
+      form,
+    );
+  }
+  return form;
+}
+
+function formField(label, input) {
+  return el('div', { class: 'form-field' }, el('label', {}, label), input);
+}
+
+async function renderPartyDetail(kind, element, id) {
+  const partyLabel = kind === 'supplier' ? '供應商' : '客戶';
+  element.replaceChildren(
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+  );
+
+  try {
+    const [party, ledger] = await Promise.all([
+      api.get(`/api/${kind}s/${id}`),
+      api.get(`/api/ledger/${kind}/${id}`),
+    ]);
+    const summary = buildPartySummary(party);
+    const editForm = await renderPartyForm(kind, element, party);
+    const rows = ledger?.rows ?? [];
+
+    element.replaceChildren(
+      el('div', { class: 'section' },
+        el('div', { class: 'section-header' },
+          el('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+            el('h2', { class: 'section-title', style: { margin: 0 } }, party.name),
+            el('span', { class: 'badge badge-muted' }, partyLabel),
+          ),
+          el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = `#/${kind}s`; } }, '← 返回列表'),
+        ),
+        el('div', { class: 'info-bar' },
+          el('div', { class: 'info-bar-item' },
+            el('span', { class: 'info-bar-label' }, '累計金額'),
+            el('span', { class: 'info-bar-value' }, summary.totalText),
+          ),
+          el('div', { class: 'info-bar-item' },
+            el('span', { class: 'info-bar-label' }, kind === 'supplier' ? '未付款' : '未收款'),
+            el('span', { class: `info-bar-value ${summary.isOverdue ? 'danger' : ''}`.trim() }, summary.unpaidText),
+          ),
+        ),
+        editForm,
+      ),
+      el('section', { class: 'section' },
+        el('div', { class: 'section-header' },
+          el('h3', { class: 'section-title' }, '往來明細'),
+        ),
+        rows.length === 0
+          ? el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '尚無交易紀錄。'))
+          : el('div', { class: 'table-wrap' },
+            el('table', {},
+              el('thead', {},
+                el('tr', {},
+                  el('th', {}, '日期'),
+                  el('th', {}, '單號'),
+                  el('th', { class: 'numeric' }, kind === 'supplier' ? '未稅 (CNY)' : '未稅 (TWD)'),
+                  el('th', { class: 'numeric' }, kind === 'supplier' ? '含稅 (CNY)' : '含稅 (TWD)'),
+                  ...(kind === 'supplier' ? [el('th', { class: 'numeric' }, '台幣折算')] : []),
+                  el('th', {}, '狀態'),
+                )
+              ),
+              el('tbody', {},
+                ...rows.map((r) => el('tr', {
+                  style: { cursor: 'pointer' },
+                  onclick: () => { location.hash = `#/${kind === 'supplier' ? 'purchases' : 'sales'}/${r.id}`; },
+                },
+                  el('td', {}, r.date),
+                  el('td', { class: 'mono', style: { fontSize: '13px' } }, r.doc_no),
+                  el('td', { class: 'numeric' }, money(r.net)),
+                  el('td', { class: 'numeric' }, money(r.gross)),
+                  ...(kind === 'supplier' ? [el('td', { class: 'numeric' }, money(r.twd ?? 0))] : []),
+                  el('td', {}, el('span', { class: r.paid ? 'badge badge-ok' : 'badge badge-warn' }, r.paid ? '已結清' : '未結清')),
+                ))
+              )
+            )
+          ),
+      ),
+    );
+  } catch (err) {
+    element.replaceChildren(
+      el('div', { class: 'empty-state' },
+        el('div', { class: 'empty-state-title' }, '載入失敗'),
+        el('div', { class: 'empty-state-desc' }, err.message),
+      ),
+      el('div', { style: { marginTop: '16px' } },
+        el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = `#/${kind}s`; } }, '← 返回列表'),
+      ),
+    );
+  }
+}
