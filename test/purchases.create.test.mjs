@@ -101,6 +101,41 @@ test('same purchase multiple lines same product apply in line order', () => {
   assert.equal(p.avg_cost_twd, 11000);
 });
 
+test('same purchase line order matters with intermediate rounding', () => {
+  const { db, supplierId, productId } = setup();
+
+  // Seed old state: 1@1
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 1 }],
+      { exchange_rate: 1, date: '2026-12-01' },
+    ),
+  );
+  assert.equal(getProduct(db, productId).stock_qty, 1);
+  assert.equal(getProduct(db, productId).avg_cost_twd, 1);
+
+  // Same purchase, two lines in order [1@2, 1@1]:
+  // after line1: qty=2, avg=roundHalfUp((1*1 + 1*2)/2)=2
+  // after line2: qty=3, avg=roundHalfUp((2*2 + 1*1)/3)=2  (reversed would give 1)
+  createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 2 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 1 },
+      ],
+      { exchange_rate: 1, date: '2026-12-02' },
+    ),
+  );
+
+  const p = getProduct(db, productId);
+  assert.equal(p.stock_qty, 3);
+  assert.equal(p.avg_cost_twd, 2);
+});
+
 test('creates purchase, computes totals and updates product stock/avg (no stock_lots)', () => {
   const { db, supplierId, productId } = setup();
 
