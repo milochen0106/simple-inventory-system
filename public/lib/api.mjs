@@ -8,7 +8,7 @@ async function request(method, path, body) {
   const res = await fetch(`${BASE}${path}`, opts);
   const text = await res.text();
   let data;
-  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text || '請求失敗'; }; }
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text || '請求失敗' }; }
   if (!res.ok) {
     const err = new Error(data.error || '請求失敗');
     err.status = res.status;

@@ -4,7 +4,7 @@ import { el, parseHash, money, mount } from './lib/dom.mjs';
 
 const VIEWS = {
   dashboard: () => import('./views/dashboard.mjs'),
-  products: () => import('./views/products.mjs'),
+  products: () => import('./views/products.js'),
   purchases: () => import('./views/purchases.mjs'),
   sales: () => import('./views/sales.mjs'),
   suppliers: () => import('./views/suppliers.mjs'),
