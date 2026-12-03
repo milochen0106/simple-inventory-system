@@ -283,9 +283,5 @@ td.amount, th.amount {
 
 /* ---------- 列印 ---------- */
 @media print {
-  nav, .btn, .no-print { display: none !important; }
-  main { margin-left: 0; padding: 0; }
-  body { background: #ffffff; }
-  table { border: 1px solid #000; }
-  th, td { border-color: #000; padding: 6px 8px; }
+  @import url('print.css');
 }

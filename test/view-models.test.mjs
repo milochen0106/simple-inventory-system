@@ -4,6 +4,7 @@ import { buildProductRows } from '../public/views/products.js';
 import { buildPurchaseTotals, validatePurchaseForm } from '../public/views/purchases.js';
 import { buildSaleTotals, validateSaleForm } from '../public/views/sales.js';
 import { buildPartySummary } from '../public/views/_party.js';
+import { statementUrl, groupRowsForPrint } from '../public/views/statements.js';
 
 test('buildProductRows marks low stock with a warning flag', () => {
   const rows = buildProductRows([{ id: 1, name: 'O-Ring', stock_qty: 80, safety_stock: 100 }]);
@@ -139,4 +140,33 @@ test('buildPartySummary handles zero documents', () => {
   assert.equal(s.isOverdue, false);
   assert.equal(s.totalText, '0.00');
   assert.equal(s.unpaidText, '0.00');
+});
+
+test('statementUrl builds the preview query from the 26-25 period', () => {
+  const q = statementUrl({ type: 'customer', party_id: 3, start: '2026-11-26', end: '2026-12-25' });
+  assert.match(q, /type=customer/);
+  assert.match(q, /party_id=3/);
+  assert.match(q, /start=2026-11-26/);
+  assert.match(q, /end=2026-12-25/);
+});
+
+test('groupRowsForPrint repeats the header and puts totals only on the last page', () => {
+  const rows = Array.from({ length: 45 }, (_, i) => ({ doc_no: String(i) }));
+  const g = groupRowsForPrint(rows, 20);
+  assert.equal(g.pages.length, 3);
+  assert.equal(g.showTotalsOnLast, true);
+  assert.equal(g.pages[0].rows.length, 20);
+  assert.equal(g.pages[1].rows.length, 20);
+  assert.equal(g.pages[2].rows.length, 5);
+  assert.equal(g.pages[0].showTotals, false);
+  assert.equal(g.pages[1].showTotals, false);
+  assert.equal(g.pages[2].showTotals, true);
+});
+
+test('groupRowsForPrint on zero rows still yields one page with zero totals', () => {
+  const g = groupRowsForPrint([], 20);
+  assert.equal(g.pages.length, 1);
+  assert.equal(g.pages[0].rows.length, 0);
+  assert.equal(g.pages[0].showTotals, true);
+  assert.equal(g.showTotalsOnLast, true);
 });
