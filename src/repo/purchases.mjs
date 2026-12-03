@@ -10,8 +10,10 @@
 //
 // 匯率永遠跟著該筆進貨走，之後匯率變動不會回寫歷史批次成本。
 import { AppError } from '../errors.mjs';
-import { nextDocNo, nowIso, tx } from '../db.mjs';
-import { apportion, lineAmount, roundHalfUp, taxOf } from '../../shared/domain.mjs';
+import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
+import {
+  apportion, fmtQty, lineAmount, roundHalfUp, taxOf,
+} from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 
@@ -307,6 +309,245 @@ export function createPurchase(db, payload = {}) {
     insertItemsAndLots(db, id, date, items, totals.shares, exchangeRate);
 
     return { id, doc_no: docNo };
+  });
+}
+
+function pickValue(data, key, fallback) {
+  return data[key] === undefined ? fallback : data[key];
+}
+
+function normalizePaid(value) {
+  if (value === true || value === 1) return 1;
+  if (value === false || value === 0) return 0;
+  throw new AppError('「已付款」必須是 0 或 1', 'BAD_REQUEST', { paid: value });
+}
+
+/**
+ * 把單頭成本條件與明細正規化成固定順序的 JSON 字串，用來比對
+ * 「這次更新有沒有動到成本」；keys 固定、明細依原順序，不比物件 key 順序。
+ */
+function purchaseCostShape({
+  date,
+  exchange_rate: exchangeRate,
+  tax_rate: taxRate,
+  tax_in_cost: taxInCost,
+  customs_duty_twd: customsDuty,
+  freight_twd: freight,
+  items,
+}) {
+  return JSON.stringify({
+    date,
+    exchange_rate: exchangeRate,
+    tax_rate: taxRate,
+    tax_in_cost: taxInCost,
+    customs_duty_twd: customsDuty,
+    freight_twd: freight,
+    items: items.map((item) => [
+      item.product_id,
+      item.qty,
+      item.price_unit,
+      item.unit_price_cny,
+      item.amount_cny,
+      item.note ?? null,
+    ]),
+  });
+}
+
+/**
+ * 批次是否還能修改成本。只要任一 batch 的 qty_remaining < qty_in，
+ * 代表貨已被銷貨單吃掉，成本不可再變動（spec §7.3）。
+ *
+ * 這裡刻意先自己擋，而不是讓 sale_allocations 的 ON DELETE RESTRICT
+ * 丟出原文的 SQLite 外鍵錯誤，使用者才看得到繁中說明。
+ *
+ * Task 8 的月結鎖定檢查之後會加在這個函式裡。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ */
+export function assertPurchaseMutable(db, id) {
+  const header = db.prepare('select id from purchases where id = ?').get(id);
+  if (!header) {
+    throw new AppError(`找不到進貨單（id：${id}）`, 'NOT_FOUND', { id });
+  }
+
+  const lots = db.prepare(
+    `select l.qty_in, l.qty_remaining
+       from stock_lots l
+       join purchase_items pi on pi.id = l.purchase_item_id
+      where pi.purchase_id = ?`,
+  ).all(id);
+
+  let soldQty = 0;
+  for (const lot of lots) {
+    const qtyIn = Number(lot.qty_in);
+    const qtyRemaining = Number(lot.qty_remaining);
+    if (qtyRemaining < qtyIn) soldQty += qtyIn - qtyRemaining;
+  }
+
+  if (soldQty > 0) {
+    throw new AppError(
+      `此進貨批次的貨已售出 ${fmtQty(soldQty)} 個，無法修改成本。如需更正，請先處理相關銷貨單`,
+      'CONFLICT',
+      { id, sold_qty: soldQty },
+    );
+  }
+}
+
+/**
+ * 編輯進貨單（部分更新：未提供的欄位沿用原值）。
+ *
+ * note / paid / paid_at / supplier_id 永遠可改；成本相關欄位
+ * （items、date、exchange_rate、tax_rate、tax_in_cost、customs_duty_twd、
+ * freight_twd）只在所有批次都還沒售出時可改。
+ *
+ * 成本有變時：先 assertPurchaseMutable → 刪舊 purchase_items（CASCADE 帶走
+ * stock_lots）→ 依新內容重建 → 更新單頭。因為成本一旦被銷貨吃過就擋下，
+ * 這裡不需要、也不會碰 sale_allocations。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ * @param {object} payload
+ */
+export function updatePurchase(db, id, payload = {}) {
+  const data = payload ?? {};
+
+  return tx(db, () => {
+    const current = getPurchase(db, id);
+    const header = current.header;
+
+    const merged = {
+      supplier_id: pickValue(data, 'supplier_id', header.supplier_id),
+      date: pickValue(data, 'date', header.date),
+      exchange_rate: pickValue(data, 'exchange_rate', header.exchange_rate),
+      tax_rate: pickValue(data, 'tax_rate', header.tax_rate),
+      tax_in_cost: pickValue(data, 'tax_in_cost', header.tax_in_cost),
+      customs_duty_twd: pickValue(data, 'customs_duty_twd', header.customs_duty_twd),
+      freight_twd: pickValue(data, 'freight_twd', header.freight_twd),
+      note: pickValue(data, 'note', header.note),
+      paid: pickValue(data, 'paid', header.paid),
+      items: pickValue(
+        data,
+        'items',
+        current.items.map((item) => ({
+          product_id: item.product_id,
+          qty: item.qty,
+          price_unit: item.price_unit,
+          unit_price_cny: item.unit_price_cny,
+          note: item.note,
+        })),
+      ),
+    };
+
+    const items = normalizeItems(db, merged.items);
+    const exchangeRate = normalizeExchangeRate(merged.exchange_rate);
+    const taxRate = normalizeTaxRate(merged.tax_rate);
+    const taxInCost = normalizeTaxInCost(merged.tax_in_cost);
+    const customsDuty = normalizeFee(merged.customs_duty_twd, '關稅', 'customs_duty_twd');
+    const freight = normalizeFee(merged.freight_twd, '運費', 'freight_twd');
+    const date = normalizeDate(merged.date);
+    const supplier = getParty(db, 'supplier', merged.supplier_id);
+    const paid = normalizePaid(merged.paid);
+
+    const nextCostShape = purchaseCostShape({
+      date,
+      exchange_rate: exchangeRate,
+      tax_rate: taxRate,
+      tax_in_cost: taxInCost,
+      customs_duty_twd: customsDuty,
+      freight_twd: freight,
+      items,
+    });
+    const currentCostShape = purchaseCostShape({
+      date: header.date,
+      exchange_rate: header.exchange_rate,
+      tax_rate: header.tax_rate,
+      tax_in_cost: header.tax_in_cost,
+      customs_duty_twd: header.customs_duty_twd,
+      freight_twd: header.freight_twd,
+      items: current.items,
+    });
+    const costChanged = nextCostShape !== currentCostShape;
+
+    if (costChanged) {
+      assertPurchaseMutable(db, id);
+    }
+
+    const totals = computeTotals(items, {
+      exchange_rate: exchangeRate,
+      tax_rate: taxRate,
+      tax_in_cost: taxInCost,
+      customs_duty_twd: customsDuty,
+      freight_twd: freight,
+    });
+
+    let paidAt;
+    if (data.paid_at !== undefined) {
+      paidAt = optionalText(data.paid_at);
+    } else if (paid !== Number(header.paid)) {
+      paidAt = paid ? nowIso() : null;
+    } else {
+      paidAt = header.paid_at;
+    }
+
+    db.prepare(
+      `update purchases
+          set supplier_id = ?, date = ?, exchange_rate = ?, tax_rate = ?,
+              tax_in_cost = ?, subtotal_cny = ?, tax_cny = ?, total_cny = ?,
+              customs_duty_twd = ?, freight_twd = ?, total_cost_twd = ?,
+              paid = ?, paid_at = ?, note = ?, updated_at = ?
+        where id = ?`,
+    ).run(
+      supplier.id,
+      date,
+      exchangeRate,
+      taxRate,
+      taxInCost,
+      totals.subtotal_cny,
+      totals.tax_cny,
+      totals.total_cny,
+      customsDuty,
+      freight,
+      totals.total_cost_twd,
+      paid,
+      paidAt,
+      optionalText(merged.note),
+      nowIso(),
+      id,
+    );
+
+    if (costChanged) {
+      // purchase_items 的 CASCADE 會一起刪掉 stock_lots；此處不可能有
+      // sale_allocations 指向這些批次（有的話 assertPurchaseMutable 已擋下）。
+      db.prepare('delete from purchase_items where purchase_id = ?').run(id);
+      insertItemsAndLots(db, id, date, items, totals.shares, exchangeRate);
+    }
+  });
+}
+
+/**
+ * 刪除進貨單。批次已被售出時拒絕（成本已寫進銷貨紀錄，不能消失）。
+ *
+ * 刪除前先把整份單據（單頭 + 明細含批次）寫進 audit_log 的 before，
+ * 之後才刪 purchases，由 CASCADE 帶走 purchase_items 與 stock_lots。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number} id
+ */
+export function deletePurchase(db, id) {
+  return tx(db, () => {
+    const before = getPurchase(db, id);
+    assertPurchaseMutable(db, id);
+
+    writeAudit(db, {
+      action: 'delete',
+      table: 'purchases',
+      recordId: id,
+      before,
+      after: null,
+    });
+
+    db.prepare('delete from purchases where id = ?').run(id);
   });
 }
 
