@@ -93,20 +93,38 @@ function optionalText(value) {
   return String(value);
 }
 
+const PARTY_SORT = Object.freeze({
+  id: 'p.id',
+  name: 'p.name',
+  unpaid_cents: 'unpaid_cents',
+  total_cents: 'total_cents',
+  last_doc_date: 'last_doc_date',
+  recent_tx: 'last_doc_date',
+  updated_at: 'p.updated_at',
+});
+
 /**
- * 列出供應商或客戶。q 對公司名 / 聯絡人 / 電話 / 統編 / 備註做 LIKE 模糊比對。
+ * 列出供應商或客戶。q 對公司名 / 聯絡人 / 電話 / 手機 / 傳真 / 地址 / 統編 / 備註做 LIKE 模糊比對。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {'supplier'|'customer'} kind
- * @param {{ q?: string, includeInactive?: boolean }} [opts]
+ * @param {{ q?: string, includeInactive?: boolean, payment_type?: string, status?: string, sort?: string, dir?: string }} [opts]
  */
-export function listParties(db, kind, { q = '', includeInactive = false } = {}) {
+export function listParties(db, kind, { q = '', includeInactive = false, payment_type, status, sort = '', dir = '' } = {}) {
   const table = partyTable(kind);
   const docs = PARTY_DOCS[kind];
   const where = [];
   const params = [];
 
   if (!includeInactive) where.push('p.is_active = 1');
+
+  const paymentTypeFilter = [payment_type, status]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .find((v) => v === 'prepaid' || v === 'monthly');
+  if (paymentTypeFilter) {
+    where.push('p.payment_type = ?');
+    params.push(paymentTypeFilter);
+  }
 
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
@@ -115,16 +133,22 @@ export function listParties(db, kind, { q = '', includeInactive = false } = {}) 
     params.push(like, like, like, like, like, like, like, like);
   }
 
+  const sortKey = typeof sort === 'string' ? sort.trim() : '';
+  const sortCol = PARTY_SORT[sortKey];
+  const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
+  const orderBy = sortCol ? `${sortCol} ${direction}, p.id asc` : 'p.id asc';
+
   const sql = `
     select p.*,
            coalesce(sum(${docs.totalExpr}), 0) as total_cents,
            coalesce(sum(case when d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
-           count(d.id) as doc_count
+           count(d.id) as doc_count,
+           max(d.date) as last_doc_date
       from ${table} p
       left join ${docs.table} d on d.${docs.column} = p.id
      ${where.length ? `where ${where.join(' and ')}` : ''}
      group by p.id
-     order by p.id
+     order by ${orderBy}
   `;
   return db.prepare(sql).all(...params).map((row) => ({
     ...row,

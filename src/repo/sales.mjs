@@ -501,21 +501,58 @@ export function deleteSale(db, id) {
   });
 }
 
+const SALE_SORT = Object.freeze({
+  date: 's.date',
+  doc_no: 's.doc_no',
+  total_twd: 's.total_twd',
+  cost_twd: 's.cost_twd',
+  paid: 's.paid',
+  updated_at: 's.updated_at',
+  id: 's.id',
+});
+
+function normalizePaidFilter(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (value === 1 || value === true || value === '1' || value === 'true' || value === 'paid') return 1;
+  if (value === 0 || value === false || value === '0' || value === 'false' || value === 'unpaid') return 0;
+  return null;
+}
+
+function normalizeSort(sort, dir, whitelist, fallback) {
+  const key = typeof sort === 'string' ? sort.trim() : '';
+  const col = whitelist[key];
+  if (!col) return fallback;
+  const direction = String(dir ?? '').toLowerCase() === 'asc' ? 'asc' : 'desc';
+  return `${col} ${direction}, s.id desc`;
+}
+
 /**
  * 列出銷貨單，附客戶名稱與品項數。
- * 日期區間為閉區間；空字串代表不篩選。
+ * 日期區間為閉區間；空字串代表不篩選。支援 exact date (date/on)、paid 狀態、排序白名單。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ from?: string, to?: string, customer_id?: number|null, q?: string }} [opts]
+ * @param {{ from?: string, to?: string, date?: string, on?: string, customer_id?: number|null, q?: string, paid?: number|string|boolean, status?: number|string|boolean, sort?: string, dir?: string }} [opts]
  */
 export function listSales(db, {
   from = '',
   to = '',
+  date = '',
+  on = '',
   customer_id = null,
   q = '',
+  paid,
+  status,
+  sort = '',
+  dir = '',
 } = {}) {
   const where = [];
   const params = [];
+
+  const exactDate = [date, on].map((v) => (typeof v === 'string' ? v.trim() : '')).find(Boolean);
+  if (exactDate) {
+    where.push('s.date = ?');
+    params.push(exactDate);
+  }
 
   const start = typeof from === 'string' ? from.trim() : '';
   if (start) {
@@ -534,6 +571,12 @@ export function listSales(db, {
     params.push(customer_id);
   }
 
+  const paidFilter = normalizePaidFilter(paid !== undefined ? paid : status);
+  if (paidFilter !== null) {
+    where.push('s.paid = ?');
+    params.push(paidFilter);
+  }
+
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
@@ -541,12 +584,13 @@ export function listSales(db, {
     params.push(like, like, like);
   }
 
+  const orderBy = normalizeSort(sort, dir, SALE_SORT, 's.date desc, s.id desc');
   const sql = `select s.*, c.name as customer_name,
       (select count(*) from sale_items si where si.sale_id = s.id) as item_count
     from sales s
     join customers c on c.id = s.customer_id
     ${where.length ? `where ${where.join(' and ')}` : ''}
-    order by s.date desc, s.id desc`;
+    order by ${orderBy}`;
 
   return db.prepare(sql).all(...params);
 }

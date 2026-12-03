@@ -300,3 +300,44 @@ test('a rejected sale leaves no rows and product stock/avg untouched (multi-prod
   assert.equal(afterOther.stock_qty, beforeOther.stock_qty);
   assert.equal(afterOther.avg_cost_twd, beforeOther.avg_cost_twd);
 });
+
+test('listSales filters by exact date (date/on) and date range', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  seedMovingAverageStock(db, supplierId, productId);
+  const line = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }];
+  createSale(db, payload(customerId, line, { date: '2026-12-01' }));
+  createSale(db, payload(customerId, line, { date: '2026-12-03' }));
+  createSale(db, payload(customerId, line, { date: '2026-12-05' }));
+
+  assert.deepEqual(listSales(db, { date: '2026-12-03' }).map((r) => r.date), ['2026-12-03']);
+  assert.deepEqual(listSales(db, { on: '2026-12-05' }).map((r) => r.date), ['2026-12-05']);
+  assert.deepEqual(
+    listSales(db, { from: '2026-12-02', to: '2026-12-04' }).map((r) => r.date),
+    ['2026-12-03'],
+  );
+});
+
+test('listSales filters by paid status', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  seedMovingAverageStock(db, supplierId, productId);
+  const line = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }];
+  createSale(db, payload(customerId, line, { date: '2026-12-01' }));
+  createSale(db, payload(customerId, line, { date: '2026-12-02' }));
+  db.prepare("update sales set paid = 1, paid_at = '2026-12-02T00:00:00Z' where date = '2026-12-02'").run();
+
+  assert.deepEqual(listSales(db, { paid: 1 }).map((r) => r.date), ['2026-12-02']);
+  assert.deepEqual(listSales(db, { paid: 0 }).map((r) => r.date), ['2026-12-01']);
+});
+
+test('listSales sorts by amount asc/desc with whitelist fallback', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  seedMovingAverageStock(db, supplierId, productId);
+  createSale(db, payload(customerId, [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }], { date: '2026-12-01', tax_rate: 0 }));
+  createSale(db, payload(customerId, [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 300 }], { date: '2026-12-02', tax_rate: 0 }));
+  createSale(db, payload(customerId, [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 200 }], { date: '2026-12-03', tax_rate: 0 }));
+
+  assert.deepEqual(listSales(db, { sort: 'total_twd', dir: 'asc' }).map((r) => r.total_twd), [100, 200, 300]);
+  assert.deepEqual(listSales(db, { sort: 'total_twd', dir: 'desc' }).map((r) => r.total_twd), [300, 200, 100]);
+  // injection/unknown falls back to default date desc
+  assert.deepEqual(listSales(db, { sort: 'total_twd; DROP TABLE sales', dir: 'asc' }).map((r) => r.date), ['2026-12-03', '2026-12-02', '2026-12-01']);
+});

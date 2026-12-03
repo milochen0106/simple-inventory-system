@@ -685,21 +685,58 @@ export function lastExchangeRate(db, supplierId) {
   return row ? { rate: row.rate, date: row.date } : null;
 }
 
+const PURCHASE_SORT = Object.freeze({
+  date: 'p.date',
+  doc_no: 'p.doc_no',
+  total_cost_twd: 'p.total_cost_twd',
+  total_cny: 'p.total_cny',
+  paid: 'p.paid',
+  updated_at: 'p.updated_at',
+  id: 'p.id',
+});
+
+function normalizePaidFilter(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (value === 1 || value === true || value === '1' || value === 'true' || value === 'paid') return 1;
+  if (value === 0 || value === false || value === '0' || value === 'false' || value === 'unpaid') return 0;
+  return null;
+}
+
+function normalizeSort(sort, dir, whitelist, fallback) {
+  const key = typeof sort === 'string' ? sort.trim() : '';
+  const col = whitelist[key];
+  if (!col) return fallback;
+  const direction = String(dir ?? '').toLowerCase() === 'asc' ? 'asc' : 'desc';
+  return `${col} ${direction}, p.id desc`;
+}
+
 /**
  * 列出進貨單，附供應商名稱與品項數。
- * 日期區間為閉區間；空字串代表不篩選。
+ * 日期區間為閉區間；空字串代表不篩選。支援 exact date (date/on)、paid 狀態、排序白名單。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ from?: string, to?: string, supplier_id?: number|null, q?: string }} [opts]
+ * @param {{ from?: string, to?: string, date?: string, on?: string, supplier_id?: number|null, q?: string, paid?: number|string|boolean, status?: number|string|boolean, sort?: string, dir?: string }} [opts]
  */
 export function listPurchases(db, {
   from = '',
   to = '',
+  date = '',
+  on = '',
   supplier_id = null,
   q = '',
+  paid,
+  status,
+  sort = '',
+  dir = '',
 } = {}) {
   const where = [];
   const params = [];
+
+  const exactDate = [date, on].map((v) => (typeof v === 'string' ? v.trim() : '')).find(Boolean);
+  if (exactDate) {
+    where.push('p.date = ?');
+    params.push(exactDate);
+  }
 
   const start = typeof from === 'string' ? from.trim() : '';
   if (start) {
@@ -718,6 +755,12 @@ export function listPurchases(db, {
     params.push(supplier_id);
   }
 
+  const paidFilter = normalizePaidFilter(paid !== undefined ? paid : status);
+  if (paidFilter !== null) {
+    where.push('p.paid = ?');
+    params.push(paidFilter);
+  }
+
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
@@ -725,12 +768,13 @@ export function listPurchases(db, {
     params.push(like, like, like);
   }
 
+  const orderBy = normalizeSort(sort, dir, PURCHASE_SORT, 'p.date desc, p.id desc');
   const sql = `select p.*, s.name as supplier_name,
       (select count(*) from purchase_items pi where pi.purchase_id = p.id) as item_count
     from purchases p
     join suppliers s on s.id = p.supplier_id
     ${where.length ? `where ${where.join(' and ')}` : ''}
-    order by p.date desc, p.id desc`;
+    order by ${orderBy}`;
 
   return db.prepare(sql).all(...params);
 }

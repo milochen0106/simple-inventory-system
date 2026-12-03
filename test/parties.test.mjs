@@ -222,3 +222,29 @@ test('listParties search includes mobile, fax, address', () => {
   assert.equal(listParties(db, 'customer', { q: '07-12341234' })[0]?.id, id);
   assert.equal(listParties(db, 'customer', { q: '前鎮區成功路' })[0]?.id, id);
 });
+
+test('listParties filters by payment_type/status and sorts with whitelist', () => {
+  const db = openDb();
+  const a = createParty(db, 'supplier', { name: 'A-現付', payment_type: 'prepaid' });
+  const b = createParty(db, 'supplier', { name: 'B-月結', payment_type: 'monthly' });
+  const c = createParty(db, 'supplier', { name: 'C-月結', payment_type: 'monthly' });
+  addPurchase(db, b, { docNo: 'P-1', totalCny: 10000, rate: 1, paid: 0, totalCostTwd: 10000 });
+  addPurchase(db, c, { docNo: 'P-2', totalCny: 50000, rate: 1, paid: 0, totalCostTwd: 50000 });
+
+  const prepaid = listParties(db, 'supplier', { payment_type: 'prepaid', includeInactive: true });
+  assert.deepEqual(prepaid.map((r) => r.id), [a]);
+
+  const monthly = listParties(db, 'supplier', { status: 'monthly', includeInactive: true });
+  assert.deepEqual(monthly.map((r) => r.name).sort(), ['B-月結', 'C-月結']);
+
+  const byUnpaidDesc = listParties(db, 'supplier', { includeInactive: true, sort: 'unpaid_cents', dir: 'desc' });
+  assert.equal(byUnpaidDesc[0].id, c);
+  assert.equal(byUnpaidDesc[1].id, b);
+
+  const byNameDesc = listParties(db, 'supplier', { includeInactive: true, sort: 'name', dir: 'desc' });
+  assert.deepEqual(byNameDesc.map((r) => r.name), ['C-月結', 'B-月結', 'A-現付']);
+
+  // unknown sort falls back to default id
+  const fallback = listParties(db, 'supplier', { includeInactive: true, sort: 'name;drop', dir: 'desc' });
+  assert.deepEqual(fallback.map((r) => r.id), [a, b, c]);
+});

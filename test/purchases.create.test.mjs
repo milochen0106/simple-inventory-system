@@ -345,3 +345,56 @@ test('lastExchangeRate returns the newest purchase rate for that supplier', () =
   assert.equal(rows.length, 1);
   assert.equal(rows[0].doc_no, 'P20261203-001');
 });
+
+test('listPurchases filters by exact date (date/on) and combines with range', () => {
+  const { db, supplierId, productId } = setup();
+  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
+  createPurchase(db, basePayload(supplierId, items, { date: '2026-12-01' }));
+  createPurchase(db, basePayload(supplierId, items, { date: '2026-12-03' }));
+  createPurchase(db, basePayload(supplierId, items, { date: '2026-12-05' }));
+
+  const byDate = listPurchases(db, { date: '2026-12-03' });
+  assert.deepEqual(byDate.map((r) => r.date), ['2026-12-03']);
+
+  const byOn = listPurchases(db, { on: '2026-12-01' });
+  assert.deepEqual(byOn.map((r) => r.date), ['2026-12-01']);
+
+  // exact date takes precedence as an AND-compatible constraint (same day within range)
+  const combo = listPurchases(db, { from: '2026-12-01', to: '2026-12-04', date: '2026-12-03' });
+  assert.deepEqual(combo.map((r) => r.date), ['2026-12-03']);
+});
+
+test('listPurchases filters by paid status', () => {
+  const { db, supplierId, productId } = setup();
+  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
+  createPurchase(db, basePayload(supplierId, items, { date: '2026-12-01' })); // monthly default unpaid
+  createPurchase(db, basePayload(supplierId, items, { date: '2026-12-02' }));
+  db.prepare("update purchases set paid = 1, paid_at = '2026-12-02T00:00:00Z' where date = '2026-12-02'").run();
+
+  const unpaid = listPurchases(db, { paid: 0 });
+  assert.deepEqual(unpaid.map((r) => r.date), ['2026-12-01']);
+  const paid = listPurchases(db, { paid: 1 });
+  assert.deepEqual(paid.map((r) => r.date), ['2026-12-02']);
+  const paidStr = listPurchases(db, { paid: 'false' });
+  assert.deepEqual(paidStr.map((r) => r.date), ['2026-12-01']);
+});
+
+test('listPurchases sorts by amount and respects dir with whitelist', () => {
+  const { db, supplierId, productId } = setup();
+  const items100 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
+  const items300 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 300 }];
+  const items200 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 200 }];
+  createPurchase(db, basePayload(supplierId, items100, { date: '2026-12-01', exchange_rate: 1 }));
+  createPurchase(db, basePayload(supplierId, items300, { date: '2026-12-02', exchange_rate: 1 }));
+  createPurchase(db, basePayload(supplierId, items200, { date: '2026-12-03', exchange_rate: 1 }));
+
+  const asc = listPurchases(db, { sort: 'total_cost_twd', dir: 'asc' });
+  assert.deepEqual(asc.map((r) => r.total_cost_twd), [100, 200, 300]);
+
+  const desc = listPurchases(db, { sort: 'total_cost_twd', dir: 'desc' });
+  assert.deepEqual(desc.map((r) => r.total_cost_twd), [300, 200, 100]);
+
+  // unknown sort falls back to default (date desc, id desc)
+  const fallback = listPurchases(db, { sort: 'bad_column;drop table', dir: 'asc' });
+  assert.deepEqual(fallback.map((r) => r.date), ['2026-12-03', '2026-12-02', '2026-12-01']);
+});

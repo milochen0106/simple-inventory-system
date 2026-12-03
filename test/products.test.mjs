@@ -160,3 +160,18 @@ test('deleteProduct removes a product with no references', () => {
     (err) => err instanceof AppError && err.code === 'NOT_FOUND',
   );
 });
+
+test('listProducts supports sort/dir whitelist and falls back to id', () => {
+  const db = openDb();
+  newProduct(db, { name: 'B品', spec: '1' });
+  newProduct(db, { name: 'A品', spec: '2' });
+  newProduct(db, { name: 'C品', spec: '3' });
+  db.prepare("update products set stock_qty = 30 where name = 'A品'").run();
+  db.prepare("update products set stock_qty = 10 where name = 'B品'").run();
+  db.prepare("update products set stock_qty = 20 where name = 'C品'").run();
+
+  assert.deepEqual(listProducts(db, { sort: 'name', dir: 'asc' }).map((r) => r.name), ['A品', 'B品', 'C品']);
+  assert.deepEqual(listProducts(db, { sort: 'stock_qty', dir: 'desc' }).map((r) => r.stock_qty), [30, 20, 10]);
+  // unknown sort falls back to default
+  assert.deepEqual(listProducts(db, { sort: 'name;drop', dir: 'desc' }).map((r) => r.name), ['B品', 'A品', 'C品']);
+});

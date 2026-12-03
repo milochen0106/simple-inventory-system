@@ -71,17 +71,26 @@ function productSelect() {
             from products p`;
 }
 
+const PRODUCT_SORT = Object.freeze({
+  name: 'p.name',
+  stock_qty: 'p.stock_qty',
+  updated_at: 'p.updated_at',
+  id: 'p.id',
+});
+
 /**
  * 列出商品。q 對品名 / 規格 / 材質 / 備註做 LIKE 模糊比對。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ q?: string, material?: string, low?: boolean, includeInactive?: boolean }} [opts]
+ * @param {{ q?: string, material?: string, low?: boolean, includeInactive?: boolean, sort?: string, dir?: string }} [opts]
  */
 export function listProducts(db, {
   q = '',
   material = '',
   low = false,
   includeInactive = false,
+  sort = '',
+  dir = '',
 } = {}) {
   const where = [];
   const params = [];
@@ -104,7 +113,12 @@ export function listProducts(db, {
     where.push('p.stock_qty < p.safety_stock');
   }
 
-  const sql = `${productSelect()}${where.length ? ` where ${where.join(' and ')}` : ''} order by p.id`;
+  const sortKey = typeof sort === 'string' ? sort.trim() : '';
+  const sortCol = PRODUCT_SORT[sortKey];
+  const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
+  const orderBy = sortCol ? `${sortCol} ${direction}, p.id asc` : 'p.id asc';
+
+  const sql = `${productSelect()}${where.length ? ` where ${where.join(' and ')}` : ''} order by ${orderBy}`;
   return db.prepare(sql).all(...params);
 }
 

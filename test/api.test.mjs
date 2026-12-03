@@ -211,6 +211,50 @@ test('HTTP API server', async (t) => {
       assert.equal(cGot.data.fax, '03-7654321');
       assert.equal(cGot.data.address, '桃園市中壢區範例街9號');
     });
+
+    await t.test('list routes support exact date, paid status, and sort query params', async () => {
+      // Create isolated supplier/product/purchases and sales via API
+      const sup = await (await fetch(`${baseUrl}/api/suppliers`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '篩選供應商', payment_type: 'monthly' }),
+      })).json();
+      const supId = sup.data.id;
+      const prod = await (await fetch(`${baseUrl}/api/products`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '篩選商品', spec: 'F', material: 'PU', price_unit: 'pcs', safety_stock: 0 }),
+      })).json();
+      const pid = prod.data.id;
+      const mkPurchase = async (date, unit) => fetch(`${baseUrl}/api/purchases`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ supplier_id: supId, date, exchange_rate: 1, tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0, note: '', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_cny: unit }] }),
+      });
+      await mkPurchase('2026-11-01', 100);
+      await mkPurchase('2026-11-02', 300);
+      await mkPurchase('2026-11-03', 200);
+
+      const byDate = await (await fetch(`${baseUrl}/api/purchases?supplier_id=${supId}&date=2026-11-02`)).json();
+      assert.deepEqual(byDate.data.map((r) => r.date), ['2026-11-02']);
+
+      const asc = await (await fetch(`${baseUrl}/api/purchases?supplier_id=${supId}&sort=total_cost_twd&dir=asc`)).json();
+      assert.deepEqual(asc.data.map((r) => r.total_cost_twd), [100, 200, 300]);
+
+      const cust = await (await fetch(`${baseUrl}/api/customers`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '篩選客戶' }),
+      })).json();
+      const cid = cust.data.id;
+      const mkSale = async (date, unit) => fetch(`${baseUrl}/api/sales`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customer_id: cid, date, tax_rate: 0, note: '', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_twd: unit }] }),
+      });
+      await mkSale('2026-11-01', 100);
+      await mkSale('2026-11-02', 300);
+
+      const saleOn = await (await fetch(`${baseUrl}/api/sales?customer_id=${cid}&on=2026-11-01`)).json();
+      assert.deepEqual(saleOn.data.map((r) => r.date), ['2026-11-01']);
+      const saleDesc = await (await fetch(`${baseUrl}/api/sales?customer_id=${cid}&sort=total_twd&dir=desc`)).json();
+      assert.deepEqual(saleDesc.data.map((r) => r.total_twd), [300, 100]);
+    });
   } finally {
     await close();
     rmSync(tmpDir, { recursive: true, force: true });

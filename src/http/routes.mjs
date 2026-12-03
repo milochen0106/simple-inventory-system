@@ -74,6 +74,8 @@ export function createRoutes({ router, repo, db }) {
       material: q.material ?? '',
       low: q.low === 'true',
       includeInactive: q.includeInactive === 'true',
+      sort: q.sort ?? '',
+      dir: q.dir ?? '',
     });
     sendJson(res, 200, { data: products });
   });
@@ -118,6 +120,10 @@ export function createRoutes({ router, repo, db }) {
     const suppliers = r.listParties(db, 'supplier', {
       q: q.q ?? '',
       includeInactive: q.includeInactive === 'true',
+      payment_type: q.payment_type ?? '',
+      status: q.status ?? '',
+      sort: q.sort ?? '',
+      dir: q.dir ?? '',
     });
     sendJson(res, 200, { data: suppliers });
   });
@@ -166,6 +172,10 @@ export function createRoutes({ router, repo, db }) {
     const customers = r.listParties(db, 'customer', {
       q: q.q ?? '',
       includeInactive: q.includeInactive === 'true',
+      payment_type: q.payment_type ?? '',
+      status: q.status ?? '',
+      sort: q.sort ?? '',
+      dir: q.dir ?? '',
     });
     sendJson(res, 200, { data: customers });
   });
@@ -207,8 +217,14 @@ export function createRoutes({ router, repo, db }) {
     const purchases = r.listPurchases(db, {
       from: q.from ?? '',
       to: q.to ?? '',
+      date: q.date ?? '',
+      on: q.on ?? '',
       supplier_id: q.supplier_id ? Number(q.supplier_id) : null,
       q: q.q ?? '',
+      paid: q.paid,
+      status: q.status,
+      sort: q.sort ?? '',
+      dir: q.dir ?? '',
     });
     sendJson(res, 200, { data: purchases });
   });
@@ -253,8 +269,14 @@ export function createRoutes({ router, repo, db }) {
     const sales = r.listSales(db, {
       from: q.from ?? '',
       to: q.to ?? '',
+      date: q.date ?? '',
+      on: q.on ?? '',
       customer_id: q.customer_id ? Number(q.customer_id) : null,
       q: q.q ?? '',
+      paid: q.paid,
+      status: q.status,
+      sort: q.sort ?? '',
+      dir: q.dir ?? '',
     });
     sendJson(res, 200, { data: sales });
   });
