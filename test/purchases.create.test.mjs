@@ -1,0 +1,254 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb } from '../src/db.mjs';
+import { createProduct } from '../src/repo/products.mjs';
+import { createParty } from '../src/repo/parties.mjs';
+import {
+  createPurchase,
+  getPurchase,
+  listPurchases,
+  lastExchangeRate,
+} from '../src/repo/purchases.mjs';
+
+function setup({ payment_type = 'monthly' } = {}) {
+  const db = openDb();
+  const supplierId = createParty(db, 'supplier', {
+    name: '義烏供應商',
+    payment_type,
+  });
+  const productId = createProduct(db, { name: 'O-Ring', spec: '20*30*4' });
+  return { db, supplierId, productId };
+}
+
+function basePayload(supplierId, items, overrides = {}) {
+  return {
+    supplier_id: supplierId,
+    date: '2026-12-03',
+    exchange_rate: 4.35,
+    tax_rate: 0,
+    tax_in_cost: 0,
+    customs_duty_twd: 0,
+    freight_twd: 0,
+    note: '',
+    items,
+    ...overrides,
+  };
+}
+
+function countPurchases(db) {
+  return Number(db.prepare('select count(*) as c from purchases').get().c);
+}
+
+test('creates purchase, computes totals and lots', () => {
+  const { db, supplierId, productId } = setup();
+
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 }],
+      { customs_duty_twd: 30000, freight_twd: 15000 },
+    ),
+  );
+
+  assert.equal(created.doc_no, 'P-20261203-01');
+
+  const { header, items } = getPurchase(db, created.id);
+  assert.equal(header.doc_no, 'P-20261203-01');
+  assert.equal(header.supplier_name, '義烏供應商');
+  assert.equal(header.subtotal_cny, 60000);
+  assert.equal(header.tax_cny, 0);
+  assert.equal(header.total_cny, 60000);
+  assert.equal(header.customs_duty_twd, 30000);
+  assert.equal(header.freight_twd, 15000);
+  assert.equal(header.total_cost_twd, 306000);
+
+  assert.equal(items.length, 1);
+  assert.equal(items[0].qty, 500);
+  assert.equal(items[0].amount_cny, 60000);
+  assert.equal(items[0].landed_unit_cost_twd, 612);
+  assert.deepEqual(items[0].lot, {
+    qty_in: 500,
+    qty_remaining: 500,
+    unit_cost_twd: 612,
+  });
+
+  const rows = listPurchases(db, { supplier_id: supplierId });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].doc_no, 'P-20261203-01');
+  assert.equal(rows[0].supplier_name, '義烏供應商');
+  assert.equal(rows[0].item_count, 1);
+  assert.equal(rows[0].total_cost_twd, 306000);
+
+  // 稅額計入成本：60000 × 5% = 3000 CNY；3000 × 4.35 = 13050 TWD。
+  const taxed = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 }],
+      { tax_rate: 0.05, tax_in_cost: 1 },
+    ),
+  );
+  const taxedDoc = getPurchase(db, taxed.id);
+  assert.equal(taxedDoc.header.subtotal_cny, 60000);
+  assert.equal(taxedDoc.header.tax_cny, 3000);
+  assert.equal(taxedDoc.header.total_cny, 63000);
+  assert.equal(taxedDoc.header.total_cost_twd, 274050);
+  assert.equal(taxedDoc.items[0].lot.unit_cost_twd, 548);
+});
+
+test('apportions overhead across two lines and lots sum to total cost', () => {
+  const { db, supplierId, productId } = setup();
+
+  const created = createPurchase(
+    db,
+    basePayload(
+      supplierId,
+      [
+        { product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 },
+        { product_id: productId, qty: 1000, price_unit: '100pcs', unit_price_cny: 4000 },
+      ],
+      { customs_duty_twd: 30000, freight_twd: 15000 },
+    ),
+  );
+
+  const { header, items } = getPurchase(db, created.id);
+  assert.equal(header.subtotal_cny, 100000);
+  assert.equal(header.total_cost_twd, 480000);
+  assert.equal(items.length, 2);
+
+  // 權重 60% / 40%：分攤 27000 / 18000，單位成本各為 576 / 192。
+  assert.equal(items[0].landed_unit_cost_twd, 576);
+  assert.equal(items[1].landed_unit_cost_twd, 192);
+  assert.notEqual(
+    items[0].landed_unit_cost_twd,
+    items[1].landed_unit_cost_twd,
+  );
+
+  const lotsTotal = items.reduce(
+    (sum, item) => sum + Math.round(item.lot.qty_in * item.lot.unit_cost_twd),
+    0,
+  );
+  assert.ok(
+    Math.abs(lotsTotal - header.total_cost_twd) <= items.length,
+    `批次成本合計 ${lotsTotal} 與總成本 ${header.total_cost_twd} 差距過大`,
+  );
+});
+
+test('prepaid supplier purchase is created as paid', () => {
+  const prepaid = setup({ payment_type: 'prepaid' });
+  const created = createPurchase(
+    prepaid.db,
+    basePayload(prepaid.supplierId, [
+      { product_id: prepaid.productId, qty: 10, price_unit: 'pcs', unit_price_cny: 1000 },
+    ]),
+  );
+  const { header } = getPurchase(prepaid.db, created.id);
+  assert.equal(header.paid, 1);
+  assert.equal(typeof header.paid_at, 'string');
+  assert.ok(header.paid_at.length > 0);
+
+  const monthly = setup({ payment_type: 'monthly' });
+  const unpaid = createPurchase(
+    monthly.db,
+    basePayload(monthly.supplierId, [
+      { product_id: monthly.productId, qty: 10, price_unit: 'pcs', unit_price_cny: 1000 },
+    ]),
+  );
+  const { header: monthlyHeader } = getPurchase(monthly.db, unpaid.id);
+  assert.equal(monthlyHeader.paid, 0);
+  assert.equal(monthlyHeader.paid_at, null);
+});
+
+test('rejects zero or negative quantity and price', () => {
+  const { db, supplierId, productId } = setup();
+
+  assert.throws(
+    () => createPurchase(db, basePayload(supplierId, [
+      { product_id: productId, qty: 0, price_unit: 'pcs', unit_price_cny: 100 },
+    ])),
+    /數量必須大於 0/,
+  );
+
+  assert.throws(
+    () => createPurchase(db, basePayload(supplierId, [
+      { product_id: productId, qty: -5, price_unit: 'pcs', unit_price_cny: 100 },
+    ])),
+    /數量必須大於 0/,
+  );
+
+  assert.throws(
+    () => createPurchase(db, basePayload(supplierId, [
+      { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: -1 },
+    ])),
+    /單價不可為負/,
+  );
+
+  assert.equal(countPurchases(db), 0);
+  assert.equal(
+    Number(db.prepare('select count(*) as c from stock_lots').get().c),
+    0,
+  );
+});
+
+test('rejects empty item list', () => {
+  const { db, supplierId } = setup();
+
+  assert.throws(
+    () => createPurchase(db, basePayload(supplierId, [])),
+    /至少需要一個品項/,
+  );
+
+  assert.equal(countPurchases(db), 0);
+});
+
+test('rejects exchange_rate <= 0', () => {
+  const { db, supplierId, productId } = setup();
+  const items = [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 100 },
+  ];
+
+  assert.throws(
+    () => createPurchase(db, basePayload(supplierId, items, { exchange_rate: 0 })),
+    /匯率必須大於 0/,
+  );
+
+  assert.throws(
+    () => createPurchase(db, basePayload(supplierId, items, { exchange_rate: -4.35 })),
+    /匯率必須大於 0/,
+  );
+
+  assert.equal(countPurchases(db), 0);
+});
+
+test('lastExchangeRate returns the newest purchase rate for that supplier', () => {
+  const { db, supplierId, productId } = setup();
+  const items = [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 100 },
+  ];
+
+  createPurchase(db, basePayload(supplierId, items, {
+    date: '2026-11-20',
+    exchange_rate: 4.2,
+  }));
+  createPurchase(db, basePayload(supplierId, items, {
+    date: '2026-12-03',
+    exchange_rate: 4.35,
+  }));
+
+  assert.deepEqual(lastExchangeRate(db, supplierId), {
+    rate: 4.35,
+    date: '2026-12-03',
+  });
+
+  assert.equal(lastExchangeRate(db, 999999), null);
+
+  const rows = listPurchases(db, {
+    from: '2026-12-01',
+    to: '2026-12-31',
+    supplier_id: supplierId,
+    q: 'P-',
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].doc_no, 'P-20261203-01');
+});
