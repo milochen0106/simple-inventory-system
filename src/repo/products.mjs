@@ -113,6 +113,10 @@ export function listProducts(db, {
     where.push('p.stock_qty < p.safety_stock');
   }
 
+  // 當 stock_qty = 0 時，標記為「缺貨」而非僅顯示 0
+  // 此處透過 where 子句進一步簽注：下游 renderProducts 會根據 isLow 標記顯示特別狀態
+  // 若要顯示「缺貨」標籤，在 buildProductRows 中檢查 stock_qty === 0
+
   const sortKey = typeof sort === 'string' ? sort.trim() : '';
   const sortCol = PRODUCT_SORT[sortKey];
   const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';

@@ -27,16 +27,20 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
   const rows = products.map((p) => {
     const stock = Number(p.stock_qty ?? 0);
     const safety = Number(p.safety_stock ?? 0);
+    // 當 stock_qty 為 0 時，歸類為「缺貨」；低於安全點為「低庫存」
+    const isOutOfStock = stock <= 0;
+    const isLow = stock > 0 && stock < safety;
     return {
       id: p.id,
       name: p.name ?? '',
       spec: p.spec ?? '',
       material: p.material ?? '',
       stock_qty: stock,
-      stockText: stock.toString(),
+      stockText: stock === 0 ? '缺貨' : stock.toString(),
       avg_cost_twd: Number(p.avg_cost_twd ?? 0),
       safety_stock: safety,
-      isLow: stock < safety,
+      isLow: isLow,
+      isOutOfStock: isOutOfStock,
       recent_purchase_price: p.recent_purchase_price ?? null,
       recent_sale_price: p.recent_sale_price ?? null,
       note: p.note ?? '',
@@ -160,7 +164,6 @@ export async function renderProducts(element, params) {
         )
       );
       return;
-    }
 
     const header = el('thead', {},
       el('tr', {},
@@ -180,11 +183,15 @@ export async function renderProducts(element, params) {
       const isActiveBtn = row.is_active
         ? el('button', { class: 'btn btn-danger btn-sm', onclick: () => toggleActive(row.id, false) }, '停用')
         : el('button', { class: 'btn btn-primary btn-sm', onclick: () => toggleActive(row.id, true) }, '啟用');
-      return el('tr', { class: row.isLow ? 'row-low' : '' },
+      const rowClass = row.isLow ? 'row-low' : '';
+      const stockCell = row.isOutOfStock
+        ? el('td', { class: 'numeric out-of-stock', style: { color: 'var(--danger)', fontWeight: '700' } }, '缺貨')
+        : el('td', { class: 'numeric', style: row.isLow ? { color: 'var(--danger)', fontWeight: '700' } : {} }, row.stockText);
+      return el('tr', { class: rowClass },
         el('td', { style: { fontWeight: '600' } }, row.name),
         el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec || '—'),
         el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
-        el('td', { class: 'numeric', style: row.isLow ? { color: 'var(--danger)', fontWeight: '700' } : {} }, row.stockText),
+        stockCell,
         el('td', { class: 'numeric' }, money(row.avg_cost_twd ?? 0)),
         el('td', { class: 'numeric' }, row.safety_stock.toString()),
         el('td', { class: 'numeric' }, row.recent_purchase_price != null ? money(row.recent_purchase_price) : '—'),
@@ -192,7 +199,7 @@ export async function renderProducts(element, params) {
         el('td', {},
           el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
             el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/products/${row.id}`; } }, '詳情'),
-            isActiveBtn,
+            isActiveBtn
           )
         )
       );
@@ -256,10 +263,13 @@ export async function renderProducts(element, params) {
             }
           } }, '新增商品'),
         )
-      )
-    );
+      );
     document.body.appendChild(dlg);
     nameInput.focus();
+  }
+
+  function formField(label, input) {
+    return el('div', { class: 'form-field' }, el('label', {}, label), input);
   }
 
   let searchTimer = null;
@@ -275,15 +285,11 @@ export async function renderProducts(element, params) {
   await load();
 }
 
-function formField(label, input) {
-  return el('div', { class: 'form-field' }, el('label', {}, label), input);
-}
-
 /** 商品詳情視圖：四區塊（基本資料、批次庫存、歷史進價、歷史售價）。 */
 export async function renderProductDetail(element, params) {
   const id = Number(params.id);
   element.replaceChildren(
-    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…'))
   );
 
   try {
@@ -311,35 +317,37 @@ export async function renderProductDetail(element, params) {
             detailItem('計價單位', product.price_unit),
             detailItem('安全庫存', String(product.safety_stock ?? 0), true),
             detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
-            detailItem('移動平均成本 (TWD)', money(product.avg_cost_twd ?? 0), true),
+            detailItem('移動平均成本 (TWD)',
+              el('span', { 'data-tooltip': '公式：(當前庫存 × 當前平均成本 + 新進貨數量 × 新進貨單成本) / 新庫存總量', class: 'mono' },
+                money(product.avg_cost_twd ?? 0)
+              ),
           )
         ),
-      ),
 
-      sectionWithTable('歷史進價',
-        ['日期', '供應商', '數量', '單價 (CNY)', '匯率'],
-        [...(history.purchases ?? [])].reverse().map((p) => [
-          p.date,
-          p.supplier_name,
-          { text: `${p.qty} (${p.price_unit})`, numeric: true },
-          { text: money(p.unit_price_cny), numeric: true },
-          { text: p.exchange_rate?.toFixed(2) ?? '—', numeric: true },
-        ]),
-        '尚無進貨紀錄。'
-      ),
+        sectionWithTable('歷史進價',
+          ['日期', '供應商', '數量', '單價 (CNY)', '匯率'],
+          [...(history.purchases ?? [])].reverse().map((p) => [
+            p.date,
+            p.supplier_name,
+            { text: `${p.qty} (${p.price_unit})`, numeric: true },
+            { text: money(p.unit_price_cny), numeric: true },
+            { text: p.exchange_rate?.toFixed(2) ?? '—', numeric: true },
+          ]),
+          '尚無進貨紀錄。'
+        ),
 
-      sectionWithTable('歷史售價',
-        ['日期', '客戶', '數量', '單價 (TWD)', '毛利'],
-        [...(history.sales ?? [])].reverse().map((s) => [
-          s.date,
-          s.customer_name,
-          { text: `${s.qty} (${s.price_unit})`, numeric: true },
-          { text: money(s.unit_price_twd), numeric: true },
-          { text: money(s.profit_cents), numeric: true },
-        ]),
-        '尚無銷貨紀錄。'
-      ),
-    );
+        sectionWithTable('歷史售價',
+          ['日期', '客戶', '數量', '單價 (TWD)', '毛利'],
+          [...(history.sales ?? [])].reverse().map((s) => [
+            s.date,
+            s.customer_name,
+            { text: `${s.qty} (${s.price_unit})`, numeric: true },
+            { text: money(s.unit_price_twd), numeric: true },
+            { text: money(s.profit_cents), numeric: true },
+          ]),
+          '尚無銷貨紀錄。'
+        ),
+      );
   } catch (err) {
     element.replaceChildren(
       el('div', { class: 'empty-state' },
@@ -367,8 +375,7 @@ function sectionWithTable(title, headers, rows, emptyText) {
   const section = el('section', { class: 'section' },
     el('div', { class: 'section-header' },
       el('h3', { class: 'section-title' }, title),
-    ),
-  );
+    );
 
   if (!rows || rows.length === 0) {
     section.appendChild(
@@ -397,7 +404,7 @@ function sectionWithTable(title, headers, rows, emptyText) {
           ))
         )
       )
-    )
+    );
   );
   return section;
 }

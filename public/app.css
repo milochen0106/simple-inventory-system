@@ -1167,3 +1167,5 @@ tr.row-selected td {
 .items-center { align-items: center; }
 .justify-between { justify-content: space-between; }
 .justify-end { justify-content: flex-end; }
+.out-of-stock { color: var(--danger) !important; font-weight: 700 !important; }
+.mono[data-tooltip] { position: relative; border-bottom: 1px dotted var(--primary); cursor: help; } .mono[data-tooltip]::after { content: attr(data-tooltip); position: absolute; left: 50%; bottom: 100%; transform: translateX(-50%); background: var(--surface); color: var(--ink); padding: 6px 10px; border-radius: 4px; font-size: 12px; white-space: nowrap; visibility: hidden; width: max-content; margin-left: -60px; opacity: 0; transition: opacity 0.3s; z-index: 10; } .mono[data-tooltip]:hover::after { visibility: visible; opacity: 1; } 

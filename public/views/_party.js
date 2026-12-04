@@ -6,10 +6,16 @@ import { el, money, mount } from '../lib/dom.mjs';
 export function buildPartySummary(party) {
   const totalCents = Number(party.total_cents ?? 0);
   const unpaidCents = Number(party.unpaid_cents ?? 0);
+  const thisMonthReceived = Number(party.this_month_received ?? 0);
+  const lastMonthUnreceived = Number(party.last_month_unreceived ?? 0);
+  const thisMonthTotal = Number(party.this_month_total ?? 0);
 
   return {
     totalText: money(totalCents),
     unpaidText: money(unpaidCents),
+    thisMonthReceivedText: money(thisMonthReceived),
+    lastMonthUnreceivedText: money(lastMonthUnreceived),
+    thisMonthTotalText: money(thisMonthTotal),
     isOverdue: unpaidCents > 0,
   };
 }
@@ -38,13 +44,15 @@ export function buildPartyRows(parties) {
     contact: p.contact ?? '',
     phone: p.phone ?? '',
     mobile: p.mobile ?? '',
-    fax: p.fax ?? '',
     address: p.address ?? '',
     tax_id: p.tax_id ?? '',
     payment_type: p.payment_type ?? '',
     is_active: p.is_active ?? 1,
     total_cents: Number(p.total_cents ?? 0),
     unpaid_cents: Number(p.unpaid_cents ?? 0),
+    this_month_total: Number(p.this_month_total ?? 0),
+    last_month_unreceived: Number(p.last_month_unreceived ?? 0),
+    this_month_received: Number(p.this_month_received ?? 0),
     doc_count: Number(p.doc_count ?? 0),
     summary: buildPartySummary(p),
   }));
@@ -87,7 +95,6 @@ async function renderPartyList(kind, element) {
   );
 
   const tableWrap = el('div', { id: `${kind}-table-wrap` });
-
   element.replaceChildren(toolbar, tableWrap);
 
   let parties = [];
@@ -135,12 +142,17 @@ async function renderPartyList(kind, element) {
       return;
     }
 
+    // 動態建構欄位：供應商額外加「結帳方式」欄
+    const extraCols = kind === 'supplier'
+      ? [el('th', {}, '結帳方式')]
+      : [];
+
     const headerCols = [
       el('th', {}, '名稱'),
       el('th', {}, '聯絡人'),
       el('th', {}, '手機/家用電話'),
       el('th', {}, '地址'),
-      kind === 'supplier' ? el('th', {}, '結帳方式') : null,
+      ...extraCols,
       el('th', { class: 'numeric' }, kind === 'supplier' ? '未付款' : '未收款'),
       el('th', {}, '狀態'),
       el('th', {}, '操作'),
@@ -158,7 +170,8 @@ async function renderPartyList(kind, element) {
         ? (row.address.length > 18 ? `${row.address.slice(0, 18)}…` : row.address)
         : '—';
 
-      return el('tr', {},
+      // 建立該列的 cells
+      const cells = [
         el('td', { style: { fontWeight: '600' } }, row.name),
         el('td', {}, row.contact || '—'),
         el('td', { class: 'mono', style: { fontSize: '13px' } }, phoneText),
@@ -169,17 +182,30 @@ async function renderPartyList(kind, element) {
         el('td', { class: 'numeric', style: summary.isOverdue ? { color: 'var(--danger)', fontWeight: '600' } : {} },
           summary.unpaidText,
         ),
-        el('td', {}, statusBadge),
-        el('td', {},
-          el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
-            el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/${kind}s/${row.id}`; } }, '詳情'),
-            el('button', {
-              class: row.is_active ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm',
-              onclick: () => toggleActive(row.id, !row.is_active),
-            }, row.is_active ? '停用' : '啟用'),
-          )
+        ...(kind === 'supplier'
+          ? []
+          : [el('td', {},
+            el('div', { style: { marginTop: '4px' } },
+              el('span', { class: 'badge badge-ok' }, row.this_month_received > 0 ? row.this_month_received : 0),
+              el('span', { style: { marginLeft: '8px' } }, '本月已收'),
+              el('br'),
+              el('span', { class: 'badge badge-warn' }, row.last_month_unreceived > 0 ? row.last_month_unreceived : 0),
+              el('span', { style: { marginLeft: '8px' } }, '上月未付')
+            )
+          ]),
+      el('td', {}, statusBadge),
+      el('td', {},
+        el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/${kind}s/${row.id}`; } }, '詳情'),
+          el('button', {
+            class: row.is_active ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm',
+            onclick: () => toggleActive(row.id, !row.is_active),
+          }, row.is_active ? '停用' : '啟用'),
         )
-      );
+      )
+      ];
+
+      return el('tr', {}, ...cells);
     });
 
     tableWrap.replaceChildren(
@@ -204,6 +230,7 @@ async function renderPartyList(kind, element) {
   await load();
 }
 
+/** 供應商／客戶新增/編輯頁面。 */
 async function renderPartyForm(kind, element, party) {
   const partyLabel = kind === 'supplier' ? '供應商' : '客戶';
   const isNew = !party;
@@ -292,10 +319,11 @@ function formField(label, input) {
   return el('div', { class: 'form-field' }, el('label', {}, label), input);
 }
 
+/** 供應商／客戶詳情頁面。 */
 async function renderPartyDetail(kind, element, id) {
   const partyLabel = kind === 'supplier' ? '供應商' : '客戶';
   element.replaceChildren(
-    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…'))
   );
 
   try {
@@ -324,6 +352,23 @@ async function renderPartyDetail(kind, element, id) {
           el('div', { class: 'info-bar-item' },
             el('span', { class: 'info-bar-label' }, kind === 'supplier' ? '未付款' : '未收款'),
             el('span', { class: `info-bar-value ${summary.isOverdue ? 'danger' : ''}`.trim() }, summary.unpaidText),
+          ),
+          ...(kind === 'supplier'
+            ? [el('div', { class: 'info-bar-item' },
+              el('span', { class: 'info-bar-label' }, '本月應付'),
+              el('span', { class: 'info-bar-value' }, summary.thisMonthReceivedText > 0 ? summary.thisMonthReceivedText : '0'),
+            )]
+            : [el('div', { class: 'info-bar-item' },
+              el('span', { class: 'info-bar-label' }, '本月收入'),
+              el('span', { class: 'info-bar-value' }, summary.thisMonthTotalText > 0 ? summary.thisMonthTotalText : '0'),
+            )]
+          ),
+          ...(kind === 'supplier'
+            ? [el('div', { class: 'info-bar-item' },
+              el('span', { class: 'info-bar-label' }, '上月未付'),
+              el('span', { class: 'info-bar-value' }, summary.lastMonthUnreceivedText > 0 ? summary.lastMonthUnreceivedText : '0'),
+            )]
+            : []
           ),
         ),
         editForm,
@@ -361,6 +406,7 @@ async function renderPartyDetail(kind, element, id) {
               )
             )
           ),
+        ),
       ),
     );
   } catch (err) {
