@@ -1,7 +1,5 @@
 // 供應商 / 客戶主檔 CRUD。
-//
-// 兩張表結構相同，對外共用一支 API。表名只從下方常數取得，
-// 任何情況都不把使用者輸入拼進 SQL 的表名。
+// 兩張表結構相同，對外共用一支 API。表名只從下方常數取得，任何情況都不把使用者輸入拼進 SQL 的表名。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx } from '../db.mjs';
 
@@ -26,6 +24,52 @@ const PARTY_DOCS = Object.freeze({
     totalExpr: 'total_twd',
   },
 });
+
+/** 判斷日期是否屬於「本月」（依當下系統日期判斷） */
+function isCurrentMonth(dateStr) {
+  if (!dateStr) return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim());
+  if (!m) return false;
+  const [, y, mo] = m;
+  const now = new Date();
+  const nowY = now.getFullYear();
+  const nowMo = now.getMonth() + 1; // JS month is 0-based
+  return Number(y) === nowY && Number(mo) === nowMo;
+}
+
+/** 判斷日期是否屬於「上一個完整月份」 */
+function isLastMonth(dateStr) {
+  if (!dateStr) return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim());
+  if (!m) return false;
+  const [, y, mo] = m;
+  const now = new Date();
+  const nowY = now.getFullYear();
+  const nowMo = now.getMonth() + 1;
+  // 如果現在是 1月，上個月就是去年的 12月
+  const prevY = nowMo === 1 ? nowY - 1 : nowY;
+  const prevMo = nowMo === 1 ? 12 : nowMo - 1;
+  return Number(y) === prevY && Number(mo) === prevMo;
+}
+
+/** 取得當月/上月的起迄日期 (YYYY-MM-DD) */
+function monthStartEnd(isCurrent) {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth() + 1; // 1-12
+  if (isCurrent) {
+    const start = `${y}-${String(m).padStart(2, '0')}-01`;
+    const end = `${y}-${String(m).padStart(2, '0')}-31`;
+    return { start, end };
+  } else {
+    // 上一個完整月份
+    const prevMo = m === 1 ? 12 : m - 1;
+    const prevY = m === 1 ? y - 1 : y;
+    const start = `${prevY}-${String(prevMo).padStart(2, '0')}-01`;
+    const end = `${prevY}-${String(prevMo).padStart(2, '0')}-31`;
+    return { start, end };
+  }
+}
 
 function partyTable(kind) {
   const table = PARTY_TABLES[kind];
@@ -141,24 +185,42 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
   const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
   const orderBy = sortCol ? `${sortCol} ${direction}, p.id asc` : 'p.id asc';
 
+  // 月度統計：本月/上月收入(未稅/含稅根據docs.totalExpr)、本月已收/上月未收
+  const { start: curStart, end: curEnd } = monthStartEnd(true);
+  const { start: lastStart, end: lastEnd } = monthStartEnd(false);
+  const monthWhereCurrent = `and ${docs.table}.date >= ? and ${docs.table}.date <= ?`;
+  const monthWhereLast = `and ${docs.table}.date >= ? and ${docs.table}.date <= ?`;
+
   const sql = `
-    select p.*,
+    select p*,
            coalesce(sum(${docs.totalExpr}), 0) as total_cents,
            coalesce(sum(case when d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
            count(d.id) as doc_count,
-           max(d.date) as last_doc_date
+           max(d.date) as last_doc_date,
+           -- 本月收入/成本
+           coalesce(sum(case when ${docs.table}.date >= ? and ${docs.table}.date <= ? then ${docs.totalExpr} else 0 end), 0) as this_month_total,
+           -- 上月未收/未付（未結清）
+           coalesce(sum(case when ${docs.table}.date >= ? and ${docs.table}.date <= ? and d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as last_month_unreceived,
+           -- 本月已收/已付
+           coalesce(sum(case when ${docs.table}.date >= ? and ${docs.table}.date <= ? and d.paid = 1 then ${docs.totalExpr} else 0 end), 0) as this_month_received
       from ${table} p
       left join ${docs.table} d on d.${docs.column} = p.id
      ${where.length ? `where ${where.join(' and ')}` : ''}
-     group by p.id
-     order by ${orderBy}
+     ${monthWhereCurrent} ${monthWhereLast}
+    group by p.id
+    order by ${orderBy}
   `;
-  return db.prepare(sql).all(...params).map((row) => ({
+  const stmt = db.prepare(sql);
+  const rows = stmt.run(curStart, curEnd, lastStart, lastEnd).all(...params).map((row) => ({
     ...row,
     total_cents: Number(row.total_cents),
     unpaid_cents: Number(row.unpaid_cents),
     doc_count: Number(row.doc_count),
+    this_month_total: Number(row.this_month_total ?? 0),
+    last_month_unreceived: Number(row.last_month_unreceived ?? 0),
+    this_month_received: Number(row.this_month_received ?? 0),
   }));
+  return rows;
 }
 
 /**
@@ -178,20 +240,33 @@ export function getParty(db, kind, id) {
   if (!party) throw notFound(kind, id);
 
   const docs = PARTY_DOCS[kind];
+  const { start: curStart, end: curEnd } = monthStartEnd(true);
+  const { start: lastStart, end: lastEnd } = monthStartEnd(false);
+
   const totals = db.prepare(
     `select
        coalesce(sum(${docs.totalExpr}), 0) as total_cents,
        coalesce(sum(case when paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
-       count(*) as doc_count
-     from ${docs.table}
-     where ${docs.column} = ?`,
-  ).get(id);
+       count(*) as doc_count,
+       -- 本月收入/成本
+       coalesce(sum(case when date >= ? and date <= ? then ${docs.totalExpr} else 0 end), 0) as this_month_total,
+       -- 上月未收/未付（未結清）
+       coalesce(sum(case when date >= ? and date <= ? and paid = 0 then ${docs.totalExpr} else 0 end), 0) as last_month_unreceived,
+       -- 本月已收/已付
+       coalesce(sum(case when date >= ? and date <= ? and paid = 1 then ${docs.totalExpr} else 0 end), 0) as this_month_received
+      from ${docs.table}
+     where ${docs.column} = ?
+    `,
+  ).get(curStart, curEnd, lastStart, lastEnd, id);
 
   return {
     ...party,
     total_cents: Number(totals.total_cents),
     unpaid_cents: Number(totals.unpaid_cents),
     doc_count: Number(totals.doc_count),
+    this_month_total: Number(totals.this_month_total ?? 0),
+    last_month_unreceived: Number(totals.last_month_unreceived ?? 0),
+    this_month_received: Number(totals.this_month_received ?? 0),
   };
 }
 
@@ -201,9 +276,8 @@ export function getParty(db, kind, id) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {'supplier'|'customer'} kind
  * @param {{ name: string, contact?: string|null, phone?: string|null,
- *           mobile?: string|null, fax?: string|null, address?: string|null,
- *           tax_id?: string|null, payment_type?: 'prepaid'|'monthly',
- *           note?: string|null }} data
+ *           mobile?: string|null, address?: string|null, tax_id?: string|null,
+ *           payment_type?: 'prepaid'|'monthly', note?: string|null }} data
  */
 export function createParty(db, kind, data = {}) {
   const table = partyTable(kind);
@@ -218,7 +292,6 @@ export function createParty(db, kind, data = {}) {
     optionalText(data.contact),
     optionalText(data.phone),
     optionalText(data.mobile),
-    optionalText(data.fax),
     optionalText(data.address),
     optionalText(data.tax_id),
     paymentType,
@@ -259,10 +332,6 @@ export function updateParty(db, kind, id, data = {}) {
   if (Object.hasOwn(data, 'mobile')) {
     sets.push('mobile = ?');
     params.push(optionalText(data.mobile));
-  }
-  if (Object.hasOwn(data, 'fax')) {
-    sets.push('fax = ?');
-    params.push(optionalText(data.fax));
   }
   if (Object.hasOwn(data, 'address')) {
     sets.push('address = ?');

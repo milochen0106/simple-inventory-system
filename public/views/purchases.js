@@ -37,14 +37,8 @@ export function purchaseRowClass() {
 
 /** 由表單資料算出進貨總金額與各列成本（純函式，可測）。 */
 export function buildPurchaseTotals(form) {
-  const {
-    exchange_rate: exchangeRate,
-    tax_rate: taxRate,
-    tax_in_cost: taxInCost,
-    customs_duty_twd: customsDuty,
-    freight_twd: freight,
-    items = [],
-  } = form;
+  const { exchange_rate: exchangeRate, tax_rate: taxRate, tax_in_cost: taxInCost,
+    customs_duty_twd: customsDuty, freight_twd: freight, items = [], } = form;
 
   const lineItems = items.map((item) => {
     const amountCny = lineAmount(Number(item.qty), Number(item.unit_price_cny), item.price_unit);
@@ -245,7 +239,7 @@ export async function renderPurchases(element, params) {
       el('td', { class: 'numeric' }, money(p.subtotal_cny)),
       el('td', { class: 'numeric' }, money(p.tax_cny)),
       el('td', { class: 'numeric' }, money(p.total_cny)),
-      el('td', { class: 'numeric' }, money(p.total_cost_twd)),
+      el('td', { class: 'numeric' }, fmtTwdMoney(p.total_cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-purchase', style: { marginRight: '6px' } }, '進貨'),
         el('span', { class: p.paid ? 'badge badge-ok' : 'badge badge-warn' }, p.paid ? '已付款' : '未付款'),
@@ -289,7 +283,7 @@ export async function renderPurchases(element, params) {
 export async function renderPurchaseForm(element, params) {
   const isNew = !params?.id || params.id === 'new';
   element.replaceChildren(
-    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…'))
   );
 
   // 載入供應商、商品與預設設定
@@ -457,7 +451,7 @@ export async function renderPurchaseForm(element, params) {
       setTotal('t-sub', money(t.subtotal_cny));
       setTotal('t-tax', money(t.tax_cny));
       setTotal('t-total', money(t.total_cny));
-      setTotal('t-cost', money(t.total_cost_twd));
+      setTotal('t-cost', fmtTwdMoney(t.total_cost_twd));
     } catch {
       ['t-sub', 't-tax', 't-total', 't-cost'].forEach((k) => setTotal(k, '—'));
     }
@@ -535,12 +529,10 @@ export async function renderPurchaseForm(element, params) {
     },
   },
     el('div', { class: 'section-header', style: { marginBottom: '20px' } },
-      el('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-        el('h2', { class: 'section-title', style: { margin: 0 } }, isNew ? '新增進貨單' : '編輯進貨單'),
-        el('span', { class: 'badge badge-purchase' }, '進貨'),
-      ),
-      el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/purchases'; } }, '← 返回列表'),
+      el('h2', { class: 'section-title', style: { margin: 0 } }, isNew ? '新增進貨單' : '編輯進貨單'),
+      el('span', { class: 'badge badge-purchase' }, '進貨'),
     ),
+    el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/purchases'; } }, '← 返回列表'),
 
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '基本資訊'),

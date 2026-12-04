@@ -192,6 +192,15 @@ export function fmtMoney(cents) {
   });
 }
 
+/** 新臺幣金額顯示：分 → '1200'（zh-TW 千分位、無小數位）。 */
+export function fmtTwdMoney(cents) {
+  if (!Number.isFinite(cents)) throw new AppError('「金額」不是有效數字');
+  return (cents / 100).toLocaleString('zh-TW', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  });
+}
+
 /** 數量顯示：最多三位小數、不補尾零，例：100 → '100'、0.5 → '0.5'。 */
 export function fmtQty(n) {
   if (!Number.isFinite(n)) throw new AppError('「數量」不是有效數字');

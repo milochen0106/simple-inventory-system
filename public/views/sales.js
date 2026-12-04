@@ -129,7 +129,6 @@ export async function renderSales(element, params) {
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '狀態'), statusSelect),
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '排序'), sortSelect),
     clearBtn,
-    el('div', { class: 'toolbar-spacer' }),
     el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/sales/new'; } }, '+ 新增銷貨'),
   );
 
@@ -205,7 +204,7 @@ export async function renderSales(element, params) {
       el('td', { class: 'numeric' }, money(sRow.subtotal_twd)),
       el('td', { class: 'numeric' }, money(sRow.tax_twd)),
       el('td', { class: 'numeric' }, money(sRow.total_twd)),
-      el('td', { class: 'numeric' }, money(sRow.cost_twd)),
+      el('td', { class: 'numeric' }, fmtTwdMoney(sRow.cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-sale', style: { marginRight: '6px' } }, '銷貨'),
         el('span', { class: sRow.paid ? 'badge badge-ok' : 'badge badge-warn' }, sRow.paid ? '已收款' : '未收款'),
@@ -249,7 +248,7 @@ export async function renderSales(element, params) {
 export async function renderSaleForm(element, params) {
   const isNew = !params?.id || params.id === 'new';
   element.replaceChildren(
-    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…'))
   );
 
   let customers = [];
@@ -339,16 +338,11 @@ export async function renderSaleForm(element, params) {
       qty: item.qty || '',
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
-      updateAmount: null,
     };
 
     for (const p of products) {
       const stock = Number(p.stock_qty ?? 0);
-      productSelect.appendChild(el('option', {
-        value: p.id,
-        'data-stock': stock,
-        'data-unit': p.price_unit || 'pcs',
-      }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`));
+      productSelect.appendChild(el('option', { value: p.id, 'data-stock': stock, 'data-unit': p.price_unit || 'pcs' }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`));
     }
 
     function updateStockHint() {
@@ -517,20 +511,19 @@ export async function renderSaleForm(element, params) {
         el('span', { class: 'badge badge-sale' }, '銷貨'),
       ),
       el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/sales'; } }, '← 返回列表'),
-    ),
 
-    el('div', { class: 'form-section' },
-      el('h3', { class: 'form-section-title' }, '基本資訊'),
-      el('div', { class: 'form-row' },
-        formGroup('客戶', customerSelect, { minWidth: '200px' }),
-        formGroup('日期', dateInput),
-        formGroup('稅率', taxRateInput),
-        formGroup('單價輸入模式', taxModeSelect),
-        ...(!isNew ? [el('div', { class: 'form-group' },
-          el('label', {}, '狀態'),
-          checkLabel(paidCheckbox, '已收款'),
-        )] : []),
-      ),
+      el('div', { class: 'form-section' },
+        el('div', { class: 'form-row' },
+          formGroup('客戶', customerSelect, { minWidth: '200px' }),
+          formGroup('日期', dateInput),
+          formGroup('稅率', taxRateInput),
+          formGroup('單價輸入模式', taxModeSelect),
+        ),
+      ...(!isNew ? [el('div', { class: 'form-group' },
+        el('label', {}, '狀態'),
+        checkLabel(paidCheckbox, '已收款'),
+      )] : []),
+
       el('div', { style: { marginTop: '16px' } },
         formGroup('備註', noteInput, { width: '100%' }),
       ),
