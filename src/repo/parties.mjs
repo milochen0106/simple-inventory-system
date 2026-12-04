@@ -93,14 +93,24 @@ function optionalText(value) {
   return String(value);
 }
 
+const PARTY_SORT = Object.freeze({
+  id: 'p.id',
+  name: 'p.name',
+  unpaid_cents: 'unpaid_cents',
+  total_cents: 'total_cents',
+  last_doc_date: 'last_doc_date',
+  recent_tx: 'last_doc_date',
+  updated_at: 'p.updated_at',
+});
+
 /**
- * 列出供應商或客戶。q 對公司名 / 聯絡人 / 電話 / 統編 / 備註做 LIKE 模糊比對。
+ * 列出供應商或客戶。q 對公司名 / 聯絡人 / 電話 / 手機 / 傳真 / 地址 / 統編 / 備註做 LIKE 模糊比對。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {'supplier'|'customer'} kind
- * @param {{ q?: string, includeInactive?: boolean }} [opts]
+ * @param {{ q?: string, includeInactive?: boolean, payment_type?: string, status?: string, sort?: string, dir?: string }} [opts]
  */
-export function listParties(db, kind, { q = '', includeInactive = false } = {}) {
+export function listParties(db, kind, { q = '', includeInactive = false, payment_type, status, sort = '', dir = '' } = {}) {
   const table = partyTable(kind);
   const docs = PARTY_DOCS[kind];
   const where = [];
@@ -108,23 +118,40 @@ export function listParties(db, kind, { q = '', includeInactive = false } = {}) 
 
   if (!includeInactive) where.push('p.is_active = 1');
 
+  // Explicit param: payment_type. Backward-compat alias: status, but ONLY when it is
+  // a party payment type (prepaid|monthly). Other status values are ignored here to
+  // avoid semantic overload with purchases/sales paid-status filtering.
+  const paymentTypeFilter = [payment_type, status]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .find((v) => v === 'prepaid' || v === 'monthly');
+  if (paymentTypeFilter) {
+    where.push('p.payment_type = ?');
+    params.push(paymentTypeFilter);
+  }
+
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
-    where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.tax_id like ? or p.note like ?)');
-    params.push(like, like, like, like, like);
+    where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.mobile like ? or p.fax like ? or p.address like ? or p.tax_id like ? or p.note like ?)');
+    params.push(like, like, like, like, like, like, like, like);
   }
+
+  const sortKey = typeof sort === 'string' ? sort.trim() : '';
+  const sortCol = PARTY_SORT[sortKey];
+  const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
+  const orderBy = sortCol ? `${sortCol} ${direction}, p.id asc` : 'p.id asc';
 
   const sql = `
     select p.*,
            coalesce(sum(${docs.totalExpr}), 0) as total_cents,
            coalesce(sum(case when d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
-           count(d.id) as doc_count
+           count(d.id) as doc_count,
+           max(d.date) as last_doc_date
       from ${table} p
       left join ${docs.table} d on d.${docs.column} = p.id
      ${where.length ? `where ${where.join(' and ')}` : ''}
      group by p.id
-     order by p.id
+     order by ${orderBy}
   `;
   return db.prepare(sql).all(...params).map((row) => ({
     ...row,
@@ -174,6 +201,7 @@ export function getParty(db, kind, id) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {'supplier'|'customer'} kind
  * @param {{ name: string, contact?: string|null, phone?: string|null,
+ *           mobile?: string|null, fax?: string|null, address?: string|null,
  *           tax_id?: string|null, payment_type?: 'prepaid'|'monthly',
  *           note?: string|null }} data
  */
@@ -183,12 +211,15 @@ export function createParty(db, kind, data = {}) {
   const paymentType = normalizePaymentType(kind, data.payment_type);
 
   const result = db.prepare(
-    `insert into ${table} (name, contact, phone, tax_id, payment_type, note, is_active)
-          values (?, ?, ?, ?, ?, ?, 1)`,
+    `insert into ${table} (name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active)
+          values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
   ).run(
     name,
     optionalText(data.contact),
     optionalText(data.phone),
+    optionalText(data.mobile),
+    optionalText(data.fax),
+    optionalText(data.address),
     optionalText(data.tax_id),
     paymentType,
     optionalText(data.note),
@@ -224,6 +255,18 @@ export function updateParty(db, kind, id, data = {}) {
   if (Object.hasOwn(data, 'phone')) {
     sets.push('phone = ?');
     params.push(optionalText(data.phone));
+  }
+  if (Object.hasOwn(data, 'mobile')) {
+    sets.push('mobile = ?');
+    params.push(optionalText(data.mobile));
+  }
+  if (Object.hasOwn(data, 'fax')) {
+    sets.push('fax = ?');
+    params.push(optionalText(data.fax));
+  }
+  if (Object.hasOwn(data, 'address')) {
+    sets.push('address = ?');
+    params.push(optionalText(data.address));
   }
   if (Object.hasOwn(data, 'tax_id')) {
     sets.push('tax_id = ?');

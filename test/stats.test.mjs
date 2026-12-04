@@ -94,25 +94,27 @@ test('dashboard computes gross_profit and margin from allocations', () => {
   assert.equal(d.margin, 23.5);
 });
 
-test('productHistory lists lots oldest first with remaining quantities', () => {
-  const { db, supplierId, productId } = setup();
+test('productHistory returns purchase/sale rows with moving-average model', () => {
+  const { db, supplierId, customerId, productId } = setup();
 
-  receiveLot(db, supplierId, productId, {
-    date: '2026-11-18', qty: 300, unitPriceCny: 15000, overhead: 750,
-  });
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08', qty: 500, unitPriceCny: 12000, overhead: 45000,
   });
+  receiveLot(db, supplierId, productId, {
+    date: '2026-11-18', qty: 300, unitPriceCny: 15000, overhead: 750,
+  });
+  createSale(db, {
+    customer_id: customerId, date: '2026-11-28', tax_rate: 0,
+    items: [{ product_id: productId, qty: 120, price_unit: 'pcs', unit_price_twd: 800 }],
+  });
 
   const h = productHistory(db, productId);
-  assert.equal(h.lots.length, 2);
-  // 依 received_date 升冪：10-08 在前
-  assert.equal(h.lots[0].received_date, '2026-10-08');
-  assert.equal(h.lots[0].qty_in, 500);
-  assert.equal(h.lots[0].qty_remaining, 500);
-  assert.equal(h.lots[0].unit_cost_twd, 612);
-  assert.equal(h.lots[0].supplier_name, '義烏供應商');
-  assert.equal(h.lots[1].received_date, '2026-11-18');
+  assert.equal('lots' in h, false);
+  assert.equal(h.purchases.length, 2);
+  assert.equal(h.sales.length, 1);
+  assert.equal(h.purchases[0].date, '2026-10-08');
+  assert.equal(h.purchases[1].date, '2026-11-18');
+  assert.equal(h.sales[0].date, '2026-11-28');
 });
 
 test('productHistory sales include per-sale profit from allocations', () => {
@@ -198,6 +200,53 @@ test('partyLedger customer rows with date filter', () => {
   assert.equal(ledger.rows[0].gross, 48000);
   assert.equal(ledger.totals.net, 48000);
   assert.equal(ledger.totals.balance, 48000);
+});
+
+test('partyLedger returns rows newest first by date desc, id desc', () => {
+  const { db, supplierId, customerId, productId } = setup();
+
+  receiveLot(db, supplierId, productId, {
+    date: '2026-11-20', qty: 1000, unitPriceCny: 12000, overhead: 0,
+  });
+
+  createSale(db, {
+    customer_id: customerId, date: '2026-12-01', tax_rate: 0,
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 800 }],
+  });
+  createSale(db, {
+    customer_id: customerId, date: '2026-12-10', tax_rate: 0,
+    items: [{ product_id: productId, qty: 20, price_unit: 'pcs', unit_price_twd: 800 }],
+  });
+  createSale(db, {
+    customer_id: customerId, date: '2026-12-10', tax_rate: 0,
+    items: [{ product_id: productId, qty: 5, price_unit: 'pcs', unit_price_twd: 800 }],
+  });
+
+  const ledger = partyLedger(db, 'customer', customerId);
+  assert.equal(ledger.rows.length, 3);
+  assert.deepEqual(
+    ledger.rows.map((r) => [r.date, r.net]),
+    [
+      ['2026-12-10', 4000],
+      ['2026-12-10', 16000],
+      ['2026-12-01', 8000],
+    ],
+  );
+  assert.ok(ledger.rows[0].id === undefined || typeof ledger.rows[0].doc_no === 'string');
+});
+
+test('partyLedger supplier returns rows newest first by date desc, id desc', () => {
+  const { db, supplierId, productId } = setup();
+
+  receiveLot(db, supplierId, productId, {
+    date: '2026-11-20', qty: 100, unitPriceCny: 12000, overhead: 0,
+  });
+  receiveLot(db, supplierId, productId, {
+    date: '2026-12-05', qty: 100, unitPriceCny: 12000, overhead: 0,
+  });
+
+  const ledger = partyLedger(db, 'supplier', supplierId);
+  assert.deepEqual(ledger.rows.map((r) => r.date), ['2026-12-05', '2026-11-20']);
 });
 
 test('partyLedger rejects unknown kind', () => {

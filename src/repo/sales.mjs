@@ -1,15 +1,16 @@
-// 銷貨單：建立、查詢、FIFO 批次分配與庫存檢查。
+// 銷貨單：建立、查詢、移動平均成本與庫存檢查。
 //
-// 核心規則（spec §7.3）：
-//   amount_twd  = lineAmount(qty, unit_price_twd, price_unit)
-//   subtotal    = Σ amount_twd
-//   tax_twd     = taxOf(subtotal, tax_rate)
-//   total_twd   = subtotal + tax_twd
+// 核心規則（v1.2.0 移動平均法）：
+//   amount_twd    = lineAmount(qty, unit_price_twd, price_unit)
+//   subtotal      = Σ amount_twd
+//   tax_twd       = taxOf(subtotal, tax_rate)
+//   total_twd     = subtotal + tax_twd
+//   line_cost_twd = roundHalfUp(qty * product.avg_cost_twd_at_sale)
+//   cost_twd      = Σ line_cost_twd
 //
-// 出貨成本採先進先出：批次依 received_date, id 升冪逐批扣，
-// 每一段寫一筆 sale_allocations（成本是該批次的快照），並把
-// stock_lots.qty_remaining 扣掉。這張表就是毛利唯一的成本依據，
-// 之後匯率或進貨成本變動都不會回寫已售出的成本。
+// 銷貨成本採當下移動平均：出貨時讀取商品 avg_cost_twd，寫入 sale_items.cost_twd 快照。
+// 銷貨只扣減 products.stock_qty，不改變 avg_cost_twd。
+// 成本採加權移動平均：銷貨時以 products.avg_cost_twd 計算 COGS，不回寫平均成本。
 //
 // 庫存檢查先合併「同商品多列」的總需求量再比對，不足時整張單不儲存。
 import { AppError } from '../errors.mjs';
@@ -168,21 +169,20 @@ function normalizeItems(db, items) {
 }
 
 /**
- * 商品目前可出貨數量：total = Σ qty_remaining，lots = 仍有剩餘的批次數。
+ * 商品目前可出貨數量（移動平均：直接讀 products.stock_qty）。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} productId
- * @returns {{ total: number, lots: number }}
+ * @returns {{ total: number }}
  */
 export function availableStock(db, productId) {
   const row = db.prepare(
-    `select coalesce(sum(qty_remaining), 0) as total,
-            count(*) as lots
-       from stock_lots
-      where product_id = ? and qty_remaining > 0`,
+    'select stock_qty from products where id = ?',
   ).get(productId);
-
-  return { total: Number(row.total), lots: Number(row.lots) };
+  if (!row) {
+    throw new AppError(`找不到商品（id：${productId}）`, 'NOT_FOUND', { id: productId });
+  }
+  return { total: Number(row.stock_qty) };
 }
 
 /**
@@ -228,7 +228,7 @@ function assertStockAvailable(db, items, products) {
 }
 
 /**
- * 寫入明細並依 FIFO 分配批次，回傳本單總成本（分）。
+ * 寫入明細並以移動平均成本計算成本，回傳本單總成本（分）。
  *
  * 由 createSale 與之後的 updateSale 共用：呼叫端必須已在交易內，
  * 且已通過庫存檢查。
@@ -238,76 +238,50 @@ function assertStockAvailable(db, items, products) {
  * @param {object[]} items 已正規化、含 amount_twd 的明細
  * @returns {number} Σ sale_items.cost_twd
  */
-function allocateItems(db, saleId, items) {
+function issueItems(db, saleId, items) {
   const insertItem = db.prepare(
     `insert into sale_items
        (sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd, note)
-     values (?, ?, ?, ?, ?, ?, 0, ?)`,
+     values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  const selectLots = db.prepare(
-    `select id, qty_remaining, unit_cost_twd
-       from stock_lots
-      where product_id = ? and qty_remaining > 0
-      order by received_date, id`,
+  const getStock = db.prepare(
+    'select stock_qty, avg_cost_twd from products where id = ?',
   );
-  // 扣到 0 時把浮點尾差一起歸零，避免留下 5e-17 這種「還有剩」的批次。
-  const takeFromLot = db.prepare(
-    `update stock_lots
-        set qty_remaining = case
-              when qty_remaining - ? <= ${QTY_EPSILON} then 0
-              else qty_remaining - ?
-            end
-      where id = ?`,
+  const updateStock = db.prepare(
+    'update products set stock_qty = ?, updated_at = ? where id = ?',
   );
-  const insertAllocation = db.prepare(
-    `insert into sale_allocations (sale_item_id, lot_id, qty, unit_cost_twd)
-     values (?, ?, ?, ?)`,
-  );
-  const setItemCost = db.prepare('update sale_items set cost_twd = ? where id = ?');
 
   let totalCost = 0;
 
   for (const item of items) {
-    const result = insertItem.run(
+    const current = getStock.get(item.product_id);
+    const avgCost = Number(current.avg_cost_twd);
+    const lineCost = roundHalfUp(item.qty * avgCost);
+    const currentQty = Number(current.stock_qty);
+    const newQty = currentQty - item.qty;
+
+    // 防禦性檢查：理論上不應發生（已先 aggregate check），但避免資料異常造成負庫存。
+    if (newQty < -QTY_EPSILON) {
+      throw new AppError(
+        '庫存分配失敗：可用庫存不足，請重新整理後再試',
+        'CONFLICT',
+        { product_id: item.product_id, shortfall: -newQty },
+      );
+    }
+
+    insertItem.run(
       saleId,
       item.product_id,
       item.qty,
       item.price_unit,
       item.unit_price_twd,
       item.amount_twd,
+      lineCost,
       item.note,
     );
-    const itemId = Number(result.lastInsertRowid);
 
-    let remaining = item.qty;
-    let cost = 0;
-
-    for (const lot of selectLots.all(item.product_id)) {
-      if (remaining <= QTY_EPSILON) break;
-
-      const lotQty = Number(lot.qty_remaining);
-      if (lotQty <= 0) continue;
-
-      const take = Math.min(lotQty, remaining);
-      const unitCost = Number(lot.unit_cost_twd);
-
-      insertAllocation.run(itemId, lot.id, take, unitCost);
-      takeFromLot.run(take, take, lot.id);
-      cost += roundHalfUp(take * unitCost);
-      remaining -= take;
-    }
-
-    // 庫存檢查已擋過；走到這裡還不足代表資料在交易中被動過，寧可整筆回滾。
-    if (remaining > QTY_EPSILON) {
-      throw new AppError(
-        '庫存分配失敗：可用批次數量不足，請重新整理後再試',
-        'CONFLICT',
-        { product_id: item.product_id, shortfall: remaining },
-      );
-    }
-
-    setItemCost.run(cost, itemId);
-    totalCost += cost;
+    updateStock.run(newQty <= QTY_EPSILON ? 0 : newQty, nowIso(), item.product_id);
+    totalCost += lineCost;
   }
 
   db.prepare('update sales set cost_twd = ?, updated_at = ? where id = ?').run(
@@ -320,48 +294,34 @@ function allocateItems(db, saleId, items) {
 }
 
 /**
- * 回沖整張銷貨單的批次分配：先把每個 allocation 的數量加回來源批次，
- * 再刪除這張單的 allocations 與 items。
- *
- * 順序刻意「先還貨、再刪紀錄」：sale_items CASCADE 會帶走 allocations，
- * 若先刪就再也查不到該還哪個批次。
- *
- * 呼叫端通常已在交易內；這裡再包一層 tx()（巢狀時走 SAVEPOINT），
- * 讓單獨呼叫時也不會只回沖一半。saleId 不存在時等同 no-op。
+ * 回沖整張銷貨單的庫存：把每個 sale_item 的數量加回 products.stock_qty，
+ * 再刪除這張單的 items。avg_cost_twd 不變。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} saleId
  */
-export function releaseAllocations(db, saleId) {
+export function restoreSaleStock(db, saleId) {
   return tx(db, () => {
-    db.prepare(
-      `update stock_lots
-          set qty_remaining = qty_remaining + (
-                select coalesce(sum(a.qty), 0)
-                  from sale_allocations a
-                  join sale_items si on si.id = a.sale_item_id
-                 where si.sale_id = ? and a.lot_id = stock_lots.id
-              )
-        where id in (
-                select a.lot_id
-                  from sale_allocations a
-                  join sale_items si on si.id = a.sale_item_id
-                 where si.sale_id = ?
-              )`,
-    ).run(saleId, saleId);
-
-    db.prepare(
-      `delete from sale_allocations
-        where sale_item_id in (select id from sale_items where sale_id = ?)`,
-    ).run(saleId);
+    const items = db.prepare(
+      'select product_id, qty from sale_items where sale_id = ? order by id desc',
+    ).all(saleId);
+    const getStock = db.prepare('select stock_qty from products where id = ?');
+    const updateStock = db.prepare(
+      'update products set stock_qty = ?, updated_at = ? where id = ?',
+    );
+    for (const item of items) {
+      const current = getStock.get(item.product_id);
+      const restored = Number(current.stock_qty) + Number(item.qty);
+      updateStock.run(restored, nowIso(), item.product_id);
+    }
     db.prepare('delete from sale_items where sale_id = ?').run(saleId);
   });
 }
 
 /**
- * 建立銷貨單：單頭、明細、批次分配、庫存扣減全部在同一個交易內完成。
+ * 建立銷貨單：單頭、明細、成本快照、庫存扣減全部在同一個交易內完成。
  *
- * 庫存不足時在任何寫入之前就丟錯，因此不會留下半張單，也不會動到批次。
+ * 庫存不足時在任何寫入之前就丟錯，因此不會留下半張單，也不會動到庫存。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} payload
@@ -407,7 +367,7 @@ export function createSale(db, payload = {}) {
     );
 
     const id = Number(result.lastInsertRowid);
-    allocateItems(db, id, items);
+    issueItems(db, id, items);
 
     return { id, doc_no: docNo };
   });
@@ -420,14 +380,11 @@ function pickValue(data, key, fallback) {
 /**
  * 編輯銷貨單（部分更新：未提供的欄位沿用原值）。
  *
- * 銷貨單沒有「已售出批次」的成本鎖，單頭欄位（note / paid / paid_at /
- * customer_id / date / tax_rate）永遠可改；items 提供時整份明細換掉。
+ * 單頭欄位（note / paid / paid_at / customer_id / date / tax_rate）可改；
+ * items 提供時整份明細換掉。
  *
- * 換明細的流程固定是「先全部回沖 → 庫存檢查 → 重新 FIFO 分配 → 重算金額」，
- * 全程在同一個交易內。新內容若吃不下庫存，交易回滾，舊單與所有批次數量
- * 都跟修改前完全一樣。
- *
- * 只改單頭時不碰 allocations；稅率有變才依現有明細重算 subtotal / tax / total。
+ * 換明細的流程固定是「先全部回沖庫存 → 庫存檢查 → 重新以當下 avg cost 出貨 → 重算金額」，
+ * 全程在同一個交易內。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -437,7 +394,6 @@ export function updateSale(db, id, payload = {}) {
   const data = payload ?? {};
 
   return tx(db, () => {
-    // Task 8 的月結期間鎖定（assertPeriodUnlocked）之後加在這裡。
     const current = getSale(db, id);
     const { header } = current;
 
@@ -450,7 +406,6 @@ export function updateSale(db, id, payload = {}) {
     );
 
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
-    // 舊日期永遠要檢查（不改日期也不能編輯已鎖定的單）；新日期不同也要檢查。
     assertPeriodUnlocked(db, 'customer', header.customer_id, header.date);
     if (customer.id !== header.customer_id || date !== header.date) {
       assertPeriodUnlocked(db, 'customer', customer.id, date);
@@ -478,17 +433,16 @@ export function updateSale(db, id, payload = {}) {
     if (itemsProvided) {
       const { items, products } = normalizeItems(db, data.items);
 
-      // 先回沖才能用「含本單舊數量」的完整庫存重新檢查，
-      // 否則同數量改單價也會被自己佔用的批次擋下。
-      releaseAllocations(db, id);
+      // 先回沖才能用「含本單舊數量」的完整庫存重新檢查。
+      restoreSaleStock(db, id);
       assertStockAvailable(db, items, products);
-      cost = allocateItems(db, id, items);
+      cost = issueItems(db, id, items);
 
       subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
       tax = taxOf(subtotal, taxRate);
       total = subtotal + tax;
     } else if (taxRate !== Number(header.tax_rate)) {
-      // 明細與批次分配不動，只依現有明細重算金額。
+      // 明細與成本快照不動，只依現有明細重算金額。
       const row = db.prepare(
         'select coalesce(sum(amount_twd), 0) as subtotal from sale_items where sale_id = ?',
       ).get(id);
@@ -521,8 +475,7 @@ export function updateSale(db, id, payload = {}) {
 }
 
 /**
- * 刪除銷貨單：先回沖所有批次，再把整份單據寫進稽核紀錄，最後刪單頭
- * （明細與 allocations 已由 releaseAllocations 清掉；sales 的 CASCADE 只是保險）。
+ * 刪除銷貨單：先回沖庫存，再把整份單據寫進稽核紀錄，最後刪單頭。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -534,7 +487,7 @@ export function deleteSale(db, id) {
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'customer', before.header.customer_id, before.header.date);
 
-    releaseAllocations(db, id);
+    restoreSaleStock(db, id);
 
     writeAudit(db, {
       action: 'delete',
@@ -548,21 +501,58 @@ export function deleteSale(db, id) {
   });
 }
 
+const SALE_SORT = Object.freeze({
+  date: 's.date',
+  doc_no: 's.doc_no',
+  total_twd: 's.total_twd',
+  cost_twd: 's.cost_twd',
+  paid: 's.paid',
+  updated_at: 's.updated_at',
+  id: 's.id',
+});
+
+function normalizePaidFilter(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (value === 1 || value === true || value === '1' || value === 'true' || value === 'paid') return 1;
+  if (value === 0 || value === false || value === '0' || value === 'false' || value === 'unpaid') return 0;
+  return null;
+}
+
+function normalizeSort(sort, dir, whitelist, fallback) {
+  const key = typeof sort === 'string' ? sort.trim() : '';
+  const col = whitelist[key];
+  if (!col) return fallback;
+  const direction = String(dir ?? '').toLowerCase() === 'asc' ? 'asc' : 'desc';
+  return `${col} ${direction}, s.id desc`;
+}
+
 /**
  * 列出銷貨單，附客戶名稱與品項數。
- * 日期區間為閉區間；空字串代表不篩選。
+ * 日期區間為閉區間；空字串代表不篩選。支援 exact date (date/on)、paid 狀態、排序白名單。
  *
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ from?: string, to?: string, customer_id?: number|null, q?: string }} [opts]
+ * @param {{ from?: string, to?: string, date?: string, on?: string, customer_id?: number|null, q?: string, paid?: number|string|boolean, status?: number|string|boolean, sort?: string, dir?: string }} [opts]
  */
 export function listSales(db, {
   from = '',
   to = '',
+  date = '',
+  on = '',
   customer_id = null,
   q = '',
+  paid,
+  status,
+  sort = '',
+  dir = '',
 } = {}) {
   const where = [];
   const params = [];
+
+  const exactDate = [date, on].map((v) => (typeof v === 'string' ? v.trim() : '')).find(Boolean);
+  if (exactDate) {
+    where.push('s.date = ?');
+    params.push(exactDate);
+  }
 
   const start = typeof from === 'string' ? from.trim() : '';
   if (start) {
@@ -581,6 +571,16 @@ export function listSales(db, {
     params.push(customer_id);
   }
 
+  // paid/status: explicit `paid` wins when it normalizes to a meaningful filter;
+  // empty/invalid `paid` does not shadow `status` (backward-compatible alias).
+  const paidVal = normalizePaidFilter(paid);
+  const statusVal = normalizePaidFilter(status);
+  const paidFilter = paidVal !== null ? paidVal : statusVal;
+  if (paidFilter !== null) {
+    where.push('s.paid = ?');
+    params.push(paidFilter);
+  }
+
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
@@ -588,18 +588,19 @@ export function listSales(db, {
     params.push(like, like, like);
   }
 
+  const orderBy = normalizeSort(sort, dir, SALE_SORT, 's.date desc, s.id desc');
   const sql = `select s.*, c.name as customer_name,
       (select count(*) from sale_items si where si.sale_id = s.id) as item_count
     from sales s
     join customers c on c.id = s.customer_id
     ${where.length ? `where ${where.join(' and ')}` : ''}
-    order by s.date desc, s.id desc`;
+    order by ${orderBy}`;
 
   return db.prepare(sql).all(...params);
 }
 
 /**
- * 取得完整銷貨單：單頭 + 明細（含 FIFO 批次分配）。
+ * 取得完整銷貨單：單頭 + 明細。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -617,31 +618,13 @@ export function getSale(db, id) {
     throw new AppError(`找不到銷貨單（id：${id}）`, 'NOT_FOUND', { id });
   }
 
-  const rows = db.prepare(
+  const items = db.prepare(
     `select si.*, p.name as product_name, p.spec as product_spec
        from sale_items si
        join products p on p.id = si.product_id
       where si.sale_id = ?
       order by si.id`,
   ).all(id);
-
-  const allocations = db.prepare(
-    `select a.lot_id, l.received_date, a.qty, a.unit_cost_twd
-       from sale_allocations a
-       join stock_lots l on l.id = a.lot_id
-      where a.sale_item_id = ?
-      order by l.received_date, l.id`,
-  );
-
-  const items = rows.map((row) => ({
-    ...row,
-    allocations: allocations.all(row.id).map((alloc) => ({
-      lot_id: alloc.lot_id,
-      received_date: alloc.received_date,
-      qty: alloc.qty,
-      unit_cost_twd: alloc.unit_cost_twd,
-    })),
-  }));
 
   return { header, items };
 }

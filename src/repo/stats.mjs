@@ -67,28 +67,17 @@ export function dashboard(db, today) {
 }
 
 /**
- * 商品歷史：批次、進貨單、銷貨單。
+ * 商品歷史：進貨單、銷貨單（加權移動平均法）。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
- * @returns {{ lots:object[], purchases:object[], sales:object[] }}
+ * @returns {{ purchases:object[], sales:object[] }}
  */
 export function productHistory(db, id) {
   const product = db.prepare('select * from products where id = ?').get(id);
   if (!product) {
     throw new AppError(`找不到商品（id：${id}）`, 'NOT_FOUND', { id });
   }
-
-  const lots = db.prepare(`
-    select l.received_date, s.name as supplier_name,
-           l.qty_in, l.qty_remaining, l.unit_cost_twd, p.exchange_rate
-      from stock_lots l
-      join purchase_items pi on pi.id = l.purchase_item_id
-      join purchases p on p.id = pi.purchase_id
-      join suppliers s on s.id = p.supplier_id
-     where l.product_id = ?
-     order by l.received_date, l.id
-  `).all(id);
 
   const purchases = db.prepare(`
     select p.date, s.name as supplier_name,
@@ -113,14 +102,6 @@ export function productHistory(db, id) {
   `).all(id);
 
   return {
-    lots: lots.map((row) => ({
-      received_date: row.received_date,
-      supplier_name: row.supplier_name,
-      qty_in: Number(row.qty_in),
-      qty_remaining: Number(row.qty_remaining),
-      unit_cost_twd: Number(row.unit_cost_twd),
-      exchange_rate: Number(row.exchange_rate),
-    })),
     purchases: purchases.map((row) => ({
       date: row.date,
       supplier_name: row.supplier_name,
@@ -168,7 +149,7 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
         from sales s
        where s.customer_id = ?
          ${where.length ? 'and ' + where.join(' and ') : ''}
-       order by s.date, s.id
+       order by s.date desc, s.id desc
     `).all(...params);
 
     const totals = rows.reduce(
@@ -213,7 +194,7 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
         from purchases p
        where p.supplier_id = ?
          ${where.length ? 'and ' + where.join(' and ') : ''}
-       order by p.date, p.id
+       order by p.date desc, p.id desc
     `).all(...params);
 
     const totals = rows.reduce(

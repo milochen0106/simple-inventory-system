@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildProductRows } from '../public/views/products.js';
-import { buildPurchaseTotals, validatePurchaseForm } from '../public/views/purchases.js';
-import { buildSaleTotals, validateSaleForm } from '../public/views/sales.js';
-import { buildPartySummary } from '../public/views/_party.js';
-import { statementUrl, groupRowsForPrint } from '../public/views/statements.js';
+import { buildProductRows, buildProductListQuery } from '../public/views/products.js';
+import { buildPurchaseTotals, validatePurchaseForm, buildPurchaseListQuery, purchaseRowClass } from '../public/views/purchases.js';
+import { buildSaleTotals, validateSaleForm, buildSaleListQuery, saleRowClass } from '../public/views/sales.js';
+import { buildPartySummary, buildPartyRows, buildPartyPayload } from '../public/views/_party.js';
+import { statementUrl, groupRowsForPrint, buildStatementSummaryCards } from '../public/views/statements.js';
 import { buildDashboardCards } from '../public/views/dashboard.js';
 
 test('buildProductRows marks low stock with a warning flag', () => {
@@ -212,4 +212,128 @@ test('all view modules export a render function', async () => {
     const mod = await import(p);
     assert.equal(typeof mod.render, 'function', `${p} must export render()`);
   }
+});
+
+test('buildProductListQuery builds filter query and omits empties', () => {
+  const q = buildProductListQuery({ q: 'oil', material: 'NBR', low: true, includeInactive: true, sort: 'stock_qty', dir: 'desc' });
+  assert.match(q, /q=oil/);
+  assert.match(q, /material=NBR/);
+  assert.match(q, /low=true/);
+  assert.match(q, /includeInactive=true/);
+  assert.match(q, /sort=stock_qty/);
+  assert.match(q, /dir=desc/);
+});
+
+test('buildProductListQuery omits false/empty defaults', () => {
+  const q = buildProductListQuery({ q: '', material: '', low: false, includeInactive: false, sort: '', dir: '' });
+  assert.equal(q, '');
+});
+
+test('buildPurchaseListQuery supports date range exact date status and sort', () => {
+  const q = buildPurchaseListQuery({ q: 'P2026', from: '2026-12-01', to: '2026-12-31', date: '2026-12-03', supplier_id: 2, paid: '0', sort: 'total_cost_twd', dir: 'asc' });
+  assert.match(q, /q=P2026/);
+  assert.match(q, /from=2026-12-01/);
+  assert.match(q, /to=2026-12-31/);
+  assert.match(q, /date=2026-12-03/);
+  assert.match(q, /supplier_id=2/);
+  assert.match(q, /paid=0/);
+  assert.match(q, /sort=total_cost_twd/);
+  assert.match(q, /dir=asc/);
+});
+
+test('buildSaleListQuery supports date range exact date status and sort', () => {
+  const q = buildSaleListQuery({ q: 'S2026', from: '2026-12-01', to: '2026-12-31', date: '2026-12-03', customer_id: 3, paid: '1', sort: 'total_twd', dir: 'desc' });
+  assert.match(q, /q=S2026/);
+  assert.match(q, /from=2026-12-01/);
+  assert.match(q, /to=2026-12-31/);
+  assert.match(q, /date=2026-12-03/);
+  assert.match(q, /customer_id=3/);
+  assert.match(q, /paid=1/);
+  assert.match(q, /sort=total_twd/);
+  assert.match(q, /dir=desc/);
+});
+
+test('purchase and sale row classes provide visual distinction', () => {
+  assert.equal(purchaseRowClass(), 'row-purchase');
+  assert.equal(saleRowClass(), 'row-sale');
+});
+
+test('buildPartyRows includes home phone, mobile, fax, address', () => {
+  const rows = buildPartyRows([{
+    id: 1, name: '供應商A', contact: '王小姐', phone: '02-11112222', mobile: '0912-345-678',
+    fax: '02-33334444', address: '台中市西屯區工業一路1號', tax_id: '12345678',
+    payment_type: 'monthly', is_active: 1, total_cents: 10000, unpaid_cents: 2000, doc_count: 2,
+  }]);
+  assert.equal(rows[0].phone, '02-11112222');
+  assert.equal(rows[0].mobile, '0912-345-678');
+  assert.equal(rows[0].fax, '02-33334444');
+  assert.equal(rows[0].address, '台中市西屯區工業一路1號');
+});
+
+test('buildPartyRows defaults missing contact fields to empty strings', () => {
+  const rows = buildPartyRows([{ id: 2, name: '客戶B' }]);
+  assert.equal(rows[0].phone, '');
+  assert.equal(rows[0].mobile, '');
+  assert.equal(rows[0].fax, '');
+  assert.equal(rows[0].address, '');
+});
+
+test('buildPartyPayload maps and trims home phone, mobile, fax, address', () => {
+  const payload = buildPartyPayload({
+    name: ' 名稱 ', contact: ' 聯絡人 ', phone: ' 02-1111 ', mobile: ' 0912 ',
+    fax: ' 02-2222 ', address: ' 台北市信義區 ', tax_id: ' A123 ', note: ' 備註 ',
+    payment_type: 'prepaid',
+  }, 'supplier');
+  assert.deepEqual(payload, {
+    name: '名稱',
+    contact: '聯絡人',
+    phone: '02-1111',
+    mobile: '0912',
+    fax: '02-2222',
+    address: '台北市信義區',
+    tax_id: 'A123',
+    note: '備註',
+    payment_type: 'prepaid',
+  });
+});
+
+test('buildPartyPayload omits payment_type for customers', () => {
+  const payload = buildPartyPayload({
+    name: '客戶', contact: '', phone: '', mobile: '', fax: '', address: '', tax_id: '', note: '',
+    payment_type: 'monthly',
+  }, 'customer');
+  assert.equal(Object.hasOwn(payload, 'payment_type'), false);
+  assert.equal(payload.mobile, '');
+  assert.equal(payload.fax, '');
+  assert.equal(payload.address, '');
+});
+
+test('buildStatementSummaryCards returns reconciliation cards with doc count and totals', () => {
+  const cards = buildStatementSummaryCards({
+    rows: [
+      { doc_id: 10, net: 10000, tax: 500, gross: 10500 },
+      { doc_id: 10, net: 5000, tax: 250, gross: 5250 },
+      { doc_id: 11, net: 20000, tax: 1000, gross: 21000 },
+    ],
+    totals: { net: 35000, tax: 1750, gross: 36750, paid: 10500, balance: 26250, currency: 'TWD' },
+  }, 'customer');
+  assert.equal(cards.length, 6);
+  assert.deepEqual(cards.map((c) => c.label), ['單據數', '未稅金額', '稅額', '含稅金額', '已收款', '應收餘額']);
+  assert.equal(cards[0].value, '2');
+  assert.equal(cards[1].value, '350.00');
+  assert.equal(cards[2].value, '17.50');
+  assert.equal(cards[3].value, '367.50');
+  assert.equal(cards[4].value, '105.00');
+  assert.equal(cards[5].value, '262.50');
+  assert.equal(cards[5].tone, 'danger');
+});
+
+test('buildStatementSummaryCards uses supplier labels and no danger tone when settled', () => {
+  const cards = buildStatementSummaryCards({
+    rows: [],
+    totals: { net: 0, tax: 0, gross: 0, paid: 0, balance: 0, currency: 'CNY' },
+  }, 'supplier');
+  assert.deepEqual(cards.map((c) => c.label), ['單據數', '未稅金額', '稅額', '含稅金額', '已付款', '應付餘額']);
+  assert.equal(cards[0].value, '0');
+  assert.equal(cards[5].tone, '');
 });

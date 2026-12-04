@@ -267,7 +267,7 @@ test('overlaps are reported when creating a second statement over the same range
   });
 
   assert.equal(overlaps.length, 1);
-  assert.equal(overlaps[0].doc_no, 'ST-202612-C-01');
+  assert.equal(overlaps[0].doc_no, 'ST202612-C-001');
   assert.equal(overlaps[0].label, '2026-12 月結');
 });
 
@@ -286,4 +286,50 @@ test('preview on an empty period returns zero totals and no rows', () => {
   assert.equal(totals.paid, 0);
   assert.equal(totals.balance, 0);
   assert.equal(overlaps.length, 0);
+});
+
+test('statement doc number uses format A STYYYYMM-C-NNN / STYYYYMM-S-NNN', () => {
+  const { db, supplierId, customerId } = setup();
+
+  const c1 = createStatement(db, {
+    type: 'customer', party_id: customerId,
+    period_start: '2026-11-26', period_end: '2026-12-25', label: 'C1',
+  });
+  const c2 = createStatement(db, {
+    type: 'customer', party_id: customerId,
+    period_start: '2026-12-26', period_end: '2027-01-25', label: 'C2',
+  });
+  const s1 = createStatement(db, {
+    type: 'supplier', party_id: supplierId,
+    period_start: '2026-11-26', period_end: '2026-12-25', label: 'S1',
+  });
+
+  const rows = db.prepare('select id, doc_no from statements order by id').all();
+  const byId = new Map(rows.map((r) => [Number(r.id), r.doc_no]));
+  assert.equal(byId.get(c1), 'ST202612-C-001');
+  assert.equal(byId.get(c2), 'ST202701-C-001');
+  assert.equal(byId.get(s1), 'ST202612-S-001');
+});
+
+test('preview rows are ordered newest first for screen while totals are unaffected', () => {
+  const { db, customerId, productId } = setup();
+  twoLots(db, customerId, productId);
+
+  createSale(db, {
+    customer_id: customerId, date: '2026-12-01', tax_rate: 0,
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 1000 }],
+  });
+  createSale(db, {
+    customer_id: customerId, date: '2026-12-15', tax_rate: 0,
+    items: [{ product_id: productId, qty: 20, price_unit: 'pcs', unit_price_twd: 1000 }],
+  });
+
+  const { rows, totals } = previewStatement(db, {
+    type: 'customer', party_id: customerId, start: '2026-11-26', end: '2026-12-25',
+  });
+
+  assert.deepEqual(rows.map((r) => r.date), ['2026-12-15', '2026-12-01']);
+  assert.equal(totals.net, 30000);
+  assert.equal(totals.gross, 30000);
+  assert.equal(totals.balance, 30000);
 });

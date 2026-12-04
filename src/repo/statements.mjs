@@ -80,7 +80,7 @@ export function assertPeriodUnlocked(db, type, partyId, date) {
   }
 }
 
-/** 單號 ST-YYYYMM-C-NN / ST-YYYYMM-S-NN，依 period_end 的年月與該類型該月已有筆數遞增。 */
+/** 單號 STYYYYMM-C-NNN / STYYYYMM-S-NNN，依 period_end 的年月與該類型該月已有筆數遞增。 */
 function docNumber(db, type, periodEnd) {
   const ym = String(periodEnd).slice(0, 7); // YYYY-MM
   const code = type === 'customer' ? 'C' : 'S';
@@ -89,7 +89,7 @@ function docNumber(db, type, periodEnd) {
       where type = ? and substr(period_end, 1, 7) = ?`,
   ).get(type, ym);
   const nn = Number(row.cnt) + 1;
-  return `ST-${ym.replace('-', '')}-${code}-${String(nn).padStart(2, '0')}`;
+  return `ST${ym.replace('-', '')}-${code}-${String(nn).padStart(3, '0')}`;
 }
 
 /**
@@ -130,7 +130,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
         join sales s on s.id = si.sale_id
         join products p on p.id = si.product_id
        where s.customer_id = ? and s.date >= ? and s.date <= ?
-       order by s.date, s.id, si.id
+       order by s.date desc, s.id desc, si.id desc
     `).all(party_id, startDate, endDate);
   } else {
     rawRows = db.prepare(`
@@ -144,7 +144,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
         join purchases pch on pch.id = pi.purchase_id
         join products pr on pr.id = pi.product_id
        where pch.supplier_id = ? and pch.date >= ? and pch.date <= ?
-       order by pch.date, pch.id, pi.id
+       order by pch.date desc, pch.id desc, pi.id desc
     `).all(party_id, startDate, endDate);
   }
 

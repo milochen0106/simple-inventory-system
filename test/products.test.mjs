@@ -24,8 +24,8 @@ function newProduct(db, overrides = {}) {
   });
 }
 
-/** 直接插入供應商 / 進貨 / 明細 / 批次，繞過尚未實作的進貨 repo。 */
-function addStockLot(db, productId, qtyRemaining) {
+/** 直接插入供應商 / 進貨 / 明細，建立 purchase_items 引用。 */
+function addPurchaseRef(db, productId, qty = 10) {
   const supplierId = db
     .prepare("insert into suppliers (name) values ('測試供應商')")
     .run().lastInsertRowid;
@@ -35,18 +35,11 @@ function addStockLot(db, productId, qtyRemaining) {
        values (?, ?, '2026-12-03', 4.35)`,
     )
     .run(`P-TEST-${++docSeq}`, supplierId).lastInsertRowid;
-  const itemId = db
-    .prepare(
-      `insert into purchase_items
-         (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd)
-       values (?, ?, ?, 'pcs', 100, 1000, 100)`,
-    )
-    .run(purchaseId, productId, qtyRemaining).lastInsertRowid;
   db.prepare(
-    `insert into stock_lots
-       (product_id, purchase_item_id, received_date, qty_in, qty_remaining, unit_cost_twd)
-     values (?, ?, '2026-12-03', ?, ?, 100)`,
-  ).run(productId, itemId, qtyRemaining, qtyRemaining);
+    `insert into purchase_items
+       (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd)
+     values (?, ?, ?, 'pcs', 100, 1000, 100)`,
+  ).run(purchaseId, productId, qty);
 }
 
 test('createProduct then list finds it by spec or material substring', () => {
@@ -71,19 +64,37 @@ test('createProduct then list finds it by spec or material substring', () => {
   assert.equal(byMaterialFilter[0].name, 'O-Ring');
 });
 
-test('stock_qty is 0 for a product with no lots', () => {
+test('new product defaults stock_qty=0 and avg_cost_twd=0', () => {
   const db = openDb();
   const id = newProduct(db);
 
   const [row] = listProducts(db);
   assert.equal(row.stock_qty, 0);
-  assert.equal(getProduct(db, id).stock_qty, 0);
+  assert.equal(row.avg_cost_twd, 0);
+
+  const product = getProduct(db, id);
+  assert.equal(product.stock_qty, 0);
+  assert.equal(product.avg_cost_twd, 0);
+});
+
+test('stock display comes from product fields', () => {
+  const db = openDb();
+  const id = newProduct(db);
+  db.prepare('update products set stock_qty = 12.5, avg_cost_twd = 4321 where id = ?').run(id);
+
+  const row = getProduct(db, id);
+  assert.equal(row.stock_qty, 12.5);
+  assert.equal(row.avg_cost_twd, 4321);
+
+  const [listed] = listProducts(db);
+  assert.equal(listed.stock_qty, 12.5);
+  assert.equal(listed.avg_cost_twd, 4321);
 });
 
 test('deleteProduct refuses when purchase_items reference it', () => {
   const db = openDb();
   const id = newProduct(db);
-  addStockLot(db, id, 10);
+  addPurchaseRef(db, id, 10);
 
   assert.throws(
     () => deleteProduct(db, id),
@@ -99,7 +110,7 @@ test('listProducts low=true returns only products whose stock < safety_stock', (
   const low = newProduct(db, { name: '低庫存', spec: 'A', safety_stock: 10 });
   const healthy = newProduct(db, { name: '庫存足夠', spec: 'B', safety_stock: 5 });
   newProduct(db, { name: '零安全庫存', spec: 'C', safety_stock: 0 });
-  addStockLot(db, healthy, 100);
+  db.prepare('update products set stock_qty = 100 where id = ?').run(healthy);
 
   const rows = listProducts(db, { low: true });
   assert.deepEqual(rows.map((r) => r.id), [low]);
@@ -148,4 +159,19 @@ test('deleteProduct removes a product with no references', () => {
     () => getProduct(db, id),
     (err) => err instanceof AppError && err.code === 'NOT_FOUND',
   );
+});
+
+test('listProducts supports sort/dir whitelist and falls back to id', () => {
+  const db = openDb();
+  newProduct(db, { name: 'B品', spec: '1' });
+  newProduct(db, { name: 'A品', spec: '2' });
+  newProduct(db, { name: 'C品', spec: '3' });
+  db.prepare("update products set stock_qty = 30 where name = 'A品'").run();
+  db.prepare("update products set stock_qty = 10 where name = 'B品'").run();
+  db.prepare("update products set stock_qty = 20 where name = 'C品'").run();
+
+  assert.deepEqual(listProducts(db, { sort: 'name', dir: 'asc' }).map((r) => r.name), ['A品', 'B品', 'C品']);
+  assert.deepEqual(listProducts(db, { sort: 'stock_qty', dir: 'desc' }).map((r) => r.stock_qty), [30, 20, 10]);
+  // unknown sort falls back to default
+  assert.deepEqual(listProducts(db, { sort: 'name;drop', dir: 'desc' }).map((r) => r.name), ['B品', 'A品', 'C品']);
 });

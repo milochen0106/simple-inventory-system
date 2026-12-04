@@ -3,6 +3,25 @@
 import { api } from '../lib/api.mjs';
 import { el, money, mount } from '../lib/dom.mjs';
 
+/** 建立商品列表 API 查詢字串（純函式）。 */
+export function buildProductListQuery({
+  q = '',
+  material = '',
+  low = false,
+  includeInactive = false,
+  sort = '',
+  dir = '',
+} = {}) {
+  const qs = new URLSearchParams();
+  if (q) qs.set('q', q);
+  if (material) qs.set('material', material);
+  if (low) qs.set('low', 'true');
+  if (includeInactive) qs.set('includeInactive', 'true');
+  if (sort) qs.set('sort', sort);
+  if (dir) qs.set('dir', dir);
+  return qs.toString();
+}
+
 /** 將 API 回傳的商品清單轉成表格列資料（純函式）。 */
 export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } = {}) {
   const rows = products.map((p) => {
@@ -15,6 +34,7 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
       material: p.material ?? '',
       stock_qty: stock,
       stockText: stock.toString(),
+      avg_cost_twd: Number(p.avg_cost_twd ?? 0),
       safety_stock: safety,
       isLow: stock < safety,
       recent_purchase_price: p.recent_purchase_price ?? null,
@@ -24,17 +44,19 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
     };
   });
 
-  rows.sort((a, b) => {
-    const av = a[sortBy];
-    const bv = b[sortBy];
-    let cmp = 0;
-    if (typeof av === 'number' && typeof bv === 'number') {
-      cmp = av - bv;
-    } else {
-      cmp = String(av ?? '').localeCompare(String(bv ?? ''));
-    }
-    return sortDir === 'desc' ? -cmp : cmp;
-  });
+  if (sortBy) {
+    rows.sort((a, b) => {
+      const av = a[sortBy];
+      const bv = b[sortBy];
+      let cmp = 0;
+      if (typeof av === 'number' && typeof bv === 'number') {
+        cmp = av - bv;
+      } else {
+        cmp = String(av ?? '').localeCompare(String(bv ?? ''));
+      }
+      return sortDir === 'desc' ? -cmp : cmp;
+    });
+  }
 
   return rows;
 }
@@ -45,10 +67,18 @@ export async function renderProducts(element, params) {
     type: 'search',
     class: 'search-input',
     placeholder: '搜尋品名、規格或材質…',
+    style: { width: '220px' },
   });
   const materialSelect = el('select', { style: { minWidth: '140px' } });
   const lowCheckbox = el('input', { type: 'checkbox', id: 'low-stock-filter' });
   const inactiveCheckbox = el('input', { type: 'checkbox', id: 'inactive-filter' });
+  const sortSelect = el('select', { style: { minWidth: '160px' } },
+    el('option', { value: 'name:asc' }, '品名 A→Z'),
+    el('option', { value: 'stock_qty:asc' }, '庫存 低→高'),
+    el('option', { value: 'stock_qty:desc' }, '庫存 高→低'),
+    el('option', { value: 'updated_at:desc' }, '最近異動 新→舊'),
+    el('option', { value: 'updated_at:asc' }, '最近異動 舊→新'),
+  );
 
   materialSelect.appendChild(el('option', { value: '' }, '全部材質'));
   for (const m of ['NBR', 'FKM', 'Silicone', 'EPDM', 'PU']) {
@@ -63,6 +93,10 @@ export async function renderProducts(element, params) {
     el('div', { class: 'toolbar-group' },
       el('label', { class: 'toolbar-label' }, '材質'),
       materialSelect,
+    ),
+    el('div', { class: 'toolbar-group' },
+      el('label', { class: 'toolbar-label' }, '排序'),
+      sortSelect,
     ),
     el('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', color: 'var(--ink-soft)' } },
       lowCheckbox, '只看低於安全庫存',
@@ -79,20 +113,27 @@ export async function renderProducts(element, params) {
   searchInput.id = 'product-search';
 
   const tableWrap = el('div', { id: 'products-table-wrap' });
-
   element.replaceChildren(toolbar, tableWrap);
 
   let products = [];
-  let materials = new Set();
+  const materials = new Set();
 
   async function load() {
+    tableWrap.replaceChildren(el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')));
     try {
-      const qs = inactiveCheckbox.checked ? '?includeInactive=true' : '';
-      products = await api.get(`/api/products${qs}`);
+      const [sort, dir] = sortSelect.value.split(':');
+      const q = buildProductListQuery({
+        q: searchInput.value.trim(),
+        material: materialSelect.value,
+        low: lowCheckbox.checked,
+        includeInactive: inactiveCheckbox.checked,
+        sort,
+        dir,
+      });
+      products = await api.get(`/api/products${q ? `?${q}` : ''}`);
       for (const p of products) {
         if (p.material) materials.add(p.material);
       }
-      // 補充自訂材質選項
       for (const m of materials) {
         if (!Array.from(materialSelect.options).some((o) => o.value === m)) {
           materialSelect.appendChild(el('option', { value: m }, m));
@@ -110,19 +151,7 @@ export async function renderProducts(element, params) {
   }
 
   function renderTable() {
-    let filtered = products.filter((p) => {
-      const q = searchInput.value.toLowerCase();
-      const matchQ = !q ||
-        String(p.name ?? '').toLowerCase().includes(q) ||
-        String(p.spec ?? '').toLowerCase().includes(q) ||
-        String(p.material ?? '').toLowerCase().includes(q);
-      const matchM = !materialSelect.value || p.material === materialSelect.value;
-      const matchLow = !lowCheckbox.checked || Number(p.stock_qty ?? 0) < Number(p.safety_stock ?? 0);
-      return matchQ && matchM && matchLow;
-    });
-
-    const rows = buildProductRows(filtered, { sortBy: 'name', sortDir: 'asc' });
-
+    const rows = buildProductRows(products, { sortBy: null, sortDir: 'asc' });
     if (rows.length === 0) {
       tableWrap.replaceChildren(
         el('div', { class: 'empty-state' },
@@ -139,10 +168,10 @@ export async function renderProducts(element, params) {
         el('th', {}, '規格'),
         el('th', {}, '材質'),
         el('th', { class: 'numeric' }, '庫存'),
+        el('th', { class: 'numeric' }, '平均成本 (TWD)'),
         el('th', { class: 'numeric' }, '安全庫存'),
         el('th', { class: 'numeric' }, '最近進價 (CNY)'),
         el('th', { class: 'numeric' }, '最近售價 (TWD)'),
-        el('th', {}, '備註'),
         el('th', {}, '操作'),
       )
     );
@@ -151,16 +180,15 @@ export async function renderProducts(element, params) {
       const isActiveBtn = row.is_active
         ? el('button', { class: 'btn btn-danger btn-sm', onclick: () => toggleActive(row.id, false) }, '停用')
         : el('button', { class: 'btn btn-primary btn-sm', onclick: () => toggleActive(row.id, true) }, '啟用');
-
       return el('tr', { class: row.isLow ? 'row-low' : '' },
         el('td', { style: { fontWeight: '600' } }, row.name),
-        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec),
+        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec || '—'),
         el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
         el('td', { class: 'numeric', style: row.isLow ? { color: 'var(--danger)', fontWeight: '700' } : {} }, row.stockText),
+        el('td', { class: 'numeric' }, money(row.avg_cost_twd ?? 0)),
         el('td', { class: 'numeric' }, row.safety_stock.toString()),
         el('td', { class: 'numeric' }, row.recent_purchase_price != null ? money(row.recent_purchase_price) : '—'),
         el('td', { class: 'numeric' }, row.recent_sale_price != null ? money(row.recent_sale_price) : '—'),
-        el('td', { style: { color: 'var(--muted)', fontSize: '13px', maxWidth: '160px' } }, row.note),
         el('td', {},
           el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
             el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/products/${row.id}`; } }, '詳情'),
@@ -234,9 +262,14 @@ export async function renderProducts(element, params) {
     nameInput.focus();
   }
 
-  searchInput.addEventListener('input', renderTable);
-  materialSelect.addEventListener('change', renderTable);
-  lowCheckbox.addEventListener('change', renderTable);
+  let searchTimer = null;
+  searchInput.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(load, 150);
+  });
+  materialSelect.addEventListener('change', load);
+  sortSelect.addEventListener('change', load);
+  lowCheckbox.addEventListener('change', load);
   inactiveCheckbox.addEventListener('change', load);
 
   await load();
@@ -278,25 +311,14 @@ export async function renderProductDetail(element, params) {
             detailItem('計價單位', product.price_unit),
             detailItem('安全庫存', String(product.safety_stock ?? 0), true),
             detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
+            detailItem('移動平均成本 (TWD)', money(product.avg_cost_twd ?? 0), true),
           )
         ),
       ),
 
-      sectionWithTable('批次庫存',
-        ['進貨日期', '進入數量', '剩餘數量', '單位成本 (TWD)', '匯率'],
-        (history.lots ?? []).map((lot) => [
-          lot.received_date,
-          { text: String(lot.qty_in), numeric: true },
-          { text: String(lot.qty_remaining), numeric: true },
-          { text: money(lot.unit_cost_twd), numeric: true },
-          { text: lot.exchange_rate?.toFixed(2) ?? '—', numeric: true },
-        ]),
-        '尚無批次庫存。'
-      ),
-
       sectionWithTable('歷史進價',
         ['日期', '供應商', '數量', '單價 (CNY)', '匯率'],
-        (history.purchases ?? []).map((p) => [
+        [...(history.purchases ?? [])].reverse().map((p) => [
           p.date,
           p.supplier_name,
           { text: `${p.qty} (${p.price_unit})`, numeric: true },
@@ -308,7 +330,7 @@ export async function renderProductDetail(element, params) {
 
       sectionWithTable('歷史售價',
         ['日期', '客戶', '數量', '單價 (TWD)', '毛利'],
-        (history.sales ?? []).map((s) => [
+        [...(history.sales ?? [])].reverse().map((s) => [
           s.date,
           s.customer_name,
           { text: `${s.qty} (${s.price_unit})`, numeric: true },
