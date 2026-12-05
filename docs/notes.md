@@ -2,11 +2,17 @@
 
 ## Current State（2026-12-06）
 
-- 版本：**v1.5.3**（本地更新；尚未提交／推送）
-- 系統可正常啟動：`啟動.bat` → http://127.0.0.1:3847/
-- 測試：`node --test test/` 161/161 pass
-- 進貨單匯率變更會重新計算明細列 `≈ TWD`；瀏覽器自動化服務目前不可用，畫面操作驗證未完成
-- 工作區保留先前 session 的未提交功能變更，尚未整理提交
+- 版本：**v1.5.4**（本機修正，尚未提交／推送）
+- 已用 bundled Node 實際啟動 `server.mjs`，由於 3847–3849 已被占用，服務在 3850 正常啟動；首頁與 `/api/products` 回 HTTP 200。
+- v2→v3 遷移修正；`runtime\node.exe --test test/db.test.mjs` 7/7 pass
+- 原資料庫已成功遷移至 schema v3；integrity_check = ok、foreign_key_check = 0，原有資料筆數保留。瀏覽器控制主機目前不可用，尚未完成畫面/console 檢查。
+- 資料庫備份位於 `backups/inventory-pre-fk-fix-20261206-0048.db`
+
+## 本次修正（v1.5.4）
+
+- 舊版 v2 資料庫遷移 v3 重建商品表時，SQLite 因進貨／銷貨明細外鍵引用商品而拒絕刪表。
+- 遷移交易內暫時關閉外鍵檢查，在提交前執行 `PRAGMA foreign_key_check`，確保資料關聯完整；資料不符合時回滾。
+- 新增包含既有採購與銷售明細的遷移回歸測試。
 
 ## 本次完成（v1.5.3 進貨模式欄位顯示）
 
