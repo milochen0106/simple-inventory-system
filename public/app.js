@@ -70,7 +70,7 @@ function buildNav() {
     el('div', { class: 'nav-section-label' }, '功能選單'),
     el('ul', { class: 'nav-list' }, ...items),
     el('div', { class: 'nav-footer' },
-      el('span', { class: 'nav-footer-ver' }, 'v1.5.4 離線版'),
+      el('span', { class: 'nav-footer-ver' }, 'v1.5.5 離線版'),
       el('span', {}, '零依賴 · 本機資料'),
     ),
   );
