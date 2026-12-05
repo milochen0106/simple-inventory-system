@@ -326,7 +326,6 @@ async function renderPartyForm(kind, element, party) {
     element.replaceChildren(
       el('div', { class: 'section-header', style: { marginBottom: '20px' } },
         el('h2', { class: 'section-title' }, `新增${partyLabel}`),
-        el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = `#/${kind}s`; } }, '← 返回列表'),
       ),
       form,
     );
@@ -361,7 +360,6 @@ async function renderPartyDetail(kind, element, id) {
             el('h2', { class: 'section-title', style: { margin: 0 } }, party.name),
             el('span', { class: 'badge badge-muted' }, partyLabel),
           ),
-          el('button', { class: 'btn btn-ghost', onclick: () => { location.hash = `#/${kind}s`; } }, '← 返回列表'),
         ),
         el('div', { class: 'info-bar' },
           el('div', { class: 'info-bar-item' },

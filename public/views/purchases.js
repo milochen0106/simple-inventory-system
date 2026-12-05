@@ -318,11 +318,10 @@ export async function renderPurchaseForm(element, params) {
   const _now = new Date();
   const today = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
 
-  const { container: supplierContainer, select: supplierSelect } = createSearchableSelect(
-    '全部供應商',
-    ...suppliers.map((s) => el('option', { value: s.id }, s.name))
+  const supplierSelect = el('select', { required: true, 'aria-label': '選擇供應商' },
+    el('option', { value: '' }, '請選擇供應商'),
+    ...suppliers.map((s) => el('option', { value: s.id }, s.name)),
   );
-  supplierContainer.style.width = '100%';
   const dateInput = el('input', { type: 'date', value: isNew ? today : '', style: { width: '160px' } });
 
   // 海外進口 / 本土進貨 模式切換
@@ -714,7 +713,10 @@ export async function renderPurchaseForm(element, params) {
   currencySelect.addEventListener('change', () => {
     itemsRows.forEach((r) => {
       if (r.priceInput) {
-        r.priceInput.placeholder = currencySelect.value === 'TWD' ? '單價 (TWD)' : '單價 (CNY)';
+        const isTwd = currencySelect.value === 'TWD';
+        const converted = isTwd ? r.unit_price_twd : r.unit_price_cny;
+        if (converted !== undefined && converted !== '') r.priceInput.value = converted;
+        r.priceInput.placeholder = isTwd ? '單價 (TWD)' : '單價 (CNY)';
       }
       r.updateAmount?.();
     });
@@ -806,7 +808,6 @@ export async function renderPurchaseForm(element, params) {
       el('h2', { class: 'section-title', style: { margin: 0 } }, isNew ? '新增進貨單' : '編輯進貨單'),
       el('span', { class: 'badge badge-purchase' }, '進貨'),
     ),
-    el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/purchases'; } }, '← 返回列表'),
 
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '交易對象'),

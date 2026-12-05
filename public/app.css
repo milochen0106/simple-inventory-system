@@ -1244,6 +1244,19 @@ button[hidden], [hidden] { display: none !important; }
   .form-grid { grid-template-columns: 1fr; }
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101820; --bg-deep: #17232e; --surface: #1c2a36; --surface-alt: #223341;
+  --ink: #edf3f8; --ink-soft: #c7d4df; --muted: #a5b5c3; --muted-light: #8fa1b0;
+  --border: #3b4b58; --border-strong: #637583; --primary: #72b7ff; --primary-hover: #9acbff;
+  --primary-soft: #203e59; --primary-muted: #315a7a; --nav-bg: #111c25; --nav-bg-deep: #0c141b;
+  --nav-text: #dbe6ee; --nav-muted: #a5b5c3; --nav-active: #23415a;
+}
+:root[data-theme="dark"] body { background: var(--bg); color: var(--ink); }
+:root[data-theme="dark"] input, :root[data-theme="dark"] select, :root[data-theme="dark"] textarea { background: var(--surface); color: var(--ink); border-color: var(--border); }
+:root[data-theme="dark"] table th { background: var(--surface-alt); color: var(--ink-soft); }
+.theme-toggle { margin-top: 8px; padding: 7px 10px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); cursor: pointer; border-radius: 2px; }
+
 /* ========== 工具類 ========== */
 .text-right { text-align: right; }
 .text-muted { color: var(--muted); }
