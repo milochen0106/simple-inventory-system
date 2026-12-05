@@ -37,7 +37,7 @@ test('dashboard uses the 26-25 accounting period, not the calendar month', () =>
 
   // 需要庫存才能銷貨：先進一筆批次。
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-20', qty: 1000, unitPriceCny: 12000, overhead: 0,
+    date: '2026-10-15', qty: 1000, unitPriceCny: 12000, overhead: 0,
   });
 
   // 11/28 屬於 12/03 的期（11/26~12/25）；10/20 屬於上一期（10/26~11/25）。

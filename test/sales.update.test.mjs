@@ -103,6 +103,28 @@ function count(db, table) {
   return Number(db.prepare(`select count(*) as c from ${table}`).get().c);
 }
 
+test('sale edits and deletion replay stock after later purchases', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  receiveLot(db, supplierId, productId, {
+    date: '2026-12-01', qty: 10, unitPriceCny: 10000,
+  });
+  const sale = createSale(db, salePayload(customerId, [line(productId, 2)], { date: '2026-12-02' }));
+  receiveLot(db, supplierId, productId, {
+    date: '2026-12-03', qty: 10, unitPriceCny: 20000,
+  });
+
+  updateSale(db, sale.id, { items: [line(productId, 3)] });
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 17, avg_cost_twd: 691 },
+  );
+  deleteSale(db, sale.id);
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 20, avg_cost_twd: 653 },
+  );
+});
+
 function captureError(fn) {
   try {
     fn();
@@ -216,7 +238,7 @@ test('edit blocked when new qty exceeds available stock including restored qty; 
   assert.equal(count(db, 'sale_items'), 1);
 });
 
-test('cost snapshot uses avg at reapply time', () => {
+test('editing an earlier purchase recomputes an existing sale cost', () => {
   const {
     db, supplierId, customerId, productId,
   } = setup();
@@ -225,21 +247,26 @@ test('cost snapshot uses avg at reapply time', () => {
   const created = createSale(db, salePayload(customerId, [line(productId, 100)]));
   assert.equal(getSale(db, created.id).header.cost_twd, 62800);
 
-  // Simulate avg cost change (e.g. later purchase adjusted avg). Sales don't change avg,
-  // but reapply should snapshot current avg at edit time.
-  db.prepare('update products set avg_cost_twd = 700, updated_at = ? where id = ?')
-    .run(new Date().toISOString(), productId);
-
-  updateSale(db, created.id, {
-    items: [line(productId, 100)],
+  createPurchase(db, {
+    supplier_id: supplierId,
+    date: '2026-12-04',
+    exchange_rate: 1,
+    tax_rate: 0,
+    tax_in_cost: 0,
+    customs_duty_twd: 0,
+    freight_twd: 0,
+    items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_cny: 100 }],
   });
+  updateSale(db, created.id, { items: [line(productId, 100)] });
 
   const after = getSale(db, created.id);
-  assert.equal(after.header.cost_twd, 70000); // roundHalfUp(100*700)
-  assert.equal(after.items[0].cost_twd, 70000);
+  assert.equal(after.header.cost_twd, 62800);
+  assert.equal(after.items[0].cost_twd, 62800);
+  updateSale(db, created.id, { date: '2026-12-05' });
+  assert.equal(getSale(db, created.id).header.cost_twd, 56900);
   const product = getProduct(db, productId);
-  assert.equal(product.stock_qty, 700); // 800 - 100
-  assert.equal(product.avg_cost_twd, 700);
+  assert.equal(product.stock_qty, 800);
+  assert.equal(product.avg_cost_twd, 569);
 });
 
 test('a header-only edit leaves stock and cost snapshots untouched', () => {

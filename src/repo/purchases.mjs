@@ -12,11 +12,12 @@
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
-  apportion, fmtQty, lineAmount, roundHalfUp, taxOf,
+  apportion, lineAmount, roundHalfUp, taxOf,
 } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
+import { rebuildInventory } from './inventory.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
@@ -206,22 +207,13 @@ function computeTotals(items, {
   };
 }
 
-const QTY_EPSILON = 1e-9;
-
-/** 逐列寫入 purchase_items，並以移動平均法更新商品庫存/平均成本。 */
+/** 逐列寫入 purchase_items；商品庫存/成本由 rebuildInventory 統一重算。 */
 function insertItemsAndApplyStock(db, purchaseId, items, shares, exchangeRate) {
   const insertItem = db.prepare(
     `insert into purchase_items
        (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd, note)
      values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  const getStock = db.prepare(
-    'select stock_qty, avg_cost_twd from products where id = ?',
-  );
-  const updateStock = db.prepare(
-    'update products set stock_qty = ?, avg_cost_twd = ?, updated_at = ? where id = ?',
-  );
-
   items.forEach((item, index) => {
     const landedUnitCost = roundHalfUp(
       (item.amount_cny * exchangeRate + shares[index]) / item.qty,
@@ -238,17 +230,6 @@ function insertItemsAndApplyStock(db, purchaseId, items, shares, exchangeRate) {
       item.note,
     );
 
-    const current = getStock.get(item.product_id);
-    const oldQty = Number(current.stock_qty);
-    const oldAvg = Number(current.avg_cost_twd);
-    const inQty = item.qty;
-    const inCost = landedUnitCost;
-    const newQty = oldQty + inQty;
-    const newAvg = newQty <= QTY_EPSILON
-      ? 0
-      : roundHalfUp((oldQty * oldAvg + inQty * inCost) / newQty);
-
-    updateStock.run(newQty, newAvg, nowIso(), item.product_id);
   });
 }
 
@@ -318,6 +299,7 @@ export function createPurchase(db, payload = {}) {
 
     const id = Number(result.lastInsertRowid);
     insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
+    rebuildInventory(db, items.map((item) => item.product_id));
 
     return { id, doc_no: docNo };
   });
@@ -364,142 +346,11 @@ function purchaseCostShape({
 }
 
 /**
- * 斷言進貨單可做成本回沖（刪除或成本影響編輯）。
- *
- * 逐受影響商品檢查：current_stock_qty + QTY_EPSILON < qty_to_reverse 時
- * 代表庫存已被銷出不足以回沖，拋 CONFLICT；不做部分寫入。
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {number} id
- */
-export function assertPurchaseMutable(db, id) {
-  const header = db.prepare('select id from purchases where id = ?').get(id);
-  if (!header) {
-    throw new AppError(`找不到進貨單（id：${id}）`, 'NOT_FOUND', { id });
-  }
-
-  const items = db.prepare(
-    `select pi.product_id, pi.qty, p.name as product_name, p.stock_qty
-       from purchase_items pi
-       join products p on p.id = pi.product_id
-      where pi.purchase_id = ?
-      order by pi.id`,
-  ).all(id);
-
-  const neededByProduct = new Map();
-  for (const item of items) {
-    const prev = neededByProduct.get(item.product_id);
-    const qty = Number(item.qty);
-    if (prev) prev.qty += qty;
-    else {
-      neededByProduct.set(item.product_id, {
-        name: item.product_name,
-        qty,
-        stock_qty: Number(item.stock_qty),
-      });
-    }
-  }
-
-  for (const [productId, info] of neededByProduct) {
-    if (info.stock_qty + QTY_EPSILON < info.qty) {
-      throw new AppError(
-        `商品「${info.name}」目前庫存不足以回沖此進貨單（需 ${fmtQty(info.qty)} 個，目前 ${fmtQty(info.stock_qty)} 個），請先處理相關銷貨單`,
-        'CONFLICT',
-        {
-          id,
-          product_id: productId,
-          required_qty: info.qty,
-          stock_qty: info.stock_qty,
-        },
-      );
-    }
-  }
-}
-
-/**
- * 依原始明細反向順序回沖進貨對商品庫存/平均成本的影響。
- *
- * remain_qty = current_qty - in_qty
- * remain_qty <= QTY_EPSILON => stock 0, avg 0
- * else remain_avg = roundHalfUp((current_qty*current_avg - in_qty*in_cost) / remain_qty)
- *
- * remain_avg < -QTY_EPSILON 或非有限數 => CONFLICT 回滾；|remain_avg| 的極小浮點誤差視為 0。
- */
-function reversePurchaseStock(db, purchaseId) {
-  const items = db.prepare(
-    `select pi.product_id, pi.qty, pi.landed_unit_cost_twd
-       from purchase_items pi
-      where pi.purchase_id = ?
-      order by pi.id`,
-  ).all(purchaseId);
-
-  const getStock = db.prepare(
-    'select stock_qty, avg_cost_twd from products where id = ?',
-  );
-  const updateStock = db.prepare(
-    'update products set stock_qty = ?, avg_cost_twd = ?, updated_at = ? where id = ?',
-  );
-  const getProductName = db.prepare('select name from products where id = ?');
-
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    const current = getStock.get(item.product_id);
-    const currentQty = Number(current.stock_qty);
-    const currentAvg = Number(current.avg_cost_twd);
-    const inQty = Number(item.qty);
-    const inCost = Number(item.landed_unit_cost_twd);
-
-    if (currentQty + QTY_EPSILON < inQty) {
-      const product = getProductName.get(item.product_id);
-      throw new AppError(
-        `商品「${product.name}」目前庫存不足以回沖此進貨單（需 ${fmtQty(inQty)} 個，目前 ${fmtQty(currentQty)} 個），請先處理相關銷貨單`,
-        'CONFLICT',
-        {
-          purchase_id: purchaseId,
-          product_id: item.product_id,
-          required_qty: inQty,
-          stock_qty: currentQty,
-        },
-      );
-    }
-
-    const remainQty = currentQty - inQty;
-    let finalQty = remainQty;
-    let remainAvg = 0;
-    if (remainQty <= QTY_EPSILON) {
-      finalQty = 0;
-      remainAvg = 0;
-    } else {
-      const rawRemainAvg = (currentQty * currentAvg - inQty * inCost) / remainQty;
-      // 浮點運算可能在理論為 0 時產生極小負值；容忍 QTY_EPSILON 內的誤差。
-      if (!Number.isFinite(rawRemainAvg) || rawRemainAvg < -QTY_EPSILON) {
-        const product = getProductName.get(item.product_id);
-        throw new AppError(
-          `回沖商品「${product.name}」的移動平均成本異常，已回滾此操作`,
-          'CONFLICT',
-          {
-            purchase_id: purchaseId,
-            product_id: item.product_id,
-            remain_qty: remainQty,
-            remain_avg: rawRemainAvg,
-          },
-        );
-      }
-      const safeRemainAvg = rawRemainAvg < 0 ? 0 : rawRemainAvg;
-      remainAvg = roundHalfUp(safeRemainAvg);
-    }
-
-    updateStock.run(finalQty, remainAvg, nowIso(), item.product_id);
-  }
-}
-
-/**
  * 編輯進貨單（部分更新：未提供的欄位沿用原值）。
  *
  * note / paid / paid_at / supplier_id / date 等非成本欄位可直接更新；
- * 成本影響欄位（items、exchange_rate、tax_rate、tax_in_cost、
- * customs_duty_twd、freight_twd）變動時，需先確認每個受影響商品庫存足以回沖，
- * 再反向回沖舊明細、重建新明細並套用移動平均。
+ * 成本影響欄位變動時，重建明細並按有效日期重播受影響商品；
+ * 若重播會造成歷史銷貨負庫存或改動鎖定期間成本，整筆交易回滾。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -570,10 +421,11 @@ export function updatePurchase(db, id, payload = {}) {
       items: current.items,
     });
     const costChanged = nextCostShape !== currentCostShape;
-
-    if (costChanged) {
-      assertPurchaseMutable(db, id);
-    }
+    const dateChanged = date !== header.date;
+    const inventoryProductIds = [
+      ...current.items.map((item) => item.product_id),
+      ...items.map((item) => item.product_id),
+    ];
 
     const totals = computeTotals(items, {
       exchange_rate: exchangeRate,
@@ -619,8 +471,7 @@ export function updatePurchase(db, id, payload = {}) {
     );
 
     if (costChanged) {
-      // 成本影響：先回沖舊明細對移動平均庫存的影響，再重建明細並套用新成本。
-      reversePurchaseStock(db, id);
+      // 成本影響：替換明細後按有效日期重算受影響商品的庫存與銷貨成本快照。
       db.prepare('delete from purchase_items where purchase_id = ?').run(id);
       insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
     } else if (items.length === current.items.length) {
@@ -634,14 +485,16 @@ export function updatePurchase(db, id, payload = {}) {
         }
       }
     }
+
+    if (costChanged || dateChanged) rebuildInventory(db, inventoryProductIds);
   });
 }
 
 /**
- * 刪除進貨單。庫存不足以回沖時拒絕（成本已反映在後續銷貨，不能直接消失）。
+ * 刪除進貨單，然後按有效日期重算受影響商品庫存與銷貨成本快照。
  *
- * 刪除前先回沖移動平均庫存，再把整份單據（單頭 + 明細）寫進 audit_log，
- * 最後刪 purchases，由 CASCADE 帶走 purchase_items。
+ * 把整份單據（單頭 + 明細）寫進 audit_log，刪除進貨單後重播受影響商品；
+ * 若歷史銷貨因此失去庫存或需要改動鎖定期間成本，整筆交易回滾。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -653,8 +506,7 @@ export function deletePurchase(db, id) {
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'supplier', before.header.supplier_id, before.header.date);
 
-    assertPurchaseMutable(db, id);
-    reversePurchaseStock(db, id);
+    const productIds = before.items.map((item) => item.product_id);
 
     writeAudit(db, {
       action: 'delete',
@@ -665,6 +517,7 @@ export function deletePurchase(db, id) {
     });
 
     db.prepare('delete from purchases where id = ?').run(id);
+    rebuildInventory(db, productIds);
   });
 }
 
