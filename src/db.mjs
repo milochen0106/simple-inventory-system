@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -68,8 +68,8 @@ export function migrate(db) {
     );
   }
 
-  // v1 資料庫沒有自動遷移路徑（只有 v2→v3 有遷移），必須手動重建。
-  if (current > 0 && current < SCHEMA_VERSION && current !== SCHEMA_VERSION - 1) {
+  // v1 資料庫沒有自動遷移路徑；v2→v3→v4 有連續遷移路徑。
+  if (current > 0 && current < 2) {
     throw new AppError(
       `資料庫結構版本（${current}）與本程式版本（${SCHEMA_VERSION}）不相容，且無自動遷移路徑。請備份後刪除舊資料庫檔案重新建立。`,
       'CONFLICT',
@@ -100,6 +100,8 @@ export function migrate(db) {
         }
       }
 
+      if (current < 4) migrateV4(db);
+
       if (current < SCHEMA_VERSION) {
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
@@ -107,6 +109,44 @@ export function migrate(db) {
   } finally {
     if (rebuildingSetUnit) db.exec('PRAGMA foreign_keys = ON');
   }
+}
+
+function hasColumn(db, table, column) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+}
+
+/** v4: immutable statement snapshots, CSV source idempotency, and stock adjustments. */
+function migrateV4(db) {
+  if (!hasColumn(db, 'purchases', 'source_doc_no')) {
+    db.exec('ALTER TABLE purchases ADD COLUMN source_doc_no TEXT');
+  }
+  if (!hasColumn(db, 'sales', 'source_doc_no')) {
+    db.exec('ALTER TABLE sales ADD COLUMN source_doc_no TEXT');
+  }
+  if (!hasColumn(db, 'statements', 'snapshot_json')) {
+    db.exec('ALTER TABLE statements ADD COLUMN snapshot_json TEXT');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS inventory_adjustments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      doc_no TEXT NOT NULL UNIQUE,
+      product_id INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      date TEXT NOT NULL,
+      qty_delta REAL NOT NULL CHECK (qty_delta != 0),
+      unit_cost_twd INTEGER CHECK (unit_cost_twd >= 0),
+      reason TEXT NOT NULL CHECK (reason IN ('opening', 'count', 'correction', 'damage', 'loss', 'other')),
+      note TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      CHECK ((qty_delta > 0 AND unit_cost_twd IS NOT NULL) OR (qty_delta < 0 AND unit_cost_twd IS NULL))
+    );
+    CREATE INDEX IF NOT EXISTS idx_inventory_adjustments_product_date
+      ON inventory_adjustments (product_id, date, created_at, id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_purchases_source_doc_no
+      ON purchases (source_doc_no) WHERE source_doc_no IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_source_doc_no
+      ON sales (source_doc_no) WHERE source_doc_no IS NOT NULL;
+  `);
 }
 
 /** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */
@@ -248,20 +288,20 @@ function parseDate(date) {
  * 再由 tx() 包住，確保併發下不會拿到重複序號。
  *
  * @param {DatabaseSync} db
- * @param {'purchase'|'sale'} kind
+ * @param {'purchase'|'sale'|'adjustment'} kind
  * @param {string} date YYYY-MM-DD
  * @returns {string}
  */
 export function nextDocNo(db, kind, date) {
-  if (kind !== 'purchase' && kind !== 'sale') {
+  if (!['purchase', 'sale', 'adjustment'].includes(kind)) {
     throw new AppError(
-      `未知的單據類型「${kind}」，只接受 purchase（進貨）或 sale（銷貨）。`,
+      `未知的單據類型「${kind}」，請使用 purchase、sale 或 adjustment。`,
       'BAD_REQUEST',
       { kind },
     );
   }
 
-  const prefix = kind === 'purchase' ? 'P' : 'S';
+  const prefix = kind === 'purchase' ? 'P' : kind === 'sale' ? 'S' : 'A';
   const { iso, ymd } = parseDate(date);
 
   const lastNo = tx(db, () => {

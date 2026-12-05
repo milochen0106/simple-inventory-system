@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
-import { createProduct } from '../src/repo/products.mjs';
-import { createParty } from '../src/repo/parties.mjs';
+import { createProduct, updateProduct } from '../src/repo/products.mjs';
+import { createParty, updateParty } from '../src/repo/parties.mjs';
 import { createPurchase } from '../src/repo/purchases.mjs';
 import { createSale } from '../src/repo/sales.mjs';
 import {
@@ -332,4 +332,34 @@ test('preview rows are ordered newest first for screen while totals are unaffect
   assert.equal(totals.net, 30000);
   assert.equal(totals.gross, 30000);
   assert.equal(totals.balance, 30000);
+});
+
+test('issued statement preserves its full display snapshot until voided and reissued', () => {
+  const { db, customerId, productId } = setup();
+  twoLots(db, customerId, productId);
+  createSale(db, {
+    customer_id: customerId, date: '2026-12-02', tax_rate: 0,
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 2000 }],
+  });
+  const statementId = createStatement(db, {
+    type: 'customer', party_id: customerId,
+    period_start: '2026-12-01', period_end: '2026-12-25', label: '2026-12 月結',
+  });
+  setStatementStatus(db, statementId, 'issued');
+  const issued = getStatement(db, statementId);
+  assert.equal(issued.header.party.name, '台中客戶');
+  assert.equal(issued.rows[0].label, 'UN 27*35*5（PU）');
+  assert.equal(typeof db.prepare('select snapshot_json from statements where id=?').get(statementId).snapshot_json, 'string');
+
+  updateProduct(db, productId, { name: '改名商品' });
+  updateParty(db, 'customer', customerId, { name: '改名客戶' });
+  const stillIssued = getStatement(db, statementId);
+  assert.equal(stillIssued.header.party.name, '台中客戶');
+  assert.equal(stillIssued.rows[0].label, 'UN 27*35*5（PU）');
+
+  setStatementStatus(db, statementId, 'draft');
+  assert.equal(getStatement(db, statementId).header.party.name, '改名客戶');
+  setStatementStatus(db, statementId, 'issued');
+  assert.equal(getStatement(db, statementId).header.party.name, '改名客戶');
+  assert.equal(getStatement(db, statementId).rows[0].label, '改名商品（PU）');
 });

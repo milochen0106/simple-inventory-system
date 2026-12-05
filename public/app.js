@@ -5,6 +5,7 @@ import { el, parseHash, money, mount } from './lib/dom.mjs';
 const VIEWS = {
   dashboard: () => import('./views/dashboard.js'),
   products: () => import('./views/products.js'),
+  'inventory-adjustments': () => import('./views/inventory-adjustments.js'),
   purchases: () => import('./views/purchases.js'),
   sales: () => import('./views/sales.js'),
   suppliers: () => import('./views/suppliers.js'),
@@ -16,6 +17,7 @@ const VIEWS = {
 const NAV_ITEMS = [
   { hash: '#/dashboard', label: '總覽', icon: 'dashboard' },
   { hash: '#/products', label: '商品庫存', icon: 'box' },
+  { hash: '#/inventory-adjustments', label: '庫存調整', icon: 'adjust' },
   { hash: '#/purchases', label: '進貨紀錄', icon: 'in' },
   { hash: '#/sales', label: '銷貨紀錄', icon: 'out' },
   { hash: '#/suppliers', label: '供應商', icon: 'truck' },
@@ -28,6 +30,7 @@ const ICONS = {
   dashboard: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>',
   box: '<svg viewBox="0 0 24 24"><path d="M4 7.5 12 3l8 4.5-8 4.5L4 7.5Z"/><path d="M4 7.5V16.5L12 21l8-4.5V7.5"/><path d="M12 12v9"/></svg>',
   in: '<svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg>',
+  adjust: '<svg viewBox="0 0 24 24"><path d="M4 7h10M4 17h16M14 4v6M9 14v6"/><circle cx="14" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>',
   out: '<svg viewBox="0 0 24 24"><path d="M12 21V9"/><path d="m7 13 5-5 5 5"/><path d="M4 4h16"/></svg>',
   truck: '<svg viewBox="0 0 24 24"><path d="M3 7h11v8H3z"/><path d="M14 10h4l3 3v2h-7z"/><circle cx="7.5" cy="17.5" r="1.5"/><circle cx="17.5" cy="17.5" r="1.5"/></svg>',
   users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 19c0-3 2.7-5 6-5s6 2 6 5"/><path d="M16 11a2.5 2.5 0 1 0 0-5"/><path d="M17 14c1.7 0 4 .9 4 3"/></svg>',
@@ -70,8 +73,19 @@ function buildNav() {
     el('div', { class: 'nav-section-label' }, '功能選單'),
     el('ul', { class: 'nav-list' }, ...items),
     el('div', { class: 'nav-footer' },
-      el('span', { class: 'nav-footer-ver' }, 'v1.5.4 離線版'),
+      el('span', { class: 'nav-footer-ver' }, 'v1.6.2 離線版'),
       el('span', {}, '零依賴 · 本機資料'),
+      el('button', { class: 'theme-toggle', type: 'button', 'aria-label': '切換深色模式', onclick: () => {
+        const dark = document.documentElement.dataset.theme !== 'dark';
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        localStorage.setItem('inventory-theme', dark ? 'dark' : 'light');
+        const activeLink = document.querySelector('.nav-list a.active');
+        if (activeLink) {
+          activeLink.style.backgroundColor = dark ? '#203f59' : '';
+          activeLink.style.color = dark ? '#d7edff' : '';
+        }
+        document.querySelector('.theme-toggle').textContent = dark ? '☀️ 淺色模式' : '🌙 深色模式';
+      } }, localStorage.getItem('inventory-theme') === 'dark' ? '☀️ 淺色模式' : '🌙 深色模式'),
     ),
   );
 }
@@ -91,6 +105,7 @@ function buildMain() {
 }
 
 function renderApp() {
+  document.documentElement.dataset.theme = localStorage.getItem('inventory-theme') === 'dark' ? 'dark' : 'light';
   const app = document.getElementById('app');
   if (!app) return;
 
@@ -110,6 +125,10 @@ function renderApp() {
     if (link.getAttribute('href') === navHash) {
       link.classList.add('active');
       link.setAttribute('aria-current', 'page');
+      if (document.documentElement.dataset.theme === 'dark') {
+        link.style.backgroundColor = '#203f59';
+        link.style.color = '#d7edff';
+      }
     }
   }
 

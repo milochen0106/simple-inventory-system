@@ -352,6 +352,16 @@ export async function renderProductDetail(element, params) {
           ]),
           '尚無銷貨紀錄。'
         ),
+        sectionWithTable('期初與盤點調整',
+          ['日期', '單號', '原因', '數量變化', '單位成本', '備註'],
+          [...(history.adjustments ?? [])].reverse().map((a) => [
+            a.date, a.doc_no, a.reason,
+            { text: a.qty_delta > 0 ? `+${a.qty_delta}` : String(a.qty_delta), numeric: true },
+            a.unit_cost_twd == null ? '依當時平均成本' : twdMoney(a.unit_cost_twd),
+            a.note || '—',
+          ]),
+          '尚無庫存調整紀錄。'
+        ),
       ),
     );
   } catch (err) {

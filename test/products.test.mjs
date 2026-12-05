@@ -161,6 +161,20 @@ test('deleteProduct removes a product with no references', () => {
   );
 });
 
+test('product create, update, and delete audit full before/after values', () => {
+  const db = openDb();
+  const id = createProduct(db, { name: '稽核商品', spec: 'A-1' });
+  updateProduct(db, id, { note: '盤點後更正' });
+  deleteProduct(db, id);
+  const events = db.prepare("select action, before_json, after_json from audit_log where table_name='products' order by id").all();
+  assert.deepEqual(events.map((event) => event.action), ['create', 'update', 'delete']);
+  assert.equal(JSON.parse(events[0].after_json).name, '稽核商品');
+  assert.equal(JSON.parse(events[1].before_json).note, null);
+  assert.equal(JSON.parse(events[1].after_json).note, '盤點後更正');
+  assert.equal(JSON.parse(events[2].before_json).name, '稽核商品');
+  assert.equal(events[2].after_json, null);
+});
+
 test('listProducts supports sort/dir whitelist and falls back to id', () => {
   const db = openDb();
   newProduct(db, { name: 'B品', spec: '1' });

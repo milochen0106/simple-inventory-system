@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.5.4**
+**目前版本：v1.6.2**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -9,6 +9,11 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Products**: name, spec (e.g. `UN 27*35*5`), material (NBR/FKM/Silicone/EPDM/PU), note, stock + safety stock
 - **Purchases**: CNY pricing, manually entered exchange rate locked per purchase, customs duty + freight included in total cost, auto-increase stock, query historical prices by supplier/date
 - **Sales**: Auto-decrease stock with insufficient-stock warning, query historical sale prices by customer/date
+- **Inventory costing**: Moving average is replayed by effective document date; backdated edits recompute later sale costs, while locked statement periods are protected
+- **Opening stock & stocktakes**: Dated inventory adjustments replay with weighted-average costs and retain an audit trail
+- **Audit & statements**: Before/after audit history and immutable issued statement snapshots
+- **Backup recovery**: Validated SQLite restore, automatic pre-restore backup, and backup-first reset
+- **CSV workflows**: Preview and import/export masters and item-level purchase/sales documents with source-document deduplication
 - **Tax**: 5% default, auto-compute untaxed/tax/gross, reverse-derive untaxed from gross
 - **Monthly close**: 25th of each month (e.g. November = 10/26–11/25), auto-suggested, manually editable
 - **Suppliers**: prepaid (pay-on-order) or monthly; customers monthly
@@ -56,6 +61,7 @@ Then open `http://127.0.0.1:3847/`
 │   │   ├── purchases.mjs
 │   │   ├── sales.mjs     # moving-average COGS + stock deduction
 │   │   ├── statements.mjs # monthly statements + period locking
+│   │   ├── inventory-adjustments.mjs # opening stock and stocktake movements
 │   │   └── stats.mjs     # dashboard, product history, party ledger
 │   └── http/
 │       ├── router.mjs    # minimal HTTP router

@@ -89,6 +89,21 @@ function count(db, table) {
   return Number(db.prepare(`select count(*) as c from ${table}`).get().c);
 }
 
+test('sale dated between purchases uses the chronological average cost', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  receiveLot(db, supplierId, productId, {
+    date: '2026-10-18', qty: 100, unitPriceCny: 10000,
+  });
+  receiveLot(db, supplierId, productId, {
+    date: '2026-11-18', qty: 100, unitPriceCny: 20000,
+  });
+  const sale = createSale(db, payload(customerId, [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 800 },
+  ], { date: '2026-11-01' }));
+  assert.equal(getSale(db, sale.id).header.cost_twd, 4350);
+  assert.equal(availableStock(db, productId).total, 190);
+});
+
 function captureError(fn) {
   try {
     fn();

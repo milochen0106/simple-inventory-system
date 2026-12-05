@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
 import { createProduct, getProduct } from '../src/repo/products.mjs';
 import { createParty } from '../src/repo/parties.mjs';
+import { createSale } from '../src/repo/sales.mjs';
 import {
   createPurchase,
   getPurchase,
   updatePurchase,
   deletePurchase,
-  assertPurchaseMutable,
 } from '../src/repo/purchases.mjs';
+import { createStatement, setStatementStatus } from '../src/repo/statements.mjs';
 
 function setup() {
   const db = openDb();
@@ -97,8 +98,8 @@ test('delete purchase with unsold stock restores previous stock/avg', () => {
   assert.equal(before.items[0].qty, 10);
 });
 
-test('delete blocked when stock already sold below required qty', () => {
-  const { db, supplierId, productId } = setup();
+test('delete blocked when replay would leave a historical sale without stock', () => {
+  const { db, supplierId, customerId, productId } = setup();
   const created = createPurchase(
     db,
     basePayload(
@@ -107,9 +108,12 @@ test('delete blocked when stock already sold below required qty', () => {
       { exchange_rate: 1 },
     ),
   );
-
-  // Simulate sold 6 units: only 4 remain, cannot reverse 10.
-  db.prepare('update products set stock_qty = 4 where id = ?').run(productId);
+  createSale(db, {
+    customer_id: customerId,
+    date: '2026-12-04',
+    tax_rate: 0,
+    items: [{ product_id: productId, qty: 6, price_unit: 'pcs', unit_price_twd: 10000 }],
+  });
 
   const err = captureError(() => deletePurchase(db, created.id));
   assert.equal(err.code, 'CONFLICT');
@@ -127,6 +131,67 @@ test('delete blocked when stock already sold below required qty', () => {
     0,
   );
 });
+
+test('backdated cost edits and deletes recompute downstream sale costs', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  const original = createPurchase(db, basePayload(supplierId, [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
+  ], { exchange_rate: 1, date: '2026-12-01' }));
+  createPurchase(db, basePayload(supplierId, [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 20000 },
+  ], { exchange_rate: 1, date: '2026-12-02' }));
+  createSale(db, {
+    customer_id: customerId,
+    date: '2026-12-03',
+    tax_rate: 0,
+    items: [{ product_id: productId, qty: 5, price_unit: 'pcs', unit_price_twd: 30000 }],
+  });
+
+  updatePurchase(db, original.id, {
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
+  });
+  assert.equal(getSaleById(db).cost_twd, 80000);
+  assert.equal(getProduct(db, productId).avg_cost_twd, 16000);
+
+  deletePurchase(db, original.id);
+  assert.equal(getSaleById(db).cost_twd, 100000);
+  assert.deepEqual(
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
+    { stock_qty: 5, avg_cost_twd: 20000 },
+  );
+});
+
+test('purchase replay cannot change the cost of a sale in a locked statement period', () => {
+  const { db, supplierId, customerId, productId } = setup();
+  createPurchase(db, basePayload(supplierId, [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
+  ], { exchange_rate: 1, date: '2026-12-01' }));
+  createSale(db, {
+    customer_id: customerId,
+    date: '2026-12-02',
+    tax_rate: 0,
+    items: [{ product_id: productId, qty: 5, price_unit: 'pcs', unit_price_twd: 10000 }],
+  });
+  const statementId = createStatement(db, {
+    type: 'customer',
+    party_id: customerId,
+    period_start: '2026-12-01',
+    period_end: '2026-12-31',
+    label: '2026-12 月結',
+  });
+  setStatementStatus(db, statementId, 'issued');
+
+  assert.throws(() => createPurchase(db, basePayload(supplierId, [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 20000 },
+  ], { exchange_rate: 1, date: '2026-12-01' })), (err) => err.code === 'LOCKED');
+  assert.equal(count(db, 'purchases'), 1);
+  assert.equal(getProduct(db, productId).stock_qty, 5);
+  assert.equal(db.prepare('select cost_twd from sales').get().cost_twd, 50000);
+});
+
+function getSaleById(db) {
+  return db.prepare('select cost_twd from sales').get();
+}
 
 test('edit cost-affecting fields recalculates avg correctly', () => {
   const { db, supplierId, productId } = setup();
@@ -224,7 +289,7 @@ test('edit non-cost fields allowed even when stock low', () => {
   assert.equal(after.header.note, '備註更新');
 });
 
-test('same-product multi-line reversal in reverse order', () => {
+test('deleting a multi-line purchase replays the remaining timeline', () => {
   const { db, supplierId, productId } = setup();
   // Seed base stock: 1@10
   createPurchase(
@@ -259,86 +324,16 @@ test('same-product multi-line reversal in reverse order', () => {
     { stock_qty: 3, avg_cost_twd: 14 },
   );
 
-  // Delete p2: must reverse in reverse order (L2 then L1)
-  // L2: remain 2, avg roundHalfUp((42-11)/2)=16
-  // L1: remain 1, avg roundHalfUp((32-20)/1)=12
+  // Deleting p2 replays the remaining dated purchase history.
   deletePurchase(db, p2.id);
   assert.deepEqual(
     ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 1, avg_cost_twd: 12 },
+    { stock_qty: 1, avg_cost_twd: 10 },
   );
 });
 
-test('cost-affecting edit blocked when stock already sold below required qty', () => {
-  const { db, supplierId, productId } = setup();
-  const created = createPurchase(
-    db,
-    basePayload(
-      supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1 },
-    ),
-  );
-  db.prepare('update products set stock_qty = 3 where id = ?').run(productId);
 
-  const err = captureError(() => updatePurchase(db, created.id, {
-    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 9000 }],
-  }));
-  assert.equal(err.code, 'CONFLICT');
-
-  const { header } = getPurchase(db, created.id);
-  assert.equal(header.total_cost_twd, 100000);
-  assert.equal(getProduct(db, productId).stock_qty, 3);
-});
-
-test('assertPurchaseMutable rejects when stock insufficient for reversal', () => {
-  const { db, supplierId, productId } = setup();
-  const created = createPurchase(
-    db,
-    basePayload(
-      supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1 },
-    ),
-  );
-  db.prepare('update products set stock_qty = 2 where id = ?').run(productId);
-
-  const err = captureError(() => assertPurchaseMutable(db, created.id));
-  assert.equal(err.code, 'CONFLICT');
-  assert.match(err.message, /庫存不足|無法/);
-});
-
-test('reversal guard rejects negative remain_avg with CONFLICT and rollback', () => {
-  const { db, supplierId, productId } = setup();
-  const created = createPurchase(
-    db,
-    basePayload(
-      supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1 },
-    ),
-  );
-
-  // Construct inconsistent state: remain_qty=1 but remain_avg would be
-  // roundHalfUp((11*50 - 10*100)/1) = -450.
-  db.prepare('update products set stock_qty = 11, avg_cost_twd = 50 where id = ?').run(productId);
-
-  const before = getPurchase(db, created.id);
-  const err = captureError(() => deletePurchase(db, created.id));
-  assert.equal(err.code, 'CONFLICT');
-  assert.match(err.message, /移動平均成本異常|回滾/);
-
-  // Rollback: purchase and product state unchanged.
-  const after = getPurchase(db, created.id);
-  assert.deepEqual(after.header, before.header);
-  assert.deepEqual(after.items, before.items);
-  assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 11, avg_cost_twd: 50 },
-  );
-});
-
-test('reversal tolerates tiny negative floating-point remain_avg as zero', () => {
+test('deleting a fractional quantity purchase rebuilds zero stock cleanly', () => {
   const { db, supplierId, productId } = setup();
   const created = createPurchase(
     db,
@@ -349,18 +344,9 @@ test('reversal tolerates tiny negative floating-point remain_avg as zero', () =>
     ),
   );
 
-  // Construct boundary state: (0.3*1 - 0.1*3) / (0.3-0.1) yields a tiny negative
-  // float due to IEEE-754 representation; mathematically it is 0.
-  db.prepare(
-    'update purchase_items set landed_unit_cost_twd = 3 where purchase_id = ?',
-  ).run(created.id);
-  db.prepare(
-    'update products set stock_qty = 0.3, avg_cost_twd = 1 where id = ?',
-  ).run(productId);
-
   deletePurchase(db, created.id);
 
   const product = getProduct(db, productId);
-  assert.ok(Math.abs(product.stock_qty - 0.2) < 1e-9);
+  assert.equal(product.stock_qty, 0);
   assert.equal(product.avg_cost_twd, 0);
 });

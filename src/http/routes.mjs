@@ -6,10 +6,12 @@
 //   500 時只回「系統發生錯誤，請重試」，完整錯誤寫 console.error，不洩漏堆疊。
 
 import { AppError } from '../errors.mjs';
-import { backupDb, pruneBackups } from '../backup.mjs';
-import { createReadStream, readdirSync, writeFileSync } from 'node:fs';
+import { tx, writeAudit } from '../db.mjs';
+import { backupDb, pruneBackups, resetDb, restoreDb } from '../backup.mjs';
+import { createReadStream, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
 function csvField(value) {
@@ -29,14 +31,52 @@ function toCsv(rows, fields) {
   return lines.join('\r\n');
 }
 
-/** 簡單 CSV 解析器：處理引號、逗號、換行。回傳 { headers, rows }。 */
+/** CSV 解析器：支援引號、逗號及引號欄位中的換行。 */
 function parseCsvText(text) {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
-  if (lines.length === 0) return { headers: [], rows: [] };
-  const headers = parseCsvLine(lines[0]);
+  const source = String(text).replace(/^\uFEFF/, '');
+  const records = [];
+  let record = [];
+  let field = '';
+  let quoted = false;
+
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    if (quoted) {
+      if (char === '"' && source[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else if (char === '"') {
+        quoted = false;
+      } else {
+        field += char;
+      }
+      continue;
+    }
+
+    if (char === '"' && field === '') {
+      quoted = true;
+    } else if (char === ',') {
+      record.push(field);
+      field = '';
+    } else if (char === '\n' || char === '\r') {
+      record.push(field);
+      if (record.some((value) => value !== '')) records.push(record);
+      record = [];
+      field = '';
+      if (char === '\r' && source[i + 1] === '\n') i++;
+    } else {
+      field += char;
+    }
+  }
+
+  if (quoted) throw new Error('CSV 引號未結束');
+  record.push(field);
+  if (record.some((value) => value !== '')) records.push(record);
+  if (records.length === 0) return { headers: [], rows: [] };
+
+  const headers = records[0].map((header) => header.trim());
   const rows = [];
-  for (let i = 1; i < lines.length; i++) {
-    const values = parseCsvLine(lines[i]);
+  for (const values of records.slice(1)) {
     const obj = {};
     for (let j = 0; j < headers.length; j++) {
       obj[headers[j]] = values[j] ?? '';
@@ -46,42 +86,69 @@ function parseCsvText(text) {
   return { headers, rows };
 }
 
-/** 解析單一 CSV 行（處理引號內的逗號）。 */
-function parseCsvLine(line) {
-  const fields = [];
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === '"') {
-      i++;
-      let field = '';
-      while (i < line.length) {
-        if (line[i] === '"') {
-          if (i + 1 < line.length && line[i + 1] === '"') {
-            field += '"';
-            i += 2;
-          } else {
-            i++;
-            break;
-          }
-        } else {
-          field += line[i];
-          i++;
+const CSV_TYPES = new Set(['products', 'suppliers', 'customers', 'purchases', 'sales']);
+function csvRows(db, r, type, parsed) {
+  const out = [];
+  if (!CSV_TYPES.has(type)) throw new AppError('不支援的資料類型。', 'BAD_REQUEST');
+  const required = type === 'products' ? ['name']
+    : type === 'suppliers' || type === 'customers' ? ['name']
+      : type === 'purchases' ? ['doc_no', 'date', 'supplier_name', 'exchange_rate', 'tax_rate', 'product_name', 'qty', 'unit_price_cny']
+        : ['doc_no', 'date', 'customer_name', 'tax_rate', 'product_name', 'qty', 'unit_price_twd'];
+  const missing = required.filter((header) => !parsed.headers.includes(header));
+  if (missing.length) throw new AppError(`CSV 缺少必要欄位：${missing.join(', ')}`, 'BAD_REQUEST');
+  if (['products', 'suppliers', 'customers'].includes(type)) {
+    const seen = new Set();
+    for (const [index, row] of parsed.rows.entries()) {
+      try {
+        if (!row.name?.trim()) throw new Error('名稱不可空白');
+        if (type === 'products') {
+          const safety = Number(row.safety_stock || 0);
+          if (!Number.isFinite(safety) || safety < 0) throw new Error('安全庫存必須是大於或等於 0 的數字');
+          if (row.price_unit && !['pcs', 'set', '100pcs'].includes(row.price_unit)) throw new Error('計價單位需為 pcs、set 或 100pcs');
         }
-      }
-      fields.push(field);
-      if (i < line.length && line[i] === ',') i++;
-    } else {
-      const comma = line.indexOf(',', i);
-      if (comma === -1) {
-        fields.push(line.slice(i));
-        i = line.length;
-      } else {
-        fields.push(line.slice(i, comma));
-        i = comma + 1;
-      }
+        let duplicate;
+        if (type === 'products') duplicate = db.prepare(`select id from products where name=? and coalesce(spec,'')=? and coalesce(material,'')=?`).get(row.name.trim(), row.spec ?? '', row.material ?? '');
+        else duplicate = db.prepare(`select id from ${type} where name=?`).get(row.name.trim());
+        const key = type === 'products' ? `${row.name.trim()}\u0000${row.spec ?? ''}\u0000${row.material ?? ''}` : row.name.trim();
+        const repeatedInFile = seen.has(key);
+        seen.add(key);
+        out.push({ row: index + 2, status: duplicate || repeatedInFile ? 'skip' : 'ready', reason: duplicate || repeatedInFile ? '自然鍵重複，略過' : '', data: row });
+      } catch (err) { out.push({ row: index + 2, status: 'error', reason: err.message }); }
     }
+    return out;
   }
-  return fields;
+  const groups = new Map();
+  parsed.rows.forEach((row, index) => {
+    const source = String(row.source_doc_no || row.doc_no || '').trim();
+    if (!source) { out.push({ row: index + 2, status: 'error', reason: '缺少來源單號' }); return; }
+    if (!groups.has(source)) groups.set(source, []);
+    groups.get(source).push({ ...row, _row: index + 2 });
+  });
+  for (const [source, rows] of groups) {
+    try {
+      const table = type;
+      const existing = db.prepare(`select id from ${table} where doc_no=? or source_doc_no=?`).get(source, source);
+      if (existing) { rows.forEach((row) => out.push({ row: row._row, status: 'skip', reason: '來源單號已匯入', source_doc_no: source })); continue; }
+      if (rows.some((row) => !row.product_name?.trim() || !(Number(row.qty) > 0))) throw new Error('品項名稱與正數數量為必填');
+      const partyName = type === 'purchases' ? rows[0].supplier_name : rows[0].customer_name;
+      const partyTable = type === 'purchases' ? 'suppliers' : 'customers';
+      const party = db.prepare(`select id from ${partyTable} where name=?`).get(partyName);
+      if (!party) throw new Error(`找不到${type === 'purchases' ? '供應商' : '客戶'}「${partyName}」`);
+      if (Number(db.prepare(`select count(*) c from ${partyTable} where name=?`).get(partyName)?.c) !== 1) throw new Error('往來對象名稱不唯一，請先清理重複主檔');
+      for (const row of rows) {
+        const productRows = db.prepare(`select id from products where name=? and coalesce(spec,'')=? and coalesce(material,'')=?`).all(row.product_name, row.product_spec ?? '', row.product_material ?? '');
+        const product = productRows[0];
+        if (!product) throw new Error(`找不到商品「${row.product_name}」（規格/材質需完全相同）`);
+        if (productRows.length !== 1) throw new Error(`商品「${row.product_name}」規格/材質有重複主檔`);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(row.date ?? '')) throw new Error(`第 ${row._row} 列日期格式錯誤`);
+        if (type === 'purchases' && !(Number(row.exchange_rate) > 0)) throw new Error('匯率必須大於 0');
+        const num = type === 'purchases' ? Number(row.unit_price_cny) : Number(row.unit_price_twd);
+        if (!Number.isInteger(num) || num < 0) throw new Error(`第 ${row._row} 列單價須為非負整數分`);
+      }
+      rows.forEach((row) => out.push({ row: row._row, status: 'ready', reason: '', source_doc_no: source }));
+    } catch (err) { rows.forEach((row) => out.push({ row: row._row, status: 'error', reason: err.message, source_doc_no: source })); }
+  }
+  return out.sort((a, b) => a.row - b.row);
 }
 
 const STATUS_BY_CODE = {
@@ -99,6 +166,32 @@ export function readJsonBody(req) {
     req.on('end', () => {
       if (!body || !body.trim()) return resolve({});
       try { resolve(JSON.parse(body)); } catch (err) { reject(err); }
+    });
+    req.on('error', reject);
+  });
+}
+
+/** 讀取有限大小的文字 body，避免 CSV 匯入無上限佔用記憶體。 */
+function readTextBody(req, maxBytes = 5 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) {
+        reject(new AppError('CSV 檔案不可超過 5 MB。', 'BAD_REQUEST'));
+        return;
+      }
+      resolve(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('error', reject);
   });
@@ -188,6 +281,31 @@ export function createRoutes({ router, repo, db }) {
   router.add('GET', '/api/products/:id/history', async (req, res, params) => {
     const history = r.productHistory(db, Number(params.id));
     sendJson(res, 200, { data: history });
+  });
+
+  // ---------- 庫存調整 ----------
+  router.add('GET', '/api/inventory-adjustments', async (req, res) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    sendJson(res, 200, { data: r.listInventoryAdjustments(db, q) });
+  });
+
+  router.add('POST', '/api/inventory-adjustments', async (req, res) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 201, { data: r.createInventoryAdjustment(db, body) });
+  });
+
+  router.add('GET', '/api/inventory-adjustments/:id', async (req, res, params) => {
+    sendJson(res, 200, { data: r.getInventoryAdjustment(db, Number(params.id)) });
+  });
+
+  router.add('PUT', '/api/inventory-adjustments/:id', async (req, res, params) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, { data: r.updateInventoryAdjustment(db, Number(params.id), body) });
+  });
+
+  router.add('DELETE', '/api/inventory-adjustments/:id', async (req, res, params) => {
+    r.deleteInventoryAdjustment(db, Number(params.id));
+    sendJson(res, 200, { data: { ok: true } });
   });
 
   // ---------- 供應商 ----------
@@ -461,26 +579,54 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('PUT', '/api/settings', async (req, res) => {
     const body = await readJsonBody(req);
-    const now = new Date().toISOString();
-    for (const [key, value] of Object.entries(body)) {
-      db.prepare(
-        'insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value',
-      ).run(key, String(value));
-    }
+    const allowed = new Set(['company_name', 'company_tax_id', 'company_phone', 'company_address', 'default_tax_rate', 'default_exchange_rate']);
+    const entries = Object.entries(body).filter(([key]) => allowed.has(key));
+    const before = Object.fromEntries(db.prepare('select key, value from settings').all().filter((row) => allowed.has(row.key)).map((row) => [row.key, row.value]));
+    tx(db, () => {
+      for (const [key, value] of entries) {
+        db.prepare('insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value').run(key, String(value));
+      }
+      const after = Object.fromEntries(db.prepare('select key, value from settings').all().filter((row) => allowed.has(row.key)).map((row) => [row.key, row.value]));
+      if (JSON.stringify(before) !== JSON.stringify(after)) writeAudit(db, { action: 'update', table: 'settings', before, after });
+    });
     sendJson(res, 200, { data: { ok: true } });
   });
 
   router.add('POST', '/api/settings/backup', async (req, res) => {
-    const q = parseQuery(req.url.split('?')[1] || '');
-    const dir = q.dir || 'backups';
+    const dir = 'backups';
     const path = backupDb(db, dir);
     pruneBackups(dir, 7);
     sendJson(res, 200, { data: { path } });
   });
 
+  router.add('POST', '/api/settings/reset', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (body.confirm !== '重建空白資料庫') throw new AppError('確認文字不符，未執行重設。', 'BAD_REQUEST');
+    sendJson(res, 200, { data: resetDb(db, 'backups') });
+  });
+
+  router.add('POST', '/api/settings/restore', async (req, res) => {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 100 * 1024 * 1024) throw new AppError('備份檔不可超過 100 MB。', 'BAD_REQUEST');
+      chunks.push(chunk);
+    }
+    if (!size) throw new AppError('請選擇 SQLite 備份檔。', 'BAD_REQUEST');
+    const dir = mkdtempSync(join(tmpdir(), 'inventory-restore-'));
+    const file = join(dir, 'upload.db');
+    try {
+      writeFileSync(file, Buffer.concat(chunks));
+      const result = restoreDb(db, file, 'backups');
+      sendJson(res, 200, { data: result });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   router.add('GET', '/api/settings/backup/download', async (req, res) => {
-    const q = parseQuery(req.url.split('?')[1] || '');
-    const dir = q.dir || 'backups';
+    const dir = 'backups';
     if (!existsSync(dir)) {
       sendJson(res, 404, { error: '備份目錄不存在' });
       return;
@@ -506,10 +652,12 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/settings/audit', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    const limit = Number(q.limit ?? 50);
-    const rows = db.prepare(
-      'select at, action, table_name, record_id, note from audit_log order by at desc limit ?',
-    ).all(limit);
+    const limit = Math.max(1, Math.min(200, Number(q.limit ?? 50) || 50));
+    const where = [];
+    const values = [];
+    if (q.action) { where.push('action = ?'); values.push(q.action); }
+    if (q.q?.trim()) { where.push('(table_name like ? or action like ? or coalesce(note, \'\') like ? or cast(record_id as text) like ?)'); const like = `%${q.q.trim()}%`; values.push(like, like, like, like); }
+    const rows = db.prepare(`select id, at, action, table_name, record_id, before_json, after_json, note from audit_log ${where.length ? `where ${where.join(' and ')}` : ''} order by at desc limit ?`).all(...values, limit);
     sendJson(res, 200, { data: rows });
   });
 
@@ -533,12 +681,12 @@ export function createRoutes({ router, repo, db }) {
       csv = toCsv(rows, ['id', 'name', 'contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'note', 'is_active']);
       filename = '進銷存-客戶.csv';
     } else if (type === 'purchases') {
-      const rows = r.listPurchases(db, { includeInactive: true });
-      csv = toCsv(rows, ['id', 'doc_no', 'supplier_id', 'date', 'exchange_rate', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'note']);
+      const rows = db.prepare(`select p.doc_no, p.date, s.name supplier_name, p.exchange_rate, p.tax_rate, p.tax_in_cost, p.customs_duty_twd, p.freight_twd, p.paid, p.note, pr.name product_name, pr.spec product_spec, pr.material product_material, pi.qty, pi.price_unit, pi.unit_price_cny, pi.note item_note from purchases p join suppliers s on s.id=p.supplier_id join purchase_items pi on pi.purchase_id=p.id join products pr on pr.id=pi.product_id order by p.date,p.id,pi.id`).all();
+      csv = toCsv(rows, ['doc_no', 'date', 'supplier_name', 'exchange_rate', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'note', 'product_name', 'product_spec', 'product_material', 'qty', 'price_unit', 'unit_price_cny', 'item_note']);
       filename = '進銷存-進貨單.csv';
     } else if (type === 'sales') {
-      const rows = r.listSales(db, { includeInactive: true });
-      csv = toCsv(rows, ['id', 'doc_no', 'customer_id', 'date', 'tax_rate', 'paid', 'note']);
+      const rows = db.prepare(`select s.doc_no, s.date, c.name customer_name, s.tax_rate, s.paid, s.note, pr.name product_name, pr.spec product_spec, pr.material product_material, si.qty, si.price_unit, si.unit_price_twd, si.note item_note from sales s join customers c on c.id=s.customer_id join sale_items si on si.sale_id=s.id join products pr on pr.id=si.product_id order by s.date,s.id,si.id`).all();
+      csv = toCsv(rows, ['doc_no', 'date', 'customer_name', 'tax_rate', 'paid', 'note', 'product_name', 'product_spec', 'product_material', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
       filename = '進銷存-銷貨單.csv';
     } else {
       sendJson(res, 400, { error: '不支援的資料類型' });
@@ -554,87 +702,75 @@ export function createRoutes({ router, repo, db }) {
     res.end(bom + csv);
   });
 
-  router.add('POST', '/api/settings/csv/import', async (req, res, params) => {
+  router.add('POST', '/api/settings/csv/preview', async (req, res) => {
     const q = parseQuery(req.url.split('?')[1] || '');
     const type = q.type ?? '';
-    const body = await readJsonBody(req);
-    // import endpoint 接收純文字 body（readJsonBody 會失敗，因為 body 不是 JSON）
-    // 改為直接讀取 raw body
-    let rawBody = '';
-    await new Promise((resolve, reject) => {
-      req.on('data', (chunk) => { rawBody += chunk; });
-      req.on('end', resolve);
-      req.on('error', reject);
-    });
+    const rawBody = await readTextBody(req);
+    const parsed = parseCsvText(rawBody);
+    const rows = csvRows(db, r, type, parsed);
+    sendJson(res, 200, { data: { rows: rows.map(({ data, ...item }) => item), ready: rows.filter((x) => x.status === 'ready').length, skipped: rows.filter((x) => x.status === 'skip').length, errors: rows.filter((x) => x.status === 'error').length } });
+  });
 
-    let parsed;
-    try {
-      parsed = parseCsvText(rawBody);
-    } catch {
-      sendJson(res, 400, { error: 'CSV 格式無法解析' });
-      return;
+  router.add('POST', '/api/settings/csv/import', async (req, res) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const type = q.type ?? '';
+    const parsed = parseCsvText(await readTextBody(req));
+    if (q.confirm !== '1') throw new AppError('請先預覽並確認 CSV 匯入內容。', 'BAD_REQUEST');
+    const plan = csvRows(db, r, type, parsed);
+    const imported = [];
+    const errors = plan.filter((x) => x.status === 'error');
+    const readyRows = plan.filter((x) => x.status === 'ready');
+    const sourceMap = new Map();
+    if (['purchases', 'sales'].includes(type)) {
+      for (const row of parsed.rows) {
+        const source = String(row.source_doc_no || row.doc_no || '').trim();
+        if (source) sourceMap.set(source, [...(sourceMap.get(source) ?? []), row]);
+      }
     }
-
-    const rows = parsed.rows;
-    let imported = 0;
-    let failed = 0;
-
-    try {
-      tx(db, () => {
-        for (const row of rows) {
+    tx(db, () => {
+      if (['products', 'suppliers', 'customers'].includes(type)) {
+        for (const item of readyRows) {
+          const row = parsed.rows[item.row - 2];
           try {
+            tx(db, () => {
             if (type === 'products') {
-              r.createProduct(db, {
-                name: row.name,
-                spec: row.spec || null,
-                material: row.material || null,
-                price_unit: row.price_unit || 'pcs',
-                safety_stock: Number(row.safety_stock || 0),
-                note: row.note || null,
-              });
-            } else if (type === 'suppliers') {
-              r.createParty(db, 'supplier', {
-                name: row.name,
-                contact: row.contact || null,
-                phone: row.phone || null,
-                mobile: row.mobile || null,
-                fax: row.fax || null,
-                address: row.address || null,
-                tax_id: row.tax_id || null,
-                payment_type: row.payment_type || 'monthly',
-                note: row.note || null,
-              });
-            } else if (type === 'customers') {
-              r.createParty(db, 'customer', {
-                name: row.name,
-                contact: row.contact || null,
-                phone: row.phone || null,
-                mobile: row.mobile || null,
-                fax: row.fax || null,
-                address: row.address || null,
-                tax_id: row.tax_id || null,
-                note: row.note || null,
-              });
-            } else if (type === 'purchases' || type === 'sales') {
-              // 進銷貨單匯入需要關聯對象與明細，這裡僅建立單頭，明細需後續補登
-              failed += rows.length;
-              throw new Error('進銷貨單匯入需包含明細，請先匯入主檔資料');
+              const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, price_unit: row.price_unit || 'pcs', safety_stock: Number(row.safety_stock || 0), note: row.note || null });
+              if (row.is_active != null && row.is_active !== '') r.updateProduct(db, id, { is_active: Number(row.is_active) });
             } else {
-              failed++;
-              continue;
+              const kind = type === 'suppliers' ? 'supplier' : 'customer';
+              const id = r.createParty(db, kind, { ...row, name: row.name, payment_type: row.payment_type || 'monthly' });
+              if (row.is_active != null && row.is_active !== '') r.updateParty(db, kind, id, { is_active: Number(row.is_active) });
             }
-            imported++;
-          } catch {
-            failed++;
-          }
+            });
+            imported.push(item.row);
+          } catch (err) { errors.push({ row: item.row, status: 'error', reason: err.message }); }
         }
-      });
-    } catch (err) {
-      sendJson(res, 500, { error: err.message || '匯入失敗' });
-      return;
-    }
-
-    sendJson(res, 200, { data: { imported, failed, total: rows.length } });
+      } else {
+        const sources = [...new Set(readyRows.map((x) => x.source_doc_no))];
+        for (const source of sources) {
+          const rows = sourceMap.get(source) ?? [];
+          try {
+            tx(db, () => {
+            const first = rows[0];
+            const partyTable = type === 'purchases' ? 'suppliers' : 'customers';
+            const partyName = type === 'purchases' ? first.supplier_name : first.customer_name;
+            const party = db.prepare(`select id from ${partyTable} where name=?`).get(partyName);
+            const items = rows.map((row) => ({ product_id: db.prepare(`select id from products where name=? and coalesce(spec,'')=? and coalesce(material,'')=?`).get(row.product_name, row.product_spec ?? '', row.product_material ?? '').id, qty: Number(row.qty), price_unit: row.price_unit || 'pcs', unit_price_cny: Number(row.unit_price_cny), unit_price_twd: Number(row.unit_price_twd), note: row.item_note || null }));
+            if (type === 'purchases') {
+              const purchase = r.createPurchase(db, { source_doc_no: source, supplier_id: party.id, date: first.date, exchange_rate: Number(first.exchange_rate), tax_rate: Number(first.tax_rate || 0), tax_in_cost: Number(first.tax_in_cost || 0), customs_duty_twd: Number(first.customs_duty_twd || 0), freight_twd: Number(first.freight_twd || 0), note: first.note || null, items });
+              if (first.paid === '0' || first.paid === '1') r.updatePurchase(db, purchase.id, { paid: Number(first.paid) });
+            }
+            else {
+              const sale = r.createSale(db, { source_doc_no: source, customer_id: party.id, date: first.date, tax_rate: Number(first.tax_rate || 0.05), note: first.note || null, items });
+              if (first.paid === '1') r.updateSale(db, sale.id, { paid: 1 });
+            }
+            });
+            imported.push(source);
+          } catch (err) { errors.push({ source_doc_no: source, status: 'error', reason: err.message }); }
+        }
+      }
+    });
+    sendJson(res, 200, { data: { imported: imported.length, skipped: plan.filter((x) => x.status === 'skip').length, errors, total: plan.length } });
   });
 
   return r;

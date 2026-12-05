@@ -92,6 +92,13 @@ export function productHistory(db, id) {
      order by p.date, p.id
   `).all(id);
 
+  const adjustments = db.prepare(`
+    select date, qty_delta, unit_cost_twd, reason, note, doc_no
+      from inventory_adjustments
+     where product_id = ?
+     order by date, created_at, id
+  `).all(id);
+
   const sales = db.prepare(`
     select s.date, c.name as customer_name,
            si.qty, si.unit_price_twd, si.price_unit, si.cost_twd,
@@ -121,6 +128,14 @@ export function productHistory(db, id) {
       price_unit: row.price_unit,
       cost_twd: Number(row.cost_twd),
       profit_cents: Number(row.profit_cents),
+    })),
+    adjustments: adjustments.map((row) => ({
+      date: row.date,
+      qty_delta: Number(row.qty_delta),
+      unit_cost_twd: row.unit_cost_twd == null ? null : Number(row.unit_cost_twd),
+      reason: row.reason,
+      note: row.note,
+      doc_no: row.doc_no,
     })),
   };
 }

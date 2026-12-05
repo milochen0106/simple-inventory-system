@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS customers (
 CREATE TABLE IF NOT EXISTS purchases (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   doc_no           TEXT    NOT NULL UNIQUE,
+  source_doc_no    TEXT,
   supplier_id      INTEGER NOT NULL REFERENCES suppliers (id) ON DELETE RESTRICT,
   date             TEXT    NOT NULL,
   -- 該筆進貨的 CNY→TWD 匯率，永久鎖定，不隨之後的匯率變動
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS purchase_items (
 CREATE TABLE IF NOT EXISTS sales (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   doc_no       TEXT    NOT NULL UNIQUE,
+  source_doc_no TEXT,
   customer_id  INTEGER NOT NULL REFERENCES customers (id) ON DELETE RESTRICT,
   date         TEXT    NOT NULL,
   tax_rate     REAL    NOT NULL DEFAULT 0.05 CHECK (tax_rate >= 0),
@@ -146,9 +148,25 @@ CREATE TABLE IF NOT EXISTS statements (
   issued_at    TEXT,
   paid_at      TEXT,
   note         TEXT,
+  snapshot_json TEXT,
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at   TEXT,
   CHECK (period_end >= period_start)
+);
+
+-- 期初庫存與盤點調整也是庫存流水，避免重播時遺失沒有進銷貨來源的庫存。
+CREATE TABLE IF NOT EXISTS inventory_adjustments (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_no         TEXT    NOT NULL UNIQUE,
+  product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  date           TEXT    NOT NULL,
+  qty_delta      REAL    NOT NULL CHECK (qty_delta != 0),
+  unit_cost_twd  INTEGER CHECK (unit_cost_twd >= 0),
+  reason         TEXT    NOT NULL CHECK (reason IN ('opening', 'count', 'correction', 'damage', 'loss', 'other')),
+  note           TEXT,
+  created_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  CHECK ((qty_delta > 0 AND unit_cost_twd IS NOT NULL) OR (qty_delta < 0 AND unit_cost_twd IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS settings (

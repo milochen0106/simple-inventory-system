@@ -1,4 +1,4 @@
-// 銷貨單：建立、查詢、移動平均成本與庫存檢查。
+// 銷貨單：建立、查詢與依有效日期重算移動平均成本。
 //
 // 核心規則（v1.2.0 移動平均法）：
 //   amount_twd    = lineAmount(qty, unit_price_twd, price_unit)
@@ -8,22 +8,19 @@
 //   line_cost_twd = roundHalfUp(qty * product.avg_cost_twd_at_sale)
 //   cost_twd      = Σ line_cost_twd
 //
-// 銷貨成本採當下移動平均：出貨時讀取商品 avg_cost_twd，寫入 sale_items.cost_twd 快照。
-// 銷貨只扣減 products.stock_qty，不改變 avg_cost_twd。
-// 成本採加權移動平均：銷貨時以 products.avg_cost_twd 計算 COGS，不回寫平均成本。
+// 成本以進銷貨有效日期重播計算；補登或更正較早單據時會更新後續銷貨成本。
+// 銷貨只扣減庫存數量，不改變移動平均單位成本。
 //
 // 庫存檢查先合併「同商品多列」的總需求量再比對，不足時整張單不儲存。
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
-import { lineAmount, roundHalfUp, taxOf } from '../../shared/domain.mjs';
+import { lineAmount, taxOf } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
+import { rebuildInventory } from './inventory.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
-
-// 數量比較容差：qty 是 REAL，0.1 + 0.2 之類的加總可能多出極小尾差。
-const QTY_EPSILON = 1e-9;
 
 // 與 src/db.mjs 的 parseDate 相同規則；該函式未匯出，這裡內嵌一份。
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -146,15 +143,12 @@ function normalizeItems(db, items) {
     throw new AppError('至少需要一個品項', 'BAD_REQUEST', { items });
   }
 
-  const products = new Map();
   const normalized = items.map((raw, index) => {
     const item = raw ?? {};
     const qty = normalizeQty(item.qty, index);
     const unitPrice = normalizeUnitPrice(item.unit_price_twd, index);
     const priceUnit = normalizePriceUnit(item.price_unit, index);
     const product = getProduct(db, item.product_id);
-    products.set(product.id, product);
-
     return {
       product_id: product.id,
       qty,
@@ -165,7 +159,7 @@ function normalizeItems(db, items) {
     };
   });
 
-  return { items: normalized, products };
+  return normalized;
 }
 
 /**
@@ -186,57 +180,11 @@ export function availableStock(db, productId) {
 }
 
 /**
- * 先把同商品多列合併成一個需求總量，再逐商品比對庫存。
- * 不足時一次回報所有缺貨商品，整張單都不儲存。
- */
-function assertStockAvailable(db, items, products) {
-  const need = new Map();
-  for (const item of items) {
-    need.set(item.product_id, (need.get(item.product_id) ?? 0) + item.qty);
-  }
-
-  const shortages = [];
-  for (const [productId, qty] of need) {
-    const { total } = availableStock(db, productId);
-    // 容差只吸收浮點尾差；total 幾乎為 0 時，任何正數需求都算缺貨，
-    // 不能讓小於 QTY_EPSILON 的數量在零庫存下被放行。
-    const short = qty > total + QTY_EPSILON
-      || (total <= QTY_EPSILON && qty > 0);
-    if (short) {
-      const product = products.get(productId);
-      shortages.push({
-        product,
-        product_id: productId,
-        product_name: product.name,
-        need: qty,
-        have: total,
-      });
-    }
-  }
-
-  if (shortages.length === 0) return;
-
-  const message = shortages
-    .map((short) => `「${productLabel(short.product)}」庫存不足：需要 ${formatQty(short.need)} 個，現有 ${formatQty(short.have)} 個`)
-    .join('；');
-
-  throw new AppError(
-    message,
-    'CONFLICT',
-    shortages.map(({ product, ...rest }) => rest),
-  );
-}
-
-/**
- * 寫入明細並以移動平均成本計算成本，回傳本單總成本（分）。
- *
- * 由 createSale 與之後的 updateSale 共用：呼叫端必須已在交易內，
- * 且已通過庫存檢查。
+ * 寫入明細；庫存與成本快照由 rebuildInventory 依有效日期重算。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} saleId
  * @param {object[]} items 已正規化、含 amount_twd 的明細
- * @returns {number} Σ sale_items.cost_twd
  */
 function issueItems(db, saleId, items) {
   const insertItem = db.prepare(
@@ -244,31 +192,7 @@ function issueItems(db, saleId, items) {
        (sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd, note)
      values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  const getStock = db.prepare(
-    'select stock_qty, avg_cost_twd from products where id = ?',
-  );
-  const updateStock = db.prepare(
-    'update products set stock_qty = ?, updated_at = ? where id = ?',
-  );
-
-  let totalCost = 0;
-
   for (const item of items) {
-    const current = getStock.get(item.product_id);
-    const avgCost = Number(current.avg_cost_twd);
-    const lineCost = roundHalfUp(item.qty * avgCost);
-    const currentQty = Number(current.stock_qty);
-    const newQty = currentQty - item.qty;
-
-    // 防禦性檢查：理論上不應發生（已先 aggregate check），但避免資料異常造成負庫存。
-    if (newQty < -QTY_EPSILON) {
-      throw new AppError(
-        '庫存分配失敗：可用庫存不足，請重新整理後再試',
-        'CONFLICT',
-        { product_id: item.product_id, shortfall: -newQty },
-      );
-    }
-
     insertItem.run(
       saleId,
       item.product_id,
@@ -276,52 +200,16 @@ function issueItems(db, saleId, items) {
       item.price_unit,
       item.unit_price_twd,
       item.amount_twd,
-      lineCost,
+      0,
       item.note,
     );
-
-    updateStock.run(newQty <= QTY_EPSILON ? 0 : newQty, nowIso(), item.product_id);
-    totalCost += lineCost;
   }
-
-  db.prepare('update sales set cost_twd = ?, updated_at = ? where id = ?').run(
-    totalCost,
-    nowIso(),
-    saleId,
-  );
-
-  return totalCost;
 }
 
 /**
- * 回沖整張銷貨單的庫存：把每個 sale_item 的數量加回 products.stock_qty，
- * 再刪除這張單的 items。avg_cost_twd 不變。
+ * 建立銷貨單：單頭、明細、成本快照與庫存重算在同一個交易內完成。
  *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {number} saleId
- */
-export function restoreSaleStock(db, saleId) {
-  return tx(db, () => {
-    const items = db.prepare(
-      'select product_id, qty from sale_items where sale_id = ? order by id desc',
-    ).all(saleId);
-    const getStock = db.prepare('select stock_qty from products where id = ?');
-    const updateStock = db.prepare(
-      'update products set stock_qty = ?, updated_at = ? where id = ?',
-    );
-    for (const item of items) {
-      const current = getStock.get(item.product_id);
-      const restored = Number(current.stock_qty) + Number(item.qty);
-      updateStock.run(restored, nowIso(), item.product_id);
-    }
-    db.prepare('delete from sale_items where sale_id = ?').run(saleId);
-  });
-}
-
-/**
- * 建立銷貨單：單頭、明細、成本快照、庫存扣減全部在同一個交易內完成。
- *
- * 庫存不足時在任何寫入之前就丟錯，因此不會留下半張單，也不會動到庫存。
+ * 庫存不足時交易回滾，不會留下半張單，也不會動到庫存。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} payload
@@ -331,15 +219,13 @@ export function createSale(db, payload = {}) {
   const data = payload ?? {};
 
   return tx(db, () => {
-    const { items, products } = normalizeItems(db, data.items);
+    const items = normalizeItems(db, data.items);
     const taxRate = normalizeTaxRate(data.tax_rate);
     const date = normalizeDate(data.date);
     const customer = getParty(db, 'customer', data.customer_id);
 
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
     assertPeriodUnlocked(db, 'customer', customer.id, date);
-
-    assertStockAvailable(db, items, products);
 
     const subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
     const tax = taxOf(subtotal, taxRate);
@@ -350,11 +236,12 @@ export function createSale(db, payload = {}) {
     // 銷貨一律先記未收款；收款狀態由月結帳單（Task 8）統一更新。
     const result = db.prepare(
       `insert into sales
-         (doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd,
+         (doc_no, source_doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd,
           cost_twd, paid, paid_at, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, 0, 0, null, ?, ?, ?)`,
+       values (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, null, ?, ?, ?)`,
     ).run(
       docNo,
+      optionalText(data.source_doc_no),
       customer.id,
       date,
       taxRate,
@@ -368,6 +255,8 @@ export function createSale(db, payload = {}) {
 
     const id = Number(result.lastInsertRowid);
     issueItems(db, id, items);
+    rebuildInventory(db, items.map((item) => item.product_id));
+    writeAudit(db, { action: 'create', table: 'sales', recordId: id, after: getSale(db, id) });
 
     return { id, doc_no: docNo };
   });
@@ -383,8 +272,7 @@ function pickValue(data, key, fallback) {
  * 單頭欄位（note / paid / paid_at / customer_id / date / tax_rate）可改；
  * items 提供時整份明細換掉。
  *
- * 換明細的流程固定是「先全部回沖庫存 → 庫存檢查 → 重新以當下 avg cost 出貨 → 重算金額」，
- * 全程在同一個交易內。
+ * 換明細或日期後，受影響商品依有效日期重播；庫存不足或鎖定期間成本變動時整筆回滾。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -395,6 +283,7 @@ export function updateSale(db, id, payload = {}) {
 
   return tx(db, () => {
     const current = getSale(db, id);
+    const before = current;
     const { header } = current;
 
     const date = normalizeDate(pickValue(data, 'date', header.date));
@@ -424,6 +313,7 @@ export function updateSale(db, id, payload = {}) {
     }
 
     const itemsProvided = data.items !== undefined;
+    const replacement = itemsProvided ? normalizeItems(db, data.items) : null;
 
     let subtotal = Number(header.subtotal_twd);
     let tax = Number(header.tax_twd);
@@ -431,12 +321,9 @@ export function updateSale(db, id, payload = {}) {
     let cost = Number(header.cost_twd);
 
     if (itemsProvided) {
-      const { items, products } = normalizeItems(db, data.items);
-
-      // 先回沖才能用「含本單舊數量」的完整庫存重新檢查。
-      restoreSaleStock(db, id);
-      assertStockAvailable(db, items, products);
-      cost = issueItems(db, id, items);
+      const items = replacement;
+      db.prepare('delete from sale_items where sale_id = ?').run(id);
+      issueItems(db, id, items);
 
       subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
       tax = taxOf(subtotal, taxRate);
@@ -471,11 +358,19 @@ export function updateSale(db, id, payload = {}) {
       nowIso(),
       id,
     );
+
+    if (itemsProvided || date !== header.date) {
+      rebuildInventory(db, [
+        ...current.items.map((item) => item.product_id),
+        ...(replacement ?? current.items).map((item) => item.product_id),
+      ]);
+    }
+    writeAudit(db, { action: 'update', table: 'sales', recordId: id, before, after: getSale(db, id) });
   });
 }
 
 /**
- * 刪除銷貨單：先回沖庫存，再把整份單據寫進稽核紀錄，最後刪單頭。
+ * 刪除銷貨單並按有效日期重算受影響商品。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
@@ -487,7 +382,7 @@ export function deleteSale(db, id) {
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'customer', before.header.customer_id, before.header.date);
 
-    restoreSaleStock(db, id);
+    const productIds = before.items.map((item) => item.product_id);
 
     writeAudit(db, {
       action: 'delete',
@@ -498,6 +393,7 @@ export function deleteSale(db, id) {
     });
 
     db.prepare('delete from sales where id = ?').run(id);
+    rebuildInventory(db, productIds);
   });
 }
 

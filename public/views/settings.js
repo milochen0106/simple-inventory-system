@@ -35,6 +35,26 @@ export async function render(element, params) {
   const auditWrap = el('div', { id: 'audit-wrap' },
     el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
   );
+  const auditAction = el('select', { 'aria-label': '稽核動作篩選' }, el('option', { value: '' }, '所有動作'), ...['create', 'update', 'delete', 'reset', 'restore'].map((value) => el('option', { value }, value)));
+  const auditSearch = el('input', { type: 'search', placeholder: '搜尋資料表、備註或記錄 ID', 'aria-label': '搜尋稽核紀錄' });
+  const auditControls = el('div', { class: 'toolbar' }, auditAction, auditSearch, el('button', { class: 'btn btn-ghost', onclick: () => loadAudit() }, '套用篩選'));
+  let pendingCsv = null;
+  const csvPreviewWrap = el('div', { class: 'table-wrap', style: { marginTop: '12px' } });
+  const restoreFile = el('input', { type: 'file', accept: '.db,.sqlite,application/octet-stream', 'aria-label': '選擇 SQLite 備份檔' });
+  const csvConfirmBtn = el('button', { id: 'csv-confirm-import', class: 'btn btn-primary', hidden: true, onclick: async () => {
+    if (!pendingCsv) return;
+    try {
+      const response = await fetch(`/api/settings/csv/import?type=${encodeURIComponent(pendingCsv.type)}&confirm=1`, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: pendingCsv.text });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || '匯入失敗');
+      alert(`匯入完成：新增 ${body.data.imported} 筆，略過 ${body.data.skipped} 筆，錯誤 ${body.data.errors.length} 筆。`);
+      pendingCsv = null;
+      csvConfirmBtn.hidden = true;
+      csvPreviewWrap.replaceChildren();
+      document.getElementById('csv-file').value = '';
+      document.getElementById('csv-file-name').textContent = '';
+    } catch (err) { alert(err.message || '匯入失敗'); }
+  } }, '確認匯入');
 
   element.replaceChildren(
     el('div', { class: 'form-section' },
@@ -144,8 +164,9 @@ export async function render(element, params) {
                     }
                     dlg.remove();
                     try {
-                      await api.post('/api/settings/backup', {});
-                      alert('資料庫已備份。重建功能需關閉伺服器後手動刪除 data/進銷存.db 並重新啟動。');
+                      const result = await api.post('/api/settings/reset', { confirm: rebuildConfirm.value.trim() });
+                      alert(`已清空營運資料。重設前備份：${result.backupPath}`);
+                      location.hash = '#/dashboard';
                     } catch (err) {
                       alert(err.message || '重建失敗');
                     }
@@ -157,19 +178,34 @@ export async function render(element, params) {
             rebuildConfirm.focus();
           },
         }, '重建空白資料庫'),
+        restoreFile,
+        el('button', { class: 'btn btn-ghost', onclick: async () => {
+          const file = restoreFile.files?.[0];
+          if (!file) return alert('請先選擇 SQLite 備份檔。');
+          if (!confirm(`還原 ${file.name} 會以備份內容取代目前資料。系統會先備份目前資料，繼續嗎？`)) return;
+          try {
+            const response = await fetch('/api/settings/restore', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || '還原失敗');
+            alert(`還原完成。原資料備份：${result.data.backupPath}`);
+            location.hash = '#/dashboard';
+            location.reload();
+          } catch (err) { alert(err.message || '還原失敗'); }
+        } }, '驗證並還原備份'),
       ),
     ),
 
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '稽核紀錄'),
-      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0' } }, '最近 50 筆操作紀錄。'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0' } }, '最近 50 筆操作紀錄，可展開查看修改前後值。'),
+      auditControls,
       auditWrap,
     ),
 
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料匯入 / 匯出（CSV）'),
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
-        '支援快速匯入與匯出庫存（商品）、進銷貨單、供應商、客戶清單。匯入時會依欄位比對更新或新增資料；匯出會將目前資料以 CSV 編碼（UTF-8）下載。',
+      '匯入前先預覽每列新增、略過或錯誤。主檔重複依自然鍵略過；交易單按來源單號分組並防止重複匯入。金額欄位使用整數「分」。',
       ),
       el('div', { class: 'form-row', style: { marginBottom: '12px', flexWrap: 'wrap' } },
         formGroup('資料類型', el('select', { id: 'csv-type', style: { width: '180px' } },
@@ -222,7 +258,7 @@ export async function render(element, params) {
             const type = document.getElementById('csv-type').value;
             const text = await file.text();
             try {
-              const res = await fetch(`/api/settings/csv/import?type=${encodeURIComponent(type)}`, {
+              const res = await fetch(`/api/settings/csv/preview?type=${encodeURIComponent(type)}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'text/plain; charset=utf-8' },
                 body: text,
@@ -231,26 +267,32 @@ export async function render(element, params) {
                 const err = await res.json().catch(() => ({}));
                 throw new Error(err.error || '匯入失敗');
               }
-              const result = await res.json();
-              alert(`匯入完成：成功 ${result.imported ?? 0} 筆，失敗 ${result.failed ?? 0} 筆。`);
-              fileInput.value = '';
-              document.getElementById('csv-file-name').textContent = '';
+              const result = (await res.json()).data;
+              pendingCsv = { type, text };
+              csvPreviewWrap.replaceChildren(
+                el('p', { role: 'status' }, `可匯入 ${result.ready} 列、將略過 ${result.skipped} 列、錯誤 ${result.errors} 列。請檢查明細後再確認。`),
+                el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, 'CSV 列'), el('th', {}, '結果'), el('th', {}, '原因'))),
+                  el('tbody', {}, ...result.rows.map((row) => el('tr', {}, el('td', {}, row.row), el('td', {}, row.status === 'ready' ? '新增' : row.status === 'skip' ? '略過' : '錯誤'), el('td', {}, row.reason || row.source_doc_no || '—'))))),
+              );
+              csvConfirmBtn.hidden = result.ready === 0;
             } catch (err) {
               alert(err.message || '匯入失敗');
             }
           },
-        }, '匯入 CSV'),
+        }, '預覽匯入'),
+        csvConfirmBtn,
       ),
+      csvPreviewWrap,
       el('div', { id: 'csv-hint', style: { marginTop: '12px', fontSize: '12px', color: 'var(--muted)' } },
         el('details', {},
           el('summary', {}, '匯入格式說明'),
           el('pre', { style: { marginTop: '8px', fontSize: '12px', background: 'var(--surface-alt)', padding: '8px', borderRadius: 'var(--radius)', overflowX: 'auto' } },
-            'products: name, spec, material, price_unit, safety_stock, note\n' +
-            'suppliers: name, contact, phone, mobile, fax, address, tax_id, payment_type, note\n' +
-            'customers: name, contact, phone, mobile, fax, address, tax_id, note\n' +
-            'purchases: date, supplier_name, exchange_rate, tax_rate, customs_duty_twd, freight_twd, note\n' +
-            'sales: date, customer_name, tax_rate, note\n' +
-            '第一列為標題欄，文字欄位請以 UTF-8 編碼儲存。'
+            'products: name, spec, material, price_unit, safety_stock, note, is_active\n' +
+            'suppliers: name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active\n' +
+            'customers: name, contact, phone, mobile, fax, address, tax_id, note, is_active\n' +
+            'purchases: doc_no, date, supplier_name, exchange_rate, tax_rate, tax_in_cost, customs_duty_twd, freight_twd, paid, note, product_name, product_spec, product_material, qty, price_unit, unit_price_cny, item_note\n' +
+            'sales: doc_no, date, customer_name, tax_rate, paid, note, product_name, product_spec, product_material, qty, price_unit, unit_price_twd, item_note\n' +
+            '第一列為標題；交易單每列一品項、同一 doc_no 多列合併；金額為整數「分」，商品/往來對象名稱需完全相符；重複來源單號會略過。UTF-8 編碼。'
           ),
         ),
       ),
@@ -258,8 +300,12 @@ export async function render(element, params) {
   );
 
   // 載入稽核紀錄
+  async function loadAudit() {
   try {
-    const rows = (await api.get('/api/settings/audit?limit=50')) || [];
+    const params = new URLSearchParams({ limit: '50' });
+    if (auditAction.value) params.set('action', auditAction.value);
+    if (auditSearch.value.trim()) params.set('q', auditSearch.value.trim());
+    const rows = (await api.get(`/api/settings/audit?${params}`)) || [];
     if (rows.length === 0) {
       auditWrap.replaceChildren(
         el('div', { class: 'empty-state' },
@@ -278,6 +324,7 @@ export async function render(element, params) {
                 el('th', {}, '資料表'),
                 el('th', { class: 'numeric' }, '記錄 ID'),
                 el('th', {}, '備註'),
+                el('th', {}, '變更內容'),
               )
             ),
             el('tbody', {},
@@ -287,6 +334,8 @@ export async function render(element, params) {
                 el('td', { class: 'mono', style: { fontSize: '13px' } }, row.table_name),
                 el('td', { class: 'numeric' }, row.record_id ?? '—'),
                 el('td', { style: { color: 'var(--muted)', fontSize: '13px' } }, row.note ?? '—'),
+                el('td', {}, el('details', {}, el('summary', {}, '查看前後值'), el('pre', { class: 'audit-json' },
+                  `修改前：\n${prettyJson(row.before_json)}\n\n修改後：\n${prettyJson(row.after_json)}`))),
               ))
             )
           )
@@ -298,6 +347,9 @@ export async function render(element, params) {
       el('div', { class: 'field-error' }, `載入稽核失敗：${err.message}`)
     );
   }
+  }
+  loadAudit();
+  auditSearch.addEventListener('keydown', (event) => { if (event.key === 'Enter') loadAudit(); });
 
   // CSV 檔案名稱顯示
   const csvFileInput = document.getElementById('csv-file');
@@ -311,12 +363,21 @@ export async function render(element, params) {
 }
 
 function field(label, input) {
+  const id = `settings-${Math.random().toString(36).slice(2)}`;
+  input.id = id;
   return el('div', { class: 'form-field' },
-    el('label', {}, label),
+    el('label', { for: id }, label),
     input,
   );
 }
 
+function prettyJson(value) {
+  if (!value) return '—';
+  try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return String(value); }
+}
+
 function formGroup(label, control, style = {}) {
-  return el('div', { class: 'form-group', style }, el('label', {}, label), control);
+  const id = control.id || `settings-${Math.random().toString(36).slice(2)}`;
+  control.id = id;
+  return el('div', { class: 'form-group', style }, el('label', { for: id }, label), control);
 }

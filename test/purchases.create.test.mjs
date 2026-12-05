@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
 import { createProduct, getProduct } from '../src/repo/products.mjs';
 import { createParty } from '../src/repo/parties.mjs';
+import { createSale } from '../src/repo/sales.mjs';
 import {
   createPurchase,
   getPurchase,
@@ -79,6 +80,28 @@ test('second purchase updates moving average: 10@10000 + 10@12000 => 20@11000', 
   const p = getProduct(db, productId);
   assert.equal(p.stock_qty, 20);
   assert.equal(p.avg_cost_twd, 11000);
+});
+
+test('backdated purchase recomputes later sale cost and current average', () => {
+  const { db, supplierId, productId } = setup();
+  createPurchase(db, basePayload(supplierId, [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
+  ], { exchange_rate: 1, date: '2026-12-01' }));
+  const customerId = createParty(db, 'customer', { name: '台中客戶' });
+  createSale(db, {
+    customer_id: customerId,
+    date: '2026-12-03',
+    tax_rate: 0,
+    items: [{ product_id: productId, qty: 2, price_unit: 'pcs', unit_price_twd: 20000 }],
+  });
+
+  createPurchase(db, basePayload(supplierId, [
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 },
+  ], { exchange_rate: 1, date: '2026-12-02' }));
+  assert.equal(countPurchases(db), 2);
+  assert.equal(getProduct(db, productId).stock_qty, 18);
+  assert.equal(getProduct(db, productId).avg_cost_twd, 11000);
+  assert.equal(Number(db.prepare('select cost_twd from sales').get().cost_twd), 22000);
 });
 
 test('same purchase multiple lines same product apply in line order', () => {

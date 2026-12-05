@@ -43,7 +43,7 @@ export function buildDashboardCards(d) {
 /** 總覽視圖：四張卡 + 最近進貨/銷貨 + 低庫存清單。 */
 export async function renderDashboard(element, params) {
   const _nowPeriod = periodFor(todayYmd());
-  const monthInput = el('input', { type: 'month', value: ymOfDate(_nowPeriod.end), style: { width: '150px' } });
+  const monthInput = el('input', { id: 'dashboard-month', type: 'month', value: ymOfDate(_nowPeriod.end), style: { width: '150px' } });
   const prevBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '← 上期');
   const nextBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '下期 →');
   const thisBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '本期');
@@ -51,7 +51,7 @@ export async function renderDashboard(element, params) {
 
   const toolbar = el('div', { class: 'toolbar', style: { marginBottom: '16px' } },
     el('div', { class: 'toolbar-group' },
-      el('span', { class: 'toolbar-label' }, '帳務期間'),
+      el('label', { class: 'toolbar-label', for: 'dashboard-month' }, '帳務期間月份'),
       prevBtn,
       monthInput,
       nextBtn,

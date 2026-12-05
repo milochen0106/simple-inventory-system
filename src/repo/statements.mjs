@@ -1,7 +1,7 @@
 // 月結帳單：預覽、建立、開立/付款/作廢、期間鎖定。
 //
 // 核心規則（spec §6.10、§8.7）：
-//  - 明細由 period_start ~ period_end 即時查詢產生，不另存快照。
+//  - 草稿明細即時查詢；開立時凍結完整顯示快照，避免日後主檔改名改變歷史帳單。
 //  - 客戶帳單：net/tax/gross 用 TWD 分；稅額按各列未稅金額分攤，保證直欄加總等於單據稅額。
 //  - 供應商帳單：net/tax/gross 用 CNY 分，另附匯率與台幣折算（ROUND(total_cny × rate)，不含關稅運費）。
 //  - issued 與 paid 都鎖定期間；鎖定範圍是「同類型＋同對象」。
@@ -281,16 +281,18 @@ export function createStatement(db, { type, party_id, period_start, period_end, 
 
   getParty(db, type, party_id); // NOT_FOUND if missing
 
-  const docNo = docNumber(db, type, endDate);
-  const finalLabel = label || periodFor(endDate).label;
-  const at = nowIso();
-
-  const result = db.prepare(`
-    insert into statements (type, party_id, period_start, period_end, label, doc_no, status, note, created_at, updated_at)
-    values (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
-  `).run(type, party_id, startDate, endDate, finalLabel, docNo, optionalText(note), at, at);
-
-  return Number(result.lastInsertRowid);
+  return tx(db, () => {
+    const docNo = docNumber(db, type, endDate);
+    const finalLabel = label || periodFor(endDate).label;
+    const at = nowIso();
+    const result = db.prepare(`
+      insert into statements (type, party_id, period_start, period_end, label, doc_no, status, note, created_at, updated_at)
+      values (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
+    `).run(type, party_id, startDate, endDate, finalLabel, docNo, optionalText(note), at, at);
+    const id = Number(result.lastInsertRowid);
+    writeAudit(db, { action: 'create', table: 'statements', recordId: id, after: getStatement(db, id) });
+    return id;
+  });
 }
 
 /**
@@ -314,6 +316,7 @@ export function setStatementStatus(db, id, status) {
 
     const from = stmt.status;
     if (from === status) return; // 冪等
+    const before = getStatement(db, id);
 
     const allowed =
       (from === 'draft' && status === 'issued')
@@ -330,9 +333,26 @@ export function setStatementStatus(db, id, status) {
 
     const now = nowIso();
     const updates = { status, updated_at: now };
-    if (status === 'issued') updates.issued_at = now;
+    if (status === 'issued') {
+      updates.issued_at = now;
+      const snapshot = previewStatement(db, {
+        type: stmt.type,
+        party_id: stmt.party_id,
+        start: stmt.period_start,
+        end: stmt.period_end,
+      });
+      updates.snapshot_json = JSON.stringify({
+        header: snapshot.header,
+        rows: snapshot.rows,
+        totals: snapshot.totals,
+      });
+    }
     if (status === 'paid') updates.paid_at = now;
-    if (status === 'draft') { updates.issued_at = null; updates.paid_at = null; }
+    if (status === 'draft') {
+      updates.issued_at = null;
+      updates.paid_at = null;
+      updates.snapshot_json = null;
+    }
 
     const setClause = Object.keys(updates).map((k) => `${k} = ?`).join(', ');
     const params = Object.values(updates);
@@ -378,6 +398,8 @@ export function setStatementStatus(db, id, status) {
         `).run(stmt.party_id, stmt.period_start, stmt.period_end, stmt.type, stmt.party_id, stmt.id);
       }
     }
+
+    writeAudit(db, { action: 'update', table: 'statements', recordId: id, before, after: getStatement(db, id) });
   });
 }
 
@@ -389,7 +411,9 @@ export function listStatements(db, { type = '' } = {}) {
     where.push('type = ?');
     params.push(type);
   }
-  const sql = `select * from statements ${where.length ? 'where ' + where.join(' and ') : ''} order by created_at desc`;
+  const sql = `select id, type, party_id, period_start, period_end, label, doc_no, status,
+                      issued_at, paid_at, note, created_at, updated_at
+                 from statements ${where.length ? 'where ' + where.join(' and ') : ''} order by created_at desc`;
   return db.prepare(sql).all(...params);
 }
 
@@ -399,13 +423,31 @@ export function getStatement(db, id) {
   if (!stmt) {
     throw new AppError(`找不到帳單（id：${id}）`, 'NOT_FOUND', { id });
   }
+  if (stmt.snapshot_json) {
+    const snapshot = JSON.parse(stmt.snapshot_json);
+    return {
+      ...snapshot,
+      header: {
+        ...snapshot.header,
+        doc_no: stmt.doc_no,
+        label: stmt.label,
+        type: stmt.type,
+        status: stmt.status,
+        issued_at: stmt.issued_at,
+      },
+    };
+  }
   const { header, rows, totals } = previewStatement(db, {
     type: stmt.type,
     party_id: stmt.party_id,
     start: stmt.period_start,
     end: stmt.period_end,
   });
-  return { header, rows, totals };
+  return {
+    header: { ...header, doc_no: stmt.doc_no, label: stmt.label, type: stmt.type, status: stmt.status },
+    rows,
+    totals,
+  };
 }
 
 /** 刪除帳單：作廢副作用同 setStatementStatus('draft')，再刪除單頭。 */
@@ -415,6 +457,7 @@ export function deleteStatement(db, id) {
     if (!stmt) {
       throw new AppError(`找不到帳單（id：${id}）`, 'NOT_FOUND', { id });
     }
+    const before = getStatement(db, id);
 
     const now = nowIso();
     if (stmt.type === 'customer') {
@@ -440,6 +483,8 @@ export function deleteStatement(db, id) {
             )
       `).run(stmt.party_id, stmt.period_start, stmt.period_end, stmt.type, stmt.party_id, stmt.id);
     }
+
+    writeAudit(db, { action: 'delete', table: 'statements', recordId: id, before, after: null });
 
     db.prepare('delete from statements where id = ?').run(id);
   });
