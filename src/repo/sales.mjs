@@ -236,11 +236,12 @@ export function createSale(db, payload = {}) {
     // 銷貨一律先記未收款；收款狀態由月結帳單（Task 8）統一更新。
     const result = db.prepare(
       `insert into sales
-         (doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd,
+         (doc_no, source_doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd,
           cost_twd, paid, paid_at, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, 0, 0, null, ?, ?, ?)`,
+       values (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, null, ?, ?, ?)`,
     ).run(
       docNo,
+      optionalText(data.source_doc_no),
       customer.id,
       date,
       taxRate,
@@ -255,6 +256,7 @@ export function createSale(db, payload = {}) {
     const id = Number(result.lastInsertRowid);
     issueItems(db, id, items);
     rebuildInventory(db, items.map((item) => item.product_id));
+    writeAudit(db, { action: 'create', table: 'sales', recordId: id, after: getSale(db, id) });
 
     return { id, doc_no: docNo };
   });
@@ -281,6 +283,7 @@ export function updateSale(db, id, payload = {}) {
 
   return tx(db, () => {
     const current = getSale(db, id);
+    const before = current;
     const { header } = current;
 
     const date = normalizeDate(pickValue(data, 'date', header.date));
@@ -362,6 +365,7 @@ export function updateSale(db, id, payload = {}) {
         ...(replacement ?? current.items).map((item) => item.product_id),
       ]);
     }
+    writeAudit(db, { action: 'update', table: 'sales', recordId: id, before, after: getSale(db, id) });
   });
 }
 

@@ -30,25 +30,45 @@ export function rebuildInventory(db, productIds) {
             join purchase_items pi on pi.purchase_id = p.id
            where pi.product_id = ?
           union all
-          select 'sale' as kind, 1 as kind_order, s.id as doc_id,
+          select 'sale' as kind, 2 as kind_order, s.id as doc_id,
                  s.doc_no, s.date, s.created_at, si.id as item_id,
                  si.qty, null as unit_cost, si.cost_twd as existing_cost
             from sales s
             join sale_items si on si.sale_id = s.id
            where si.product_id = ?
+          union all
+          select 'adjustment' as kind, 1 as kind_order, a.id as doc_id,
+                 a.doc_no, a.date, a.created_at, a.id as item_id,
+                 a.qty_delta as qty, a.unit_cost_twd as unit_cost, null as existing_cost
+            from inventory_adjustments a
+           where a.product_id = ?
         )
        order by date, created_at, kind_order, doc_id, item_id
-    `).all(product.id, product.id);
+    `).all(product.id, product.id, product.id);
 
     let stockQty = 0;
     let avgCost = 0;
     const checkedSales = new Set();
     for (const movement of movements) {
       const qty = Number(movement.qty);
-      if (movement.kind === 'purchase') {
+      if (movement.kind === 'purchase' || (movement.kind === 'adjustment' && qty > 0)) {
         const nextQty = stockQty + qty;
         avgCost = roundHalfUp((stockQty * avgCost + qty * Number(movement.unit_cost)) / nextQty);
         stockQty = nextQty;
+        continue;
+      }
+
+      if (movement.kind === 'adjustment') {
+        const removedQty = Math.abs(qty);
+        if (stockQty <= QTY_EPSILON || removedQty > stockQty + QTY_EPSILON) {
+          throw new AppError(
+            `庫存不足，無法依日期順序重算：${product.name} 的調整單 ${movement.doc_no} 要減少 ${removedQty} 個，當時庫存 ${stockQty} 個。`,
+            'CONFLICT',
+            [{ product_id: product.id, need: removedQty, have: stockQty, adjustment_id: movement.doc_id }],
+          );
+        }
+        stockQty += qty;
+        if (stockQty <= QTY_EPSILON) stockQty = 0;
         continue;
       }
 

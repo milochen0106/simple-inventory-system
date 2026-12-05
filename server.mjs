@@ -19,6 +19,7 @@ import * as purchasesRepo from './src/repo/purchases.mjs';
 import * as salesRepo from './src/repo/sales.mjs';
 import * as statementsRepo from './src/repo/statements.mjs';
 import * as statsRepo from './src/repo/stats.mjs';
+import * as inventoryAdjustmentsRepo from './src/repo/inventory-adjustments.mjs';
 import { seedIfEmpty } from './src/seed.mjs';
 
 // 檢查 node:sqlite 是否可用（需要 Node.js v22+）
@@ -56,6 +57,7 @@ function createRepo(db) {
     ...salesRepo,
     ...statementsRepo,
     ...statsRepo,
+    ...inventoryAdjustmentsRepo,
   };
 }
 

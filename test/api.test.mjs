@@ -75,13 +75,18 @@ test('HTTP API server', async (t) => {
 
     await t.test('CSV import accepts plain text, BOM, quoted commas, and multiline cells', async () => {
       const csv = '\uFEFFname,spec,note\r\n"測試,商品",R1,"第一行\n第二行"\r\n';
-      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=products`, {
+      const preview = await fetch(`${baseUrl}/api/settings/csv/preview?type=products`, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         body: csv,
       });
+      assert.equal(preview.status, 200);
+      assert.equal((await preview.json()).data.ready, 1);
+      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=products&confirm=1`, {
+        method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: csv,
+      });
       assert.equal(res.status, 200);
-      assert.deepEqual(await res.json(), { data: { imported: 1, failed: 0, total: 1 } });
+      assert.equal((await res.json()).data.imported, 1);
 
       const list = await (await fetch(`${baseUrl}/api/products?q=${encodeURIComponent('測試,商品')}`)).json();
       const product = list.data.find((item) => item.name === '測試,商品');
@@ -90,18 +95,36 @@ test('HTTP API server', async (t) => {
       assert.equal(details.data.note, '第一行\n第二行');
     });
 
-    await t.test('CSV import clearly rejects unsupported transaction imports', async () => {
-      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=sales`, {
+    await t.test('CSV transaction preview requires complete item-level format', async () => {
+      const res = await fetch(`${baseUrl}/api/settings/csv/preview?type=sales`, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         body: 'date,customer_name\n2026-12-01,客戶',
       });
       assert.equal(res.status, 400);
-      assert.match((await res.json()).error, /僅支援商品、供應商及客戶/);
+      assert.match((await res.json()).error, /缺少必要欄位/);
+    });
+
+    await t.test('purchase CSV groups item rows and skips an already-imported source document', async () => {
+      const supplierRes = await fetch(`${baseUrl}/api/suppliers`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'CSV 測試供應商' }),
+      });
+      assert.equal(supplierRes.status, 200);
+      const source = `CSV-P-${Date.now()}`;
+      const csv = `doc_no,date,supplier_name,exchange_rate,tax_rate,tax_in_cost,customs_duty_twd,freight_twd,paid,note,product_name,product_spec,product_material,qty,price_unit,unit_price_cny,item_note\n${source},2026-12-06,CSV 測試供應商,1,0,0,0,0,0,,O-Ring,20*2.4,NBR,1,pcs,100,`;
+      const previewRes = await fetch(`${baseUrl}/api/settings/csv/preview?type=purchases`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: csv });
+      assert.equal(previewRes.status, 200);
+      assert.equal((await previewRes.json()).data.ready, 1);
+      const importRes = await fetch(`${baseUrl}/api/settings/csv/import?type=purchases&confirm=1`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: csv });
+      assert.equal(importRes.status, 200);
+      assert.equal((await importRes.json()).data.imported, 1);
+      const duplicate = await fetch(`${baseUrl}/api/settings/csv/preview?type=purchases`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: csv });
+      assert.equal((await duplicate.json()).data.skipped, 1);
     });
 
     await t.test('CSV import rejects oversized files with a clear message', async () => {
-      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=products`, {
+      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=products&confirm=1`, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         body: 'x'.repeat(5 * 1024 * 1024 + 1),

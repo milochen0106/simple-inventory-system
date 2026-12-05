@@ -1168,6 +1168,82 @@ tr.row-selected td {
   body::before { display: none; }
 }
 
+/* SAP enterprise baseline (DESIGN.md): neutral work surfaces, restrained blue action color. */
+:root {
+  --bg: #f5f6f7;
+  --bg-deep: #e9ecef;
+  --surface: #ffffff;
+  --surface-alt: #f7f8f9;
+  --ink: #1d2d3e;
+  --ink-soft: #354a5f;
+  --muted: #52677d;
+  --muted-light: #62778a;
+  --border: #d5dadd;
+  --border-strong: #8996a0;
+  --primary: #0057d2;
+  --primary-hover: #0040a8;
+  --primary-soft: #e5f0ff;
+  --primary-muted: #cce0ff;
+  --purchase: #0057d2;
+  --purchase-soft: #e5f0ff;
+  --sale: #0070f2;
+  --sale-soft: #e5f0ff;
+  --danger: #bb0000;
+  --danger-hover: #8e0000;
+  --danger-soft: #ffebeb;
+  --success: #256f3a;
+  --warning: #8d5f00;
+  --warning-soft: #fff3cd;
+  --nav-bg: #f5f6f7;
+  --nav-bg-deep: #e9ecef;
+  --nav-text: #354a5f;
+  --nav-muted: #52677d;
+  --nav-active: #0057d2;
+  --radius: 2px;
+  --radius-lg: 2px;
+  --shadow-sm: none;
+  --shadow-card: none;
+}
+
+body::before { display: none; }
+nav { border-right: 1px solid var(--border); }
+.nav-brand { background: transparent; border-color: var(--border); }
+.nav-brand-icon { color: #fff; border: 0; border-radius: 2px; background: var(--primary); box-shadow: none; }
+.nav-brand-name { color: var(--ink); }
+.nav-brand-sub { color: var(--muted); }
+.nav-list a { color: var(--nav-text); border-radius: 2px; }
+.nav-list a:hover { background: #e5e9ec; color: var(--ink); }
+.nav-list a.active { background: #e5f0ff; color: #0040a8; font-weight: 600; }
+.nav-list a.active::before { background: var(--primary); border-radius: 0; }
+.nav-footer { color: #40576c; border-color: var(--border); }
+.nav-footer .nav-footer-ver { color: #354a5f; }
+.page-header { border-color: var(--border); }
+.stat-card, .form-section, .section, .modal, .table-wrap, .detail-panel { box-shadow: none; border-radius: 2px; }
+.btn-primary { background: var(--primary); border-color: var(--primary); }
+.btn-primary:hover { background: var(--primary-hover); }
+.btn, input, select, textarea { border-radius: 2px; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
+  outline: 3px solid #0057d2;
+  outline-offset: 2px;
+}
+button[hidden], [hidden] { display: none !important; }
+.audit-json { max-width: 420px; max-height: 280px; overflow: auto; white-space: pre-wrap; font-size: 12px; color: var(--ink); }
+
+@media (max-width: 720px) {
+  #app { height: auto; min-height: 100vh; }
+  nav { flex-shrink: 0; overflow: hidden; }
+  .nav-brand { padding: 10px 14px; }
+  .nav-brand-icon { width: 30px; height: 30px; }
+  .nav-list { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-inline: contain; }
+  .nav-list a { white-space: nowrap; min-height: 42px; }
+  .nav-footer { display: none; }
+  main { flex: 1 0 auto; min-height: auto; padding: 16px 12px 32px; }
+  .page-title { font-size: 24px; }
+  .toolbar { flex-wrap: wrap; }
+  .table-wrap { max-width: calc(100vw - 24px); }
+  .form-grid { grid-template-columns: 1fr; }
+}
+
 /* ========== 工具類 ========== */
 .text-right { text-align: right; }
 .text-muted { color: var(--muted); }

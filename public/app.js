@@ -5,6 +5,7 @@ import { el, parseHash, money, mount } from './lib/dom.mjs';
 const VIEWS = {
   dashboard: () => import('./views/dashboard.js'),
   products: () => import('./views/products.js'),
+  'inventory-adjustments': () => import('./views/inventory-adjustments.js'),
   purchases: () => import('./views/purchases.js'),
   sales: () => import('./views/sales.js'),
   suppliers: () => import('./views/suppliers.js'),
@@ -16,6 +17,7 @@ const VIEWS = {
 const NAV_ITEMS = [
   { hash: '#/dashboard', label: '總覽', icon: 'dashboard' },
   { hash: '#/products', label: '商品庫存', icon: 'box' },
+  { hash: '#/inventory-adjustments', label: '庫存調整', icon: 'in' },
   { hash: '#/purchases', label: '進貨紀錄', icon: 'in' },
   { hash: '#/sales', label: '銷貨紀錄', icon: 'out' },
   { hash: '#/suppliers', label: '供應商', icon: 'truck' },

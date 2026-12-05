@@ -10,7 +10,7 @@ test('migrate creates all tables and is idempotent', () => {
   ).all().map(r => r.name);
   for (const t of ['products','suppliers','customers','purchases','purchase_items',
                    'sales','sale_items',
-                   'statements','settings','doc_sequences','audit_log']) {
+                   'statements','inventory_adjustments','settings','doc_sequences','audit_log']) {
     assert.ok(names.includes(t), `missing table ${t}`);
   }
   for (const removed of ['stock_' + 'lots', 'sale_' + 'allocations']) {
@@ -31,7 +31,7 @@ test('migrate creates all tables and is idempotent', () => {
   }
 });
 
-test('v2 to v3 migration preserves purchase and sale rows with foreign keys enabled', () => {
+test('v2 to current migration preserves documents and adds replay features with foreign keys enabled', () => {
   const db = openDb();
   db.prepare("insert into products (id, name) values (1, '產品')").run();
   db.prepare("insert into suppliers (id, name) values (1, '供應商')").run();
@@ -43,9 +43,12 @@ test('v2 to v3 migration preserves purchase and sale rows with foreign keys enab
   db.exec('PRAGMA user_version = 2');
 
   assert.doesNotThrow(() => migrate(db));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 4);
   assert.equal(db.prepare('select count(*) n from purchase_items').get().n, 1);
   assert.equal(db.prepare('select count(*) n from sale_items').get().n, 1);
+  assert.ok(db.prepare('pragma table_info(statements)').all().some((row) => row.name === 'snapshot_json'));
+  assert.ok(db.prepare('pragma table_info(purchases)').all().some((row) => row.name === 'source_doc_no'));
+  assert.equal(db.prepare("select name from sqlite_master where type='table' and name='inventory_adjustments'").get().name, 'inventory_adjustments');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
 });
 
@@ -62,6 +65,7 @@ test('nextDocNo increments per day and resets on new day', () => {
   assert.equal(nextDocNo(db, 'purchase', '2026-12-03'), 'P20261203-002');
   assert.equal(nextDocNo(db, 'purchase', '2026-12-04'), 'P20261204-001');
   assert.equal(nextDocNo(db, 'sale', '2026-12-03'), 'S20261203-001');
+  assert.equal(nextDocNo(db, 'adjustment', '2026-12-03'), 'A20261203-001');
 });
 
 test('tx rolls back on throw', () => {

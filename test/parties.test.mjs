@@ -142,6 +142,19 @@ test('deleteParty removes an unreferenced party', () => {
   );
 });
 
+test('party create, update, and delete audit before/after values', () => {
+  const db = openDb();
+  const id = createParty(db, 'supplier', { name: '稽核供應商' });
+  updateParty(db, 'supplier', id, { phone: '02-1234-5678' });
+  deleteParty(db, 'supplier', id);
+  const events = db.prepare("select action, before_json, after_json from audit_log where table_name='suppliers' order by id").all();
+  assert.deepEqual(events.map((event) => event.action), ['create', 'update', 'delete']);
+  assert.equal(JSON.parse(events[0].after_json).name, '稽核供應商');
+  assert.equal(JSON.parse(events[1].before_json).phone, null);
+  assert.equal(JSON.parse(events[1].after_json).phone, '02-1234-5678');
+  assert.equal(events[2].after_json, null);
+});
+
 test('create/get/list party includes mobile, fax, address', () => {
   const db = openDb();
   const id = createParty(db, 'supplier', {

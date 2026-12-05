@@ -7,6 +7,7 @@ import { createPurchase } from '../src/repo/purchases.mjs';
 import { createSale } from '../src/repo/sales.mjs';
 import { dashboard, productHistory, partyLedger } from '../src/repo/stats.mjs';
 import { getParty } from '../src/repo/parties.mjs';
+import { createInventoryAdjustment } from '../src/repo/inventory-adjustments.mjs';
 
 function setup() {
   const db = openDb();
@@ -152,6 +153,16 @@ test('productHistory purchases include exchange_rate and unit cost', () => {
   assert.equal(h.purchases[0].exchange_rate, 4.35);
   assert.equal(h.purchases[0].unit_cost_twd, 612);
   assert.equal(h.purchases[0].supplier_name, '義烏供應商');
+});
+
+test('productHistory includes opening and stock adjustment events', () => {
+  const { db, productId } = setup();
+  createInventoryAdjustment(db, { product_id: productId, date: '2026-10-01', qty_delta: 25, unit_cost_twd: 500, reason: 'opening' });
+  createInventoryAdjustment(db, { product_id: productId, date: '2026-10-02', qty_delta: -2, reason: 'count' });
+  const history = productHistory(db, productId);
+  assert.equal(history.adjustments.length, 2);
+  assert.equal(history.adjustments[0].qty_delta, 25);
+  assert.equal(history.adjustments[1].unit_cost_twd, null);
 });
 
 test('partyLedger totals reconcile with getParty totals', () => {

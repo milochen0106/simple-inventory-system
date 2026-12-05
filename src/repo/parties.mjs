@@ -1,7 +1,7 @@
 // 供應商 / 客戶主檔 CRUD。
 // 兩張表結構相同，對外共用一支 API。表名只從下方常數取得，任何情況都不把使用者輸入拼進 SQL 的表名。
 import { AppError } from '../errors.mjs';
-import { nowIso, tx } from '../db.mjs';
+import { nowIso, tx, writeAudit } from '../db.mjs';
 
 const PARTY_TABLES = Object.freeze({
   supplier: 'suppliers',
@@ -277,22 +277,25 @@ export function createParty(db, kind, data = {}) {
   const name = requireName(data.name);
   const paymentType = normalizePaymentType(kind, data.payment_type);
 
-  const result = db.prepare(
-    `insert into ${table} (name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active)
-          values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-  ).run(
-    name,
-    optionalText(data.contact),
-    optionalText(data.phone),
-    optionalText(data.mobile),
-    optionalText(data.fax),
-    optionalText(data.address),
-    optionalText(data.tax_id),
-    paymentType,
-    optionalText(data.note),
-  );
-
-  return Number(result.lastInsertRowid);
+  return tx(db, () => {
+    const result = db.prepare(
+      `insert into ${table} (name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active)
+            values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+    ).run(
+      name,
+      optionalText(data.contact),
+      optionalText(data.phone),
+      optionalText(data.mobile),
+      optionalText(data.fax),
+      optionalText(data.address),
+      optionalText(data.tax_id),
+      paymentType,
+      optionalText(data.note),
+    );
+    const id = Number(result.lastInsertRowid);
+    writeAudit(db, { action: 'create', table, recordId: id, after: getParty(db, kind, id) });
+    return id;
+  });
 }
 
 /**
@@ -304,9 +307,9 @@ export function createParty(db, kind, data = {}) {
  * @param {object} data
  */
 export function updateParty(db, kind, id, data = {}) {
+  return tx(db, () => {
   const table = partyTable(kind);
-  const exists = db.prepare(`select id from ${table} where id = ?`).get(id);
-  if (!exists) throw notFound(kind, id);
+  const before = getParty(db, kind, id);
 
   const sets = [];
   const params = [];
@@ -352,12 +355,16 @@ export function updateParty(db, kind, id, data = {}) {
     params.push(normalizeIsActive(data.is_active));
   }
 
-  if (sets.length === 0) return;
+  if (sets.length === 0) return before;
 
   sets.push('updated_at = ?');
   params.push(nowIso(), id);
 
   db.prepare(`update ${table} set ${sets.join(', ')} where id = ?`).run(...params);
+  const after = getParty(db, kind, id);
+  writeAudit(db, { action: 'update', table, recordId: id, before, after });
+  return after;
+  });
 }
 
 /**
@@ -372,8 +379,7 @@ export function deleteParty(db, kind, id) {
   const docs = PARTY_DOCS[kind];
 
   tx(db, () => {
-    const exists = db.prepare(`select id from ${table} where id = ?`).get(id);
-    if (!exists) throw notFound(kind, id);
+    const before = getParty(db, kind, id);
 
     const docRefs = Number(
       db.prepare(`select count(*) as c from ${docs.table} where ${docs.column} = ?`).get(id).c,
@@ -398,5 +404,6 @@ export function deleteParty(db, kind, id) {
     }
 
     db.prepare(`delete from ${table} where id = ?`).run(id);
+    writeAudit(db, { action: 'delete', table, recordId: id, before, after: null });
   });
 }

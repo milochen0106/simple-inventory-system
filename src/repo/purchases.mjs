@@ -273,12 +273,13 @@ export function createPurchase(db, payload = {}) {
 
     const result = db.prepare(
       `insert into purchases
-         (doc_no, supplier_id, date, exchange_rate, tax_rate, tax_in_cost,
+         (doc_no, source_doc_no, supplier_id, date, exchange_rate, tax_rate, tax_in_cost,
           subtotal_cny, tax_cny, total_cny, customs_duty_twd, freight_twd,
           total_cost_twd, paid, paid_at, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       docNo,
+      optionalText(data.source_doc_no),
       supplier.id,
       date,
       exchangeRate,
@@ -300,6 +301,7 @@ export function createPurchase(db, payload = {}) {
     const id = Number(result.lastInsertRowid);
     insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
     rebuildInventory(db, items.map((item) => item.product_id));
+    writeAudit(db, { action: 'create', table: 'purchases', recordId: id, after: getPurchase(db, id) });
 
     return { id, doc_no: docNo };
   });
@@ -361,6 +363,7 @@ export function updatePurchase(db, id, payload = {}) {
 
   return tx(db, () => {
     const current = getPurchase(db, id);
+    const before = current;
     const header = current.header;
 
     const merged = {
@@ -487,6 +490,7 @@ export function updatePurchase(db, id, payload = {}) {
     }
 
     if (costChanged || dateChanged) rebuildInventory(db, inventoryProductIds);
+    writeAudit(db, { action: 'update', table: 'purchases', recordId: id, before, after: getPurchase(db, id) });
   });
 }
 
