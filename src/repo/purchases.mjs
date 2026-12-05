@@ -18,7 +18,7 @@ import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 
-const PRICE_UNITS = new Set(['pcs', '100pcs']);
+const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
 // 與 src/db.mjs 的 parseDate 相同規則；該函式未匯出，這裡內嵌一份。
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;

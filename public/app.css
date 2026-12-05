@@ -989,7 +989,7 @@ tr.row-sale > td:first-child::before { background: var(--sale); }
 
 .line-item-row {
   display: grid;
-  grid-template-columns: minmax(180px, 2fr) 100px 130px 90px 110px auto;
+  grid-template-columns: minmax(200px, 2fr) 100px 130px 90px 120px auto;
   gap: 8px;
   align-items: center;
   padding: 10px 12px;
@@ -998,21 +998,39 @@ tr.row-sale > td:first-child::before { background: var(--sale); }
   border-radius: var(--radius);
 }
 
+.line-item-row > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 .line-item-row input,
 .line-item-row select {
   width: 100%;
   padding: 7px 8px;
   font-size: 13px;
+  line-height: 1.4;
+  min-height: 34px;
+  box-sizing: border-box;
+}
+
+.line-item-row span {
+  font-size: 13px;
+  line-height: 1.4;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
 }
 
 .line-item-header {
   display: grid;
-  grid-template-columns: minmax(180px, 2fr) 100px 130px 90px 110px auto;
+  grid-template-columns: minmax(200px, 2fr) 100px 130px 90px 120px auto;
   gap: 8px;
   padding: 0 12px 8px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--muted);
+  align-items: center;
 }
 
 @media (max-width: 1100px) {

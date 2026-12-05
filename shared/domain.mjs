@@ -75,14 +75,14 @@ export function parseAmount(input, label = '數值') {
 
 /**
  * 單行金額（分）。
- * priceUnit='pcs' 表示單價為「每個」；'100pcs' 表示單價為「每 100 個」。
+ * priceUnit='pcs' 表示單價為「每個」；'set' 表示單價為「每組」；'100pcs' 表示單價為「每 100 個」。
  * @param {number} qty 數量（可為小數）
  * @param {number} unitPriceCents 單價（分）
- * @param {'pcs'|'100pcs'} [priceUnit='pcs']
+ * @param {'pcs'|'set'|'100pcs'} [priceUnit='pcs']
  * @returns {number} 分
  */
 export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs') {
-  if (priceUnit !== 'pcs' && priceUnit !== '100pcs') {
+  if (priceUnit !== 'pcs' && priceUnit !== 'set' && priceUnit !== '100pcs') {
     throw new AppError(`「計價單位」不支援：${priceUnit}`);
   }
   const divisor = priceUnit === '100pcs' ? 100 : 1;

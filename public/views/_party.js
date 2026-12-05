@@ -161,6 +161,7 @@ async function renderPartyList(kind, element) {
       el('th', {}, '地址'),
       ...extraCols,
       el('th', { class: 'numeric' }, kind === 'supplier' ? '未付款' : '未收款'),
+      ...(kind === 'customer' ? [el('th', {}, '本期收付')] : []),
       el('th', {}, '狀態'),
       el('th', {}, '操作'),
     ].filter(Boolean);
@@ -191,13 +192,16 @@ async function renderPartyList(kind, element) {
         ),
         ...(kind === 'supplier'
           ? []
-          : [el('td', {},
-            el('div', { style: { marginTop: '4px' } },
-              el('span', { class: 'badge badge-ok' }, row.this_month_received > 0 ? row.this_month_received : 0),
-              el('span', { style: { marginLeft: '8px' } }, '本月已收'),
-              el('br'),
-              el('span', { class: 'badge badge-warn' }, row.last_month_unreceived > 0 ? row.last_month_unreceived : 0),
-              el('span', { style: { marginLeft: '8px' } }, '上月未付')
+          : [el('td', { style: { fontSize: '13px', lineHeight: '1.4' } },
+            el('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+              el('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' } },
+                el('span', { class: 'badge badge-ok' }, String(row.this_month_received > 0 ? row.this_month_received : 0)),
+                el('span', { style: { fontSize: '11px', color: 'var(--muted)', whiteSpace: 'nowrap' } }, '本期收'),
+              ),
+              el('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' } },
+                el('span', { class: row.last_month_unreceived > 0 ? 'badge badge-warn' : 'badge badge-muted' }, String(row.last_month_unreceived > 0 ? row.last_month_unreceived : 0)),
+                el('span', { style: { fontSize: '11px', color: 'var(--muted)', whiteSpace: 'nowrap' } }, '上期未付'),
+              ),
             )
           )
         ]),

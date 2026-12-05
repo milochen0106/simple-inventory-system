@@ -29,8 +29,11 @@ export function buildDashboardCards(d) {
   const range = `${period.start.slice(5).replace('-', '/')} – ${period.end.slice(5).replace('-', '/')}`;
   const label = period.label || `${period.end.slice(0, 7)} 月結`;
 
+  // 進貨總額使用 TWD 總成本（total_cost_twd），因為進貨已換算為台幣結算
+  const purchaseNetTwd = purchases.net_twd ?? 0;
+
   return [
-    { label: '進貨總額', periodLabel: label, range, value: twdMoney(purchases.net), subtitle: `${purchases.count} 筆進貨（未稅，CNY 折算顯示於明細）`, tone: '' },
+    { label: '進貨總額', periodLabel: label, range, value: twdMoney(purchaseNetTwd), subtitle: `${purchases.count} 筆進貨（未稅，台幣總成本）`, tone: '' },
     { label: '銷貨總額', periodLabel: label, range, value: twdMoney(sales.net), subtitle: `${sales.count} 筆銷貨（未稅）`, tone: 'is-accent' },
     { label: '毛利', periodLabel: label, range, value: twdMoney(gross_profit), subtitle: `毛利率 ${margin}%`, tone: gross_profit < 0 ? 'is-danger' : '' },
     { label: '待收款', periodLabel: label, range, value: twdMoney(receivable), subtitle: '本期未收款金額（含稅）', tone: Number(receivable) > 0 ? 'is-warn' : '' },

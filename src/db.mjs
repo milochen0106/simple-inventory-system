@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -68,9 +68,10 @@ export function migrate(db) {
     );
   }
 
-  if (current > 0 && current < SCHEMA_VERSION) {
+  // v1 資料庫沒有自動遷移路徑（只有 v2→v3 有遷移），必須手動重建。
+  if (current > 0 && current < SCHEMA_VERSION && current !== SCHEMA_VERSION - 1) {
     throw new AppError(
-      `資料庫結構版本（${current}）與本程式版本（${SCHEMA_VERSION}）不相容，且 v1.2.0 採用新資料結構。請備份後刪除舊資料庫檔案（data/inventory.db*）重新建立，不會自動刪除您的資料。`,
+      `資料庫結構版本（${current}）與本程式版本（${SCHEMA_VERSION}）不相容，且無自動遷移路徑。請備份後刪除舊資料庫檔案重新建立。`,
       'CONFLICT',
       { current, supported: SCHEMA_VERSION },
     );
@@ -80,10 +81,80 @@ export function migrate(db) {
   // 避免中途失敗留下半套資料表。
   tx(db, () => {
     db.exec(SCHEMA_SQL);
+
+    // v2 → v3：重建帶 CHECK 條件的表，以支援 'set' 計價單位。
+    // CREATE TABLE IF NOT EXISTS 不會修改現有表，故需顯式重建。
+    if (current === 2) {
+      rebuildTablesWithSetUnit(db);
+    }
+
     if (current < SCHEMA_VERSION) {
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     }
   });
+}
+
+/** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */
+function rebuildTablesWithSetUnit(db) {
+  // products
+  db.exec(`
+    CREATE TABLE products_new (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      name         TEXT    NOT NULL,
+      spec         TEXT,
+      material     TEXT,
+      price_unit   TEXT    NOT NULL DEFAULT 'pcs' CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+      safety_stock REAL    NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
+      stock_qty    REAL    NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+      avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
+      note         TEXT,
+      is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    INSERT INTO products_new (id, name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_twd, note, is_active, created_at, updated_at)
+      SELECT id, name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_twd, note, is_active, created_at, updated_at FROM products;
+    DROP TABLE products;
+    ALTER TABLE products_new RENAME TO products;
+  `);
+
+  // purchase_items
+  db.exec(`
+    CREATE TABLE purchase_items_new (
+      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+      purchase_id          INTEGER NOT NULL REFERENCES purchases (id) ON DELETE CASCADE,
+      product_id           INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      qty                  REAL    NOT NULL CHECK (qty > 0),
+      price_unit           TEXT    NOT NULL DEFAULT 'pcs' CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+      unit_price_cny       INTEGER NOT NULL,
+      amount_cny           INTEGER NOT NULL,
+      landed_unit_cost_twd INTEGER NOT NULL,
+      note                 TEXT
+    );
+    INSERT INTO purchase_items_new (id, purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd, note)
+      SELECT id, purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd, note FROM purchase_items;
+    DROP TABLE purchase_items;
+    ALTER TABLE purchase_items_new RENAME TO purchase_items;
+  `);
+
+  // sale_items
+  db.exec(`
+    CREATE TABLE sale_items_new (
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      sale_id        INTEGER NOT NULL REFERENCES sales (id) ON DELETE CASCADE,
+      product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      qty            REAL    NOT NULL CHECK (qty > 0),
+      price_unit     TEXT    NOT NULL DEFAULT 'pcs' CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+      unit_price_twd INTEGER NOT NULL,
+      amount_twd     INTEGER NOT NULL,
+      cost_twd       INTEGER NOT NULL DEFAULT 0,
+      note           TEXT
+    );
+    INSERT INTO sale_items_new (id, sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd, note)
+      SELECT id, sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd, note FROM sale_items;
+    DROP TABLE sale_items;
+    ALTER TABLE sale_items_new RENAME TO sale_items;
+  `);
 }
 
 let savepointSeq = 0;

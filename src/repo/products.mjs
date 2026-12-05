@@ -5,7 +5,7 @@
 import { AppError } from '../errors.mjs';
 import { nowIso, tx } from '../db.mjs';
 
-const PRICE_UNITS = new Set(['pcs', '100pcs']);
+const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
 function requireName(value) {
   if (typeof value !== 'string' || value.trim() === '') {

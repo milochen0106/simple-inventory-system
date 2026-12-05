@@ -79,6 +79,13 @@ test('buildPurchaseTotals adds tax into cost when tax_in_cost is true', () => {
   assert.equal(t.total_cost_twd, 10000 * 4.3 + 2150);
 });
 
+test('buildPurchaseTotals excludes tax from cost for overseas imports', () => {
+  const t = buildPurchaseTotals({ exchange_rate: 4.3, tax_rate: 0.05, tax_in_cost: true,
+    import_mode: 'overseas', customs_duty_twd: 0, freight_twd: 0,
+    items: [{ qty: 100, unit_price_cny: 100, price_unit: 'pcs' }] });
+  assert.equal(t.total_cost_twd, 10000 * 4.3);
+});
+
 test('form rejects a line with qty 0 before sending', () => {
   const result = validatePurchaseForm({ items: [{ qty: 0 }] });
   assert.equal(result.ok, false);

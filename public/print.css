@@ -32,15 +32,19 @@
     display: block !important;
   }
 
-  /* 只顯示預覽區塊 */
+  /* 只顯示預覽區塊（確保 Windows 印表機可預覽） */
   #statements-preview-wrap {
     display: block !important;
+    visibility: visible !important;
   }
 
-  .card {
-    border: none !important;
+  /* 對帳單卡片：列印時保留邊框，避免內容飛邊 */
+  #statements-preview-wrap .card {
+    border: 1px solid #333 !important;
     box-shadow: none !important;
-    padding: 0 !important;
+    padding: 16px !important;
+    background: #fff !important;
+    page-break-inside: auto !important;
   }
 
   .table-wrap {
@@ -85,6 +89,15 @@
 
   .statement-header {
     margin-bottom: 12px;
+  }
+
+  /* 狀態徽章在列印時確保文字可見（背景色可能不列印） */
+  .badge {
+    border: 1px solid #333 !important;
+    color: #000 !important;
+    background: #fff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   /* 每頁頁碼 */

@@ -7,9 +7,82 @@
 
 import { AppError } from '../errors.mjs';
 import { backupDb, pruneBackups } from '../backup.mjs';
-import { createReadStream, readdirSync } from 'node:fs';
+import { createReadStream, readdirSync, writeFileSync } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+
+/** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
+function csvField(value) {
+  const s = value == null ? '' : String(value);
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+/** 將記錄陣列轉為 CSV 文字（第一列為標題）。 */
+function toCsv(rows, fields) {
+  const lines = [fields.map((f) => csvField(f)).join(',')];
+  for (const row of rows) {
+    lines.push(fields.map((f) => csvField(row[f])).join(','));
+  }
+  return lines.join('\r\n');
+}
+
+/** 簡單 CSV 解析器：處理引號、逗號、換行。回傳 { headers, rows }。 */
+function parseCsvText(text) {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
+  if (lines.length === 0) return { headers: [], rows: [] };
+  const headers = parseCsvLine(lines[0]);
+  const rows = [];
+  for (let i = 1; i < lines.length; i++) {
+    const values = parseCsvLine(lines[i]);
+    const obj = {};
+    for (let j = 0; j < headers.length; j++) {
+      obj[headers[j]] = values[j] ?? '';
+    }
+    rows.push(obj);
+  }
+  return { headers, rows };
+}
+
+/** 解析單一 CSV 行（處理引號內的逗號）。 */
+function parseCsvLine(line) {
+  const fields = [];
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === '"') {
+      i++;
+      let field = '';
+      while (i < line.length) {
+        if (line[i] === '"') {
+          if (i + 1 < line.length && line[i + 1] === '"') {
+            field += '"';
+            i += 2;
+          } else {
+            i++;
+            break;
+          }
+        } else {
+          field += line[i];
+          i++;
+        }
+      }
+      fields.push(field);
+      if (i < line.length && line[i] === ',') i++;
+    } else {
+      const comma = line.indexOf(',', i);
+      if (comma === -1) {
+        fields.push(line.slice(i));
+        i = line.length;
+      } else {
+        fields.push(line.slice(i, comma));
+        i = comma + 1;
+      }
+    }
+  }
+  return fields;
+}
 
 const STATUS_BY_CODE = {
   BAD_REQUEST: 400,
@@ -438,6 +511,130 @@ export function createRoutes({ router, repo, db }) {
       'select at, action, table_name, record_id, note from audit_log order by at desc limit ?',
     ).all(limit);
     sendJson(res, 200, { data: rows });
+  });
+
+  // ---------- CSV 匯出 / 匯入 ----------
+  router.add('GET', '/api/settings/csv/export', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const type = q.type ?? '';
+    let csv = '';
+    let filename = '';
+
+    if (type === 'products') {
+      const rows = r.listProducts(db, { includeInactive: true });
+      csv = toCsv(rows, ['id', 'name', 'spec', 'material', 'price_unit', 'safety_stock', 'note', 'is_active']);
+      filename = '進銷存-商品.csv';
+    } else if (type === 'suppliers') {
+      const rows = r.listParties(db, 'supplier', { includeInactive: true });
+      csv = toCsv(rows, ['id', 'name', 'contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'payment_type', 'note', 'is_active']);
+      filename = '進銷存-供應商.csv';
+    } else if (type === 'customers') {
+      const rows = r.listParties(db, 'customer', { includeInactive: true });
+      csv = toCsv(rows, ['id', 'name', 'contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'note', 'is_active']);
+      filename = '進銷存-客戶.csv';
+    } else if (type === 'purchases') {
+      const rows = r.listPurchases(db, { includeInactive: true });
+      csv = toCsv(rows, ['id', 'doc_no', 'supplier_id', 'date', 'exchange_rate', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'note']);
+      filename = '進銷存-進貨單.csv';
+    } else if (type === 'sales') {
+      const rows = r.listSales(db, { includeInactive: true });
+      csv = toCsv(rows, ['id', 'doc_no', 'customer_id', 'date', 'tax_rate', 'paid', 'note']);
+      filename = '進銷存-銷貨單.csv';
+    } else {
+      sendJson(res, 400, { error: '不支援的資料類型' });
+      return;
+    }
+
+    const bom = '\uFEFF'; // UTF-8 BOM，讓 Excel 正確顯示中文
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${encodeURIComponent(filename)}"`,
+      'Content-Length': Buffer.byteLength(bom + csv),
+    });
+    res.end(bom + csv);
+  });
+
+  router.add('POST', '/api/settings/csv/import', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const type = q.type ?? '';
+    const body = await readJsonBody(req);
+    // import endpoint 接收純文字 body（readJsonBody 會失敗，因為 body 不是 JSON）
+    // 改為直接讀取 raw body
+    let rawBody = '';
+    await new Promise((resolve, reject) => {
+      req.on('data', (chunk) => { rawBody += chunk; });
+      req.on('end', resolve);
+      req.on('error', reject);
+    });
+
+    let parsed;
+    try {
+      parsed = parseCsvText(rawBody);
+    } catch {
+      sendJson(res, 400, { error: 'CSV 格式無法解析' });
+      return;
+    }
+
+    const rows = parsed.rows;
+    let imported = 0;
+    let failed = 0;
+
+    try {
+      tx(db, () => {
+        for (const row of rows) {
+          try {
+            if (type === 'products') {
+              r.createProduct(db, {
+                name: row.name,
+                spec: row.spec || null,
+                material: row.material || null,
+                price_unit: row.price_unit || 'pcs',
+                safety_stock: Number(row.safety_stock || 0),
+                note: row.note || null,
+              });
+            } else if (type === 'suppliers') {
+              r.createParty(db, 'supplier', {
+                name: row.name,
+                contact: row.contact || null,
+                phone: row.phone || null,
+                mobile: row.mobile || null,
+                fax: row.fax || null,
+                address: row.address || null,
+                tax_id: row.tax_id || null,
+                payment_type: row.payment_type || 'monthly',
+                note: row.note || null,
+              });
+            } else if (type === 'customers') {
+              r.createParty(db, 'customer', {
+                name: row.name,
+                contact: row.contact || null,
+                phone: row.phone || null,
+                mobile: row.mobile || null,
+                fax: row.fax || null,
+                address: row.address || null,
+                tax_id: row.tax_id || null,
+                note: row.note || null,
+              });
+            } else if (type === 'purchases' || type === 'sales') {
+              // 進銷貨單匯入需要關聯對象與明細，這裡僅建立單頭，明細需後續補登
+              failed += rows.length;
+              throw new Error('進銷貨單匯入需包含明細，請先匯入主檔資料');
+            } else {
+              failed++;
+              continue;
+            }
+            imported++;
+          } catch {
+            failed++;
+          }
+        }
+      });
+    } catch (err) {
+      sendJson(res, 500, { error: err.message || '匯入失敗' });
+      return;
+    }
+
+    sendJson(res, 200, { data: { imported, failed, total: rows.length } });
   });
 
   return r;
