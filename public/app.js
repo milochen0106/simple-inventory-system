@@ -73,12 +73,17 @@ function buildNav() {
     el('div', { class: 'nav-section-label' }, '功能選單'),
     el('ul', { class: 'nav-list' }, ...items),
     el('div', { class: 'nav-footer' },
-      el('span', { class: 'nav-footer-ver' }, 'v1.6.1 離線版'),
+      el('span', { class: 'nav-footer-ver' }, 'v1.6.2 離線版'),
       el('span', {}, '零依賴 · 本機資料'),
       el('button', { class: 'theme-toggle', type: 'button', 'aria-label': '切換深色模式', onclick: () => {
         const dark = document.documentElement.dataset.theme !== 'dark';
         document.documentElement.dataset.theme = dark ? 'dark' : 'light';
         localStorage.setItem('inventory-theme', dark ? 'dark' : 'light');
+        const activeLink = document.querySelector('.nav-list a.active');
+        if (activeLink) {
+          activeLink.style.backgroundColor = dark ? '#203f59' : '';
+          activeLink.style.color = dark ? '#d7edff' : '';
+        }
         document.querySelector('.theme-toggle').textContent = dark ? '☀️ 淺色模式' : '🌙 深色模式';
       } }, localStorage.getItem('inventory-theme') === 'dark' ? '☀️ 淺色模式' : '🌙 深色模式'),
     ),
@@ -120,6 +125,10 @@ function renderApp() {
     if (link.getAttribute('href') === navHash) {
       link.classList.add('active');
       link.setAttribute('aria-current', 'page');
+      if (document.documentElement.dataset.theme === 'dark') {
+        link.style.backgroundColor = '#203f59';
+        link.style.color = '#d7edff';
+      }
     }
   }
 
