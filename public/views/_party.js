@@ -1,6 +1,6 @@
 // 供應商／客戶共用：供應商／客戶詳情的骨架與純函式。
 import { api } from '../lib/api.mjs';
-import { el, money, mount } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney } from '../lib/dom.mjs';
 
 /** 將 getParty 回傳的總額轉成顯示用文字（純函式，可測）。 */
 export function buildPartySummary(party) {
@@ -11,11 +11,11 @@ export function buildPartySummary(party) {
   const thisMonthTotal = Number(party.this_month_total ?? 0);
 
   return {
-    totalText: money(totalCents),
-    unpaidText: money(unpaidCents),
-    thisMonthReceivedText: money(thisMonthReceived),
-    lastMonthUnreceivedText: money(lastMonthUnreceived),
-    thisMonthTotalText: money(thisMonthTotal),
+    totalText: twdMoney(totalCents),
+    unpaidText: twdMoney(unpaidCents),
+    thisMonthReceivedText: twdMoney(thisMonthReceived),
+    lastMonthUnreceivedText: twdMoney(lastMonthUnreceived),
+    thisMonthTotalText: twdMoney(thisMonthTotal),
     isOverdue: unpaidCents > 0,
   };
 }
@@ -32,7 +32,13 @@ export function buildPartyPayload(form, kind) {
     tax_id: String(form.tax_id ?? '').trim(),
     note: String(form.note ?? '').trim(),
   };
-  if (kind === 'supplier') payload.payment_type = String(form.payment_type ?? 'monthly').trim() || 'monthly';
+  if (kind === 'supplier') {
+    let pt = String(form.payment_type ?? 'monthly').trim() || 'monthly';
+    if (pt === '__custom__') {
+      pt = String(form.payment_custom ?? '').trim() || 'monthly';
+    }
+    payload.payment_type = pt;
+  }
   return payload;
 }
 
@@ -247,8 +253,10 @@ async function renderPartyForm(kind, element, party) {
   const paymentSelect = el('select', {},
     el('option', { value: 'monthly' }, '月結'),
     el('option', { value: 'prepaid' }, '現付'),
+    el('option', { value: '__custom__' }, '自訂…'),
   );
   if (party?.payment_type) paymentSelect.value = party.payment_type;
+  const paymentCustomInput = el('input', { type: 'text', value: party?.payment_type && !['monthly', 'prepaid'].includes(party.payment_type) ? party.payment_type : '', placeholder: '例如：週結、貨到付款', style: { display: paymentSelect.value === '__custom__' ? 'block' : 'none', marginTop: '6px' } });
   const noteInput = el('input', { type: 'text', value: party?.note ?? '', placeholder: '備註' });
   const errorBox = el('div', { class: 'field-error', style: { display: 'none' } });
 
@@ -268,6 +276,7 @@ async function renderPartyForm(kind, element, party) {
         tax_id: taxIdInput.value,
         note: noteInput.value,
         payment_type: paymentSelect.value,
+        payment_custom: paymentCustomInput.value,
       }, kind);
 
       if (!payload.name) {
@@ -296,7 +305,7 @@ async function renderPartyForm(kind, element, party) {
     formField('傳真', faxInput),
     formField('統編', taxIdInput),
     formField('地址', addressInput),
-    ...(kind === 'supplier' ? [formField('結帳方式', paymentSelect)] : []),
+    ...(kind === 'supplier' ? [formField('結帳方式', el('div', {}, paymentSelect, paymentCustomInput))] : []),
     formField('備註', noteInput),
     el('div', { style: { gridColumn: '1 / -1' } }, errorBox),
     el('div', { style: { gridColumn: '1 / -1', display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
@@ -304,6 +313,10 @@ async function renderPartyForm(kind, element, party) {
       el('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? `新增${partyLabel}` : '儲存變更'),
     ),
   );
+
+  paymentSelect.addEventListener('change', () => {
+    paymentCustomInput.style.display = paymentSelect.value === '__custom__' ? 'block' : 'none';
+  });
 
   if (isNew) {
     element.replaceChildren(
@@ -400,9 +413,9 @@ async function renderPartyDetail(kind, element, id) {
                 },
                   el('td', {}, r.date),
                   el('td', { class: 'mono', style: { fontSize: '13px' } }, r.doc_no),
-                  el('td', { class: 'numeric' }, money(r.net)),
-                  el('td', { class: 'numeric' }, money(r.gross)),
-                  ...(kind === 'supplier' ? [el('td', { class: 'numeric' }, money(r.twd ?? 0))] : []),
+                  el('td', { class: 'numeric' }, kind === 'supplier' ? money(r.net) : twdMoney(r.net)),
+                  el('td', { class: 'numeric' }, kind === 'supplier' ? money(r.gross) : twdMoney(r.gross)),
+                  ...(kind === 'supplier' ? [el('td', { class: 'numeric' }, twdMoney(r.twd ?? 0))] : []),
                   el('td', {}, el('span', { class: r.paid ? 'badge badge-ok' : 'badge badge-warn' }, r.paid ? '已結清' : '未結清')),
                 ))
               )

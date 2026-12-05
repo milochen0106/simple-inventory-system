@@ -120,45 +120,52 @@ nav {
 
 /* 頂部品牌區 */
 .nav-brand {
-  padding: 28px 24px 24px;
+  padding: 24px 22px 22px;
   border-bottom: 1px solid rgba(255,255,255,0.07);
+  background: linear-gradient(180deg, rgba(255,255,255,0.03), transparent);
 }
 
 .nav-brand-mark {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 4px;
+  gap: 12px;
 }
 
 .nav-brand-icon {
-  width: 28px;
-  height: 28px;
-  border: 2px solid var(--primary);
-  border-radius: 3px;
+  width: 36px;
+  height: 36px;
+  border: 1px solid rgba(125, 186, 168, 0.45);
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #7fbaa8;
-  font-size: 13px;
+  color: #d7efe7;
+  font-size: 15px;
   font-weight: 700;
   flex-shrink: 0;
-  background: rgba(36, 99, 83, 0.15);
+  background: linear-gradient(180deg, rgba(68, 140, 118, 0.45), rgba(36, 99, 83, 0.2));
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.12);
+}
+
+.nav-brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .nav-brand-name {
-  font-size: 19px;
+  font-size: 20px;
   font-weight: 700;
-  letter-spacing: 0.08em;
-  color: #f0f2f0;
+  letter-spacing: 0.04em;
+  color: #f3f6f4;
   line-height: 1.2;
 }
 
 .nav-brand-sub {
-  font-size: 11px;
-  letter-spacing: 0.12em;
-  color: var(--nav-muted);
-  padding-left: 38px;
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  color: #9aaaa2;
   text-transform: uppercase;
 }
 
@@ -284,13 +291,7 @@ main {
   gap: 4px;
 }
 
-.page-eyebrow {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  color: var(--primary);
-  text-transform: uppercase;
-}
+.page-eyebrow { display: none; }
 
 .page-title {
   font-family: var(--font-display);

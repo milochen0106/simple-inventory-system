@@ -1,8 +1,8 @@
 // 銷貨紀錄頁與銷貨單表單（spec §8.5）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney } from '../lib/dom.mjs';
 import {
-  lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow, fmtTwdMoney,
+  lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
 
 /** 建立銷貨列表 API 查詢字串（純函式）。 */
@@ -201,10 +201,10 @@ export async function renderSales(element, params) {
       el('td', { class: 'mono', style: { fontSize: '13px' } }, sRow.doc_no),
       el('td', {}, sRow.date),
       el('td', { style: { fontWeight: '500' } }, sRow.customer_name),
-      el('td', { class: 'numeric' }, money(sRow.subtotal_twd)),
-      el('td', { class: 'numeric' }, money(sRow.tax_twd)),
-      el('td', { class: 'numeric' }, money(sRow.total_twd)),
-      el('td', { class: 'numeric' }, fmtTwdMoney(sRow.cost_twd)),
+      el('td', { class: 'numeric' }, twdMoney(sRow.subtotal_twd)),
+      el('td', { class: 'numeric' }, twdMoney(sRow.tax_twd)),
+      el('td', { class: 'numeric' }, twdMoney(sRow.total_twd)),
+      el('td', { class: 'numeric' }, twdMoney(sRow.cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-sale', style: { marginRight: '6px' } }, '銷貨'),
         el('span', { class: sRow.paid ? 'badge badge-ok' : 'badge badge-warn' }, sRow.paid ? '已收款' : '未收款'),
@@ -312,8 +312,7 @@ export async function renderSaleForm(element, params) {
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
     const unitSelect = el('select', {},
-      el('option', { value: 'pcs' }, 'pcs'),
-      el('option', { value: '100pcs' }, '100pcs'),
+      el('option', { value: 'pcs' }, 'pcs（每個）')
     );
     const amountDisplay = el('span', { class: 'mono', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
@@ -421,9 +420,9 @@ export async function renderSaleForm(element, params) {
         })),
       };
       const t = buildSaleTotals(form);
-      setTotal('t-sub', money(t.subtotal_twd));
-      setTotal('t-tax', money(t.tax_twd));
-      setTotal('t-total', money(t.total_twd));
+      setTotal('t-sub', twdMoney(t.subtotal_twd));
+      setTotal('t-tax', twdMoney(t.tax_twd));
+      setTotal('t-total', twdMoney(t.total_twd));
     } catch {
       ['t-sub', 't-tax', 't-total'].forEach((k) => setTotal(k, '—'));
     }

@@ -25,23 +25,18 @@ function addSale(db, customerId, { docNo, totalTwd, paid }) {
   ).run(docNo, customerId, totalTwd, paid);
 }
 
-test('supplier payment_type must be prepaid or monthly', () => {
+test('supplier payment_type accepts custom values', () => {
   const db = openDb();
 
   const prepaid = createParty(db, 'supplier', { name: '現付供應商', payment_type: 'prepaid' });
   const monthly = createParty(db, 'supplier', { name: '月結供應商', payment_type: 'monthly' });
+  const custom = createParty(db, 'supplier', { name: '週結供應商', payment_type: 'weekly' });
   const defaulted = createParty(db, 'supplier', { name: '預設供應商' });
 
   assert.equal(getParty(db, 'supplier', prepaid).payment_type, 'prepaid');
   assert.equal(getParty(db, 'supplier', monthly).payment_type, 'monthly');
+  assert.equal(getParty(db, 'supplier', custom).payment_type, 'weekly');
   assert.equal(getParty(db, 'supplier', defaulted).payment_type, 'monthly');
-
-  assert.throws(
-    () => createParty(db, 'supplier', { name: '錯誤', payment_type: 'weekly' }),
-    (err) => err instanceof AppError
-      && err.code === 'BAD_REQUEST'
-      && /prepaid|monthly/.test(err.message),
-  );
 
   // 客戶固定月結，不得設成現付。
   assert.throws(

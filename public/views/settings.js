@@ -104,15 +104,57 @@ export async function render(element, params) {
           },
         }, '立即備份'),
         el('button', {
+          class: 'btn btn-ghost',
+          onclick: async () => {
+            try {
+              const res = await fetch('/api/settings/backup/download');
+              if (!res.ok) throw new Error('下載失敗');
+              const blob = await res.blob();
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = '進銷存備份.db';
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              URL.revokeObjectURL(url);
+            } catch (err) {
+              alert(err.message || '備份下載失敗');
+            }
+          },
+        }, '下載備份'),
+        el('button', {
           class: 'btn btn-danger',
           onclick: async () => {
-            if (!confirm('重建會清空所有資料，且無法復原。確定要重建空白資料庫嗎？')) return;
-            try {
-              await api.post('/api/settings/backup', {});
-              alert('資料庫已備份。重建功能需關閉伺服器後手動刪除 data/進銷存.db 並重新啟動。');
-            } catch (err) {
-              alert(err.message || '重建失敗');
-            }
+            const rebuildConfirm = el('input', { type: 'text', placeholder: '輸入「重建空白資料庫」以確認', style: { marginRight: '8px' } });
+            const dlg = el('div', { class: 'modal-overlay', onclick: (ev) => { if (ev.target === dlg) dlg.remove(); } },
+              el('div', { class: 'modal' },
+                el('div', { class: 'modal-header' }, el('h3', { class: 'modal-title' }, '確認重建空白資料庫')),
+                el('div', { class: 'modal-body' },
+                  el('div', { style: { marginBottom: '12px' } },
+                    el('span', { style: { color: 'var(--danger)', fontWeight: '700' } }, '⚠ 此操作會清空所有資料，且無法復原。')),
+                  el('div', {}, el('label', {}, '請輸入「重建空白資料庫」：'), el('br'), rebuildConfirm),
+                ),
+                el('div', { class: 'modal-footer' },
+                  el('button', { class: 'btn btn-ghost', onclick: () => dlg.remove() }, '取消'),
+                  el('button', { class: 'btn btn-danger', onclick: async () => {
+                    if (rebuildConfirm.value.trim() !== '重建空白資料庫') {
+                      alert('確認文字不符，操作已取消。');
+                      return;
+                    }
+                    dlg.remove();
+                    try {
+                      await api.post('/api/settings/backup', {});
+                      alert('資料庫已備份。重建功能需關閉伺服器後手動刪除 data/進銷存.db 並重新啟動。');
+                    } catch (err) {
+                      alert(err.message || '重建失敗');
+                    }
+                  } }, '確認重建'),
+                ),
+              )
+            );
+            document.body.appendChild(dlg);
+            rebuildConfirm.focus();
           },
         }, '重建空白資料庫'),
       ),

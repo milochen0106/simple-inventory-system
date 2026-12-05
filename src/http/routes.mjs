@@ -7,6 +7,9 @@
 
 import { AppError } from '../errors.mjs';
 import { backupDb, pruneBackups } from '../backup.mjs';
+import { createReadStream, readdirSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 
 const STATUS_BY_CODE = {
   BAD_REQUEST: 400,
@@ -400,6 +403,32 @@ export function createRoutes({ router, repo, db }) {
     const path = backupDb(db, dir);
     pruneBackups(dir, 7);
     sendJson(res, 200, { data: { path } });
+  });
+
+  router.add('GET', '/api/settings/backup/download', async (req, res) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const dir = q.dir || 'backups';
+    if (!existsSync(dir)) {
+      sendJson(res, 404, { error: '備份目錄不存在' });
+      return;
+    }
+    const files = existsSync(dir)
+      ? readdirSync(dir)
+          .filter((n) => n.startsWith('進銷存-') && n.endsWith('.db'))
+          .sort()
+          .reverse()
+      : [];
+    const latest = files[0];
+    if (!latest) {
+      sendJson(res, 404, { error: '沒有備份檔可供下載' });
+      return;
+    }
+    const filePath = join(dir, latest);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="${encodeURIComponent(latest)}"`,
+    });
+    createReadStream(filePath).pipe(res);
   });
 
   router.add('GET', '/api/settings/audit', async (req, res, params) => {

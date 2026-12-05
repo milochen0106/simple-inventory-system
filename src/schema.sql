@@ -37,8 +37,7 @@ CREATE TABLE IF NOT EXISTS suppliers (
   fax          TEXT,
   address      TEXT,
   tax_id       TEXT,
-  payment_type TEXT    NOT NULL DEFAULT 'monthly'
-                       CHECK (payment_type IN ('prepaid', 'monthly')),
+  payment_type TEXT    NOT NULL DEFAULT 'monthly',
   note         TEXT,
   is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

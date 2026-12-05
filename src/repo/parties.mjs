@@ -111,14 +111,9 @@ function normalizePaymentType(kind, value) {
   }
 
   const type = value ?? 'monthly';
-  if (type !== 'prepaid' && type !== 'monthly') {
-    throw new AppError(
-      `結帳方式「${type}」不正確，必須是 prepaid（現付）或 monthly（月結）`,
-      'BAD_REQUEST',
-      { payment_type: type },
-    );
-  }
-  return type;
+  // 供應商允許自訂結帳方式（預設 monthly，接受任意非空字串）
+  if (type === '' || type == null) return 'monthly';
+  return String(type);
 }
 
 function normalizeIsActive(value) {

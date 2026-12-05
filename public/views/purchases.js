@@ -2,7 +2,7 @@
 // buildPurchaseTotals 呼叫 shared/domain.mjs 的 lineAmount/taxOf/apportion/roundHalfUp，
 // 不得自行寫一套金額演算法。
 import { api } from '../lib/api.mjs';
-import { el, money, mount } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney } from '../lib/dom.mjs';
 import {
   lineAmount, taxOf, apportion, roundHalfUp, parseAmountOrThrow, fmtTwdMoney,
 } from '../../shared/domain.mjs';
@@ -98,7 +98,7 @@ export function validatePurchaseForm(form) {
   }
 
   const exchangeRate = Number(form.exchange_rate);
-  if (!Number.isFinite(exchangeRate) || exchangeRate <= 0) {
+  if (form.exchange_rate !== '' && form.exchange_rate != null && (!Number.isFinite(exchangeRate) || exchangeRate <= 0)) {
     errors.exchange_rate = '匯率必須大於 0';
   }
 
@@ -114,11 +114,14 @@ export function validatePurchaseForm(form) {
       if (!Number.isFinite(qty) || qty <= 0) {
         errors[`${prefix}.qty`] = '數量必須大於 0';
       }
-      const price = Number(item.unit_price_cny);
-      if (!Number.isFinite(price) || price < 0) {
-        errors[`${prefix}.unit_price_cny`] = '單價不可為負';
+      const priceCny = Number(item.unit_price_cny);
+      const priceTwd = Number(item.unit_price_twd);
+      if (!Number.isFinite(priceCny) || priceCny < 0) {
+        if (!Number.isFinite(priceTwd) || priceTwd < 0) {
+          errors[`${prefix}.unit_price_cny`] = '單價不可為負';
+        }
       }
-      if (!item.price_unit || !['pcs', '100pcs'].includes(item.price_unit)) {
+      if (!item.price_unit || item.price_unit !== 'pcs') {
         errors[`${prefix}.price_unit`] = '計價單位不正確';
       }
     });
@@ -239,7 +242,7 @@ export async function renderPurchases(element, params) {
       el('td', { class: 'numeric' }, money(p.subtotal_cny)),
       el('td', { class: 'numeric' }, money(p.tax_cny)),
       el('td', { class: 'numeric' }, money(p.total_cny)),
-      el('td', { class: 'numeric' }, fmtTwdMoney(p.total_cost_twd)),
+      el('td', { class: 'numeric' }, twdMoney(p.total_cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-purchase', style: { marginRight: '6px' } }, '進貨'),
         el('span', { class: p.paid ? 'badge badge-ok' : 'badge badge-warn' }, p.paid ? '已付款' : '未付款'),
@@ -324,6 +327,10 @@ export async function renderPurchaseForm(element, params) {
   const paidCheckbox = el('input', { type: 'checkbox' });
   const customsDutyInput = el('input', { type: 'text', value: isNew ? '0' : '', placeholder: '0', style: { width: '130px' } });
   const freightInput = el('input', { type: 'text', value: isNew ? '0' : '', placeholder: '0', style: { width: '130px' } });
+  const currencySelect = el('select', { style: { width: '120px' } },
+    el('option', { value: 'CNY' }, '幣別：CNY'),
+    el('option', { value: 'TWD' }, '幣別：TWD'),
+  );
   const noteInput = el('input', { type: 'text', placeholder: '備註（選填）', style: { width: '100%' } });
   const errorBox = el('div', { class: 'field-error', style: { display: 'none' } });
 
@@ -347,10 +354,10 @@ export async function renderPurchaseForm(element, params) {
   function addItemRow(item = {}) {
     const productSelect = el('select', { style: { width: '100%' } });
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
-    const priceInput = el('input', { type: 'text', placeholder: '單價 (CNY)' });
+    const priceInput = el('input', { type: 'text', placeholder: '單價 (CNY)', style: { width: '120px' } });
+    const twdAmountDisplay = el('span', { class: 'mono', style: { fontSize: '12px', textAlign: 'right', color: 'var(--muted)' } }, '');
     const unitSelect = el('select', {},
-      el('option', { value: 'pcs' }, 'pcs'),
-      el('option', { value: '100pcs' }, '100pcs'),
+      el('option', { value: 'pcs' }, 'pcs（每個）')
     );
     const amountDisplay = el('span', { class: 'mono', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
@@ -365,14 +372,16 @@ export async function renderPurchaseForm(element, params) {
     }, '刪除');
 
     const rowEl = el('div', { class: 'line-item-row' },
-      productSelect, qtyInput, priceInput, unitSelect, amountDisplay, removeBtn,
+      productSelect, qtyInput, priceInput, twdAmountDisplay, unitSelect, amountDisplay, removeBtn,
     );
 
     const rowData = {
       product_id: item.product_id || '',
       qty: item.qty || '',
       unit_price_cny: item.unit_price_cny != null ? centsToInput(item.unit_price_cny) : '',
+      unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
+      priceInput,
     };
 
     for (const p of products) {
@@ -386,18 +395,46 @@ export async function renderPurchaseForm(element, params) {
       rowData.price_unit = products[0].price_unit || 'pcs';
     }
     if (item.qty != null) qtyInput.value = item.qty;
-    if (rowData.unit_price_cny !== '') priceInput.value = rowData.unit_price_cny;
+    if (currencySelect.value === 'TWD') {
+      if (rowData.unit_price_twd !== '') priceInput.value = rowData.unit_price_twd;
+      priceInput.placeholder = '單價 (TWD)';
+    } else {
+      if (rowData.unit_price_cny !== '') priceInput.value = rowData.unit_price_cny;
+      priceInput.placeholder = '單價 (CNY)';
+    }
     unitSelect.value = item.price_unit || rowData.price_unit || 'pcs';
 
     function updateAmount() {
       try {
         const qty = Number(qtyInput.value);
-        const priceCents = priceInput.value === '' ? 0 : parseAmountOrThrow(priceInput.value, '單價');
-        const amt = qty > 0 ? lineAmount(qty, priceCents, unitSelect.value) : 0;
-        amountDisplay.textContent = money(amt);
-        rowData.amount_cny = amt;
+        const currency = currencySelect.value;
+        let amtCny = 0;
+        let amtTwd = 0;
+        if (qty > 0 && priceInput.value !== '') {
+          const priceCents = parseAmountOrThrow(priceInput.value, '單價');
+          if (currency === 'TWD') {
+            // Input is TWD, convert to CNY for storage
+            const rate = Number(exchangeRateInput.value || 1);
+            amtTwd = lineAmount(qty, priceCents, unitSelect.value);
+            amtCny = rate > 0 ? roundHalfUp(amtTwd / rate) : 0;
+            rowData.unit_price_twd = priceInput.value;
+            rowData.unit_price_cny = centsToInput(amtCny);
+          } else {
+            // Input is CNY
+            amtCny = lineAmount(qty, priceCents, unitSelect.value);
+            const rate = Number(exchangeRateInput.value || 1);
+            amtTwd = rate > 0 ? roundHalfUp(amtCny * rate) : 0;
+            rowData.unit_price_cny = priceInput.value;
+            rowData.unit_price_twd = centsToInput(amtTwd);
+          }
+        }
+        amountDisplay.textContent = money(amtCny);
+        twdAmountDisplay.textContent = amtTwd > 0 ? `≈ ${twdMoney(amtTwd)}` : '';
+        rowData.amount_cny = amtCny;
+        rowData.amount_twd = amtTwd;
       } catch {
         amountDisplay.textContent = '—';
+        twdAmountDisplay.textContent = '';
       }
       updateTotals();
     }
@@ -412,7 +449,12 @@ export async function renderPurchaseForm(element, params) {
       updateAmount();
     });
     qtyInput.addEventListener('input', (e) => { rowData.qty = e.target.value; updateAmount(); });
-    priceInput.addEventListener('input', (e) => { rowData.unit_price_cny = e.target.value; updateAmount(); });
+    priceInput.addEventListener('input', (e) => {
+      const val = e.target.value;
+      if (currencySelect.value === 'TWD') rowData.unit_price_twd = val;
+      else rowData.unit_price_cny = val;
+      updateAmount();
+    });
     unitSelect.addEventListener('change', (e) => { rowData.price_unit = e.target.value; updateAmount(); });
 
     updateAmount();
@@ -425,6 +467,8 @@ export async function renderPurchaseForm(element, params) {
     totalItem('未稅 (CNY)', '0.00', 't-sub'),
     totalItem('稅額 (CNY)', '0.00', 't-tax'),
     totalItem('含稅 (CNY)', '0.00', 't-total'),
+    totalItem('≈ 未稅 (TWD)', '0.00', 't-sub-twd'),
+    totalItem('≈ 含稅 (TWD)', '0.00', 't-total-twd'),
     totalItem('總成本 (TWD)', '0.00', 't-cost', true),
   );
 
@@ -435,8 +479,9 @@ export async function renderPurchaseForm(element, params) {
 
   function updateTotals() {
     try {
+      const rate = Number(exchangeRateInput.value || 1);
       const form = {
-        exchange_rate: Number(exchangeRateInput.value || 0),
+        exchange_rate: rate > 0 ? rate : 1,
         tax_rate: Number(taxRateInput.value || 0),
         tax_in_cost: taxInCostCheckbox.checked ? 1 : 0,
         customs_duty_twd: customsDutyInput.value === '' ? 0 : parseAmountOrThrow(customsDutyInput.value, '關稅'),
@@ -451,17 +496,32 @@ export async function renderPurchaseForm(element, params) {
       setTotal('t-sub', money(t.subtotal_cny));
       setTotal('t-tax', money(t.tax_cny));
       setTotal('t-total', money(t.total_cny));
-      setTotal('t-cost', fmtTwdMoney(t.total_cost_twd));
+      const twdRate = rate > 0 ? rate : 1;
+      setTotal('t-sub-twd', twdMoney(roundHalfUp(t.subtotal_cny * twdRate)));
+      setTotal('t-total-twd', twdMoney(roundHalfUp(t.total_cny * twdRate)));
+      setTotal('t-cost', twdMoney(t.total_cost_twd));
     } catch {
-      ['t-sub', 't-tax', 't-total', 't-cost'].forEach((k) => setTotal(k, '—'));
+      ['t-sub', 't-tax', 't-total', 't-sub-twd', 't-total-twd', 't-cost'].forEach((k) => setTotal(k, '—'));
     }
   }
 
-  exchangeRateInput.addEventListener('input', updateTotals);
+  exchangeRateInput.addEventListener('input', () => {
+    for (const r of itemsRows) r.updateAmount?.();
+    updateTotals();
+  });
   taxRateInput.addEventListener('input', updateTotals);
   taxInCostCheckbox.addEventListener('change', updateTotals);
   customsDutyInput.addEventListener('input', updateTotals);
   freightInput.addEventListener('input', updateTotals);
+  currencySelect.addEventListener('change', () => {
+    itemsRows.forEach((r) => {
+      if (r.priceInput) {
+        r.priceInput.placeholder = currencySelect.value === 'TWD' ? '單價 (TWD)' : '單價 (CNY)';
+      }
+      r.updateAmount?.();
+    });
+    updateTotals();
+  });
 
   const deleteBtn = !isNew ? el('button', {
     type: 'button',
@@ -485,22 +545,37 @@ export async function renderPurchaseForm(element, params) {
       errorBox.style.display = 'none';
       let formData;
       try {
+        const rate = Number(exchangeRateInput.value || settings.default_exchange_rate || 1);
+        if (!rate || rate <= 0) throw new Error('匯率必須大於 0');
         formData = {
           supplier_id: Number(supplierSelect.value),
           date: dateInput.value,
-          exchange_rate: Number(exchangeRateInput.value),
+          exchange_rate: rate,
           tax_rate: Number(taxRateInput.value || 0),
           tax_in_cost: taxInCostCheckbox.checked ? 1 : 0,
           paid: paidCheckbox.checked ? 1 : 0,
-          customs_duty_twd: parseAmountOrThrow(customsDutyInput.value || '0', '關稅'),
-          freight_twd: parseAmountOrThrow(freightInput.value || '0', '運費'),
+          customs_duty_twd: customsDutyInput.value === '' ? 0 : parseAmountOrThrow(customsDutyInput.value, '關稅'),
+          freight_twd: freightInput.value === '' ? 0 : parseAmountOrThrow(freightInput.value, '運費'),
+          currency: currencySelect.value,
           note: noteInput.value.trim(),
-          items: itemsRows.map((it) => ({
-            product_id: Number(it.product_id),
-            qty: Number(it.qty),
-            price_unit: it.price_unit,
-            unit_price_cny: parseAmountOrThrow(String(it.unit_price_cny), '單價'),
-          })),
+          items: itemsRows.map((it) => {
+            if (currencySelect.value === 'TWD') {
+              const twdPrice = it.unit_price_twd === '' ? 0 : parseAmountOrThrow(String(it.unit_price_twd), '單價');
+              const cnyPrice = rate > 0 ? roundHalfUp(twdPrice / rate) : 0;
+              return {
+                product_id: Number(it.product_id),
+                qty: Number(it.qty),
+                price_unit: it.price_unit,
+                unit_price_cny: cnyPrice,
+              };
+            }
+            return {
+              product_id: Number(it.product_id),
+              qty: Number(it.qty),
+              price_unit: it.price_unit,
+              unit_price_cny: it.unit_price_cny === '' ? 0 : parseAmountOrThrow(String(it.unit_price_cny), '單價'),
+            };
+          }),
         };
       } catch (err) {
         errorBox.textContent = err.message || '金額格式不正確';
@@ -535,10 +610,16 @@ export async function renderPurchaseForm(element, params) {
     el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/purchases'; } }, '← 返回列表'),
 
     el('div', { class: 'form-section' },
-      el('h3', { class: 'form-section-title' }, '基本資訊'),
+      el('h3', { class: 'form-section-title' }, '交易對象'),
       el('div', { class: 'form-row' },
         formGroup('供應商', supplierSelect, { minWidth: '200px' }),
         formGroup('日期', dateInput),
+      ),
+    ),
+
+    el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '金額與費用（選填）'),
+      el('div', { class: 'form-row' },
         formGroup('匯率', exchangeRateInput),
         formGroup('稅率', taxRateInput),
         formGroup('關稅 (TWD)', customsDutyInput),
@@ -555,15 +636,20 @@ export async function renderPurchaseForm(element, params) {
 
     el('div', { class: 'form-section' },
       el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', gap: '12px', flexWrap: 'wrap' } },
-        el('h3', { class: 'form-section-title', style: { margin: 0, padding: 0, border: 'none' } }, '進貨明細'),
+        el('h3', { class: 'form-section-title', style: { margin: 0, padding: 0, border: 'none' } }, '幣別與進貨明細'),
+        el('div', { style: { display: 'flex', alignItems: 'center', gap: '12px' } },
+          el('span', { style: { fontSize: '13px', color: 'var(--ink-soft)' } }, '明細幣別：'),
+          currencySelect,
+        ),
         el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項'),
       ),
       el('div', { class: 'line-item-header' },
         el('span', {}, '商品'),
         el('span', {}, '數量'),
         el('span', {}, '單價 (CNY)'),
+        el('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '≈ TWD'),
         el('span', {}, '單位'),
-        el('span', { style: { textAlign: 'right' } }, '小計'),
+        el('span', { style: { textAlign: 'right' } }, '小計 (CNY)'),
         el('span', {}, ''),
       ),
       itemsContainer,
@@ -596,11 +682,17 @@ export async function renderPurchaseForm(element, params) {
       customsDutyInput.value = centsToInput(h.customs_duty_twd);
       freightInput.value = centsToInput(h.freight_twd);
       noteInput.value = h.note || '';
+      currencySelect.value = h.currency || 'CNY';
 
       itemsContainer.replaceChildren();
       itemsRows.length = 0;
       for (const item of purchase.items || []) {
-        addItemRow(item);
+        const rate = Number(h.exchange_rate || 1);
+        const itemWithTwd = {
+          ...item,
+          unit_price_twd: item.unit_price_cny != null ? centsToInput(roundHalfUp(Number(item.unit_price_cny) * rate)) : '',
+        };
+        addItemRow(itemWithTwd);
       }
       updateTotals();
     } catch (err) {

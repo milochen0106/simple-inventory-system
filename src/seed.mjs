@@ -34,14 +34,14 @@ export function seedIfEmpty(db) {
 function seedData(db) {
   // ── 商品（8）──────────────────────────────────────────
   const products = [
-    { name: 'UN 27*35*5', spec: 'UN', material: 'PU', price_unit: 'pcs', safety_stock: 100 },
-    { name: 'O-Ring 20*2.4', spec: '20*2.4', material: 'NBR', price_unit: 'pcs', safety_stock: 200 },
-    { name: 'Y-Ring 35*5', spec: '35*5', material: 'FKM', price_unit: 'pcs', safety_stock: 50 },
-    { name: 'Dust Seal 40*55*7', spec: '40*55*7', material: 'NBR', price_unit: 'pcs', safety_stock: 80 },
-    { name: 'Piston Seal 50*60*10', spec: '50*60*10', material: 'PU', price_unit: 'pcs', safety_stock: 60 },
-    { name: 'Wiper Seal 25*35*7', spec: '25*35*7', material: 'EPDM', price_unit: 'pcs', safety_stock: 40 },
-    { name: 'Gasket 60*80*3', spec: '60*80*3', material: 'Silicone', price_unit: 'pcs', safety_stock: 30 },
-    { name: 'V-Seal 20', spec: '20', material: 'NBR', price_unit: 'pcs', safety_stock: 70 },
+    { name: 'UN', spec: '27*35*5', material: 'PU', price_unit: 'pcs', safety_stock: 100 },
+    { name: 'O-Ring', spec: '20*2.4', material: 'NBR', price_unit: 'pcs', safety_stock: 200 },
+    { name: 'Y-Ring', spec: '35*5', material: 'FKM', price_unit: 'pcs', safety_stock: 50 },
+    { name: 'Dust Seal', spec: '40*55*7', material: 'NBR', price_unit: 'pcs', safety_stock: 80 },
+    { name: 'Piston Seal', spec: '50*60*10', material: 'PU', price_unit: 'pcs', safety_stock: 60 },
+    { name: 'Wiper Seal', spec: '25*35*7', material: 'EPDM', price_unit: 'pcs', safety_stock: 40 },
+    { name: 'Gasket', spec: '60*80*3', material: 'Silicone', price_unit: 'pcs', safety_stock: 30 },
+    { name: 'V-Seal', spec: '20', material: 'NBR', price_unit: 'pcs', safety_stock: 70 },
   ];
   const productIds = products.map((p) =>
     createProduct(db, { name: p.name, spec: p.spec, material: p.material, price_unit: p.price_unit, safety_stock: p.safety_stock }),

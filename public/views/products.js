@@ -1,7 +1,7 @@
 // 商品庫存頁與商品詳情（spec §8.3）。
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney } from '../lib/dom.mjs';
 
 /** 建立商品列表 API 查詢字串（純函式）。 */
 export function buildProductListQuery({
@@ -193,7 +193,7 @@ export async function renderProducts(element, params) {
         el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec || '—'),
         el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
         stockCell,
-        el('td', { class: 'numeric' }, money(row.avg_cost_twd ?? 0)),
+        el('td', { class: 'numeric' }, twdMoney(row.avg_cost_twd ?? 0)),
         el('td', { class: 'numeric' }, row.safety_stock.toString()),
         el('td', { class: 'numeric' }, row.recent_purchase_price != null ? money(row.recent_purchase_price) : '—'),
         el('td', { class: 'numeric' }, row.recent_sale_price != null ? money(row.recent_sale_price) : '—'),
@@ -223,12 +223,14 @@ export async function renderProducts(element, params) {
   }
 
   async function addProduct(container) {
-    const nameInput = el('input', { placeholder: '例如：油封' });
-    const specInput = el('input', { placeholder: '例如：UN 27*35*5' });
+    const nameInput = el('input', { placeholder: '例如：油封 / O-Ring' });
+    const specInput = el('input', { placeholder: '例如：27*35*5（可選常用或自行輸入）', list: 'spec-presets' });
+    const specDatalist = el('datalist', { id: 'spec-presets' },
+      ...['UN','O-Ring','Y-Ring','Dust Seal','Piston Seal','Wiper Seal','Gasket','V-Seal','X-Ring','Back-up Ring','油封','防塵封','活塞封'].map((v) => el('option', { value: v }))
+    );
     const materialInput = el('input', { placeholder: '例如：NBR / FKM' });
     const priceUnitSelect = el('select', {},
-      el('option', { value: 'pcs' }, 'pcs（每個）'),
-      el('option', { value: '100pcs' }, '100pcs（每百個）')
+      el('option', { value: 'pcs' }, 'pcs（每個）')
     );
     const safetyInput = el('input', { type: 'number', min: '0', placeholder: '0' });
 
@@ -240,7 +242,7 @@ export async function renderProducts(element, params) {
         el('div', { class: 'modal-body' },
           el('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
             formField('品名 *', nameInput),
-            formField('規格', specInput),
+            formField('規格（常用可選，也可自行輸入）', el('div', {}, specInput, specDatalist)),
             formField('材質', materialInput),
             formField('計價單位', priceUnitSelect),
             formField('安全庫存', safetyInput),
@@ -321,7 +323,7 @@ export async function renderProductDetail(element, params) {
             detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
             detailItem('移動平均成本 (TWD)',
               el('span', { 'data-tooltip': '公式：(當前庫存 × 當前平均成本 + 新進貨數量 × 新進貨單成本) / 新庫存總量', class: 'mono' },
-                money(product.avg_cost_twd ?? 0)
+                twdMoney(product.avg_cost_twd ?? 0)
               ),
           )
         ),
@@ -345,8 +347,8 @@ export async function renderProductDetail(element, params) {
             s.date,
             s.customer_name,
             { text: `${s.qty} (${s.price_unit})`, numeric: true },
-            { text: money(s.unit_price_twd), numeric: true },
-            { text: money(s.profit_cents), numeric: true },
+            { text: twdMoney(s.unit_price_twd), numeric: true },
+            { text: twdMoney(s.profit_cents), numeric: true },
           ]),
           '尚無銷貨紀錄。'
         ),

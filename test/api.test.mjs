@@ -18,7 +18,7 @@ test('HTTP API server', async (t) => {
       const body = await res.json();
       assert.ok(Array.isArray(body.data));
       assert.equal(body.data.length, 8);
-      assert.ok(body.data.some((p) => p.name === 'UN 27*35*5'));
+      assert.ok(body.data.some((p) => p.name === 'UN' && p.spec === '27*35*5'));
     });
 
     await t.test('POST /api/products with invalid body returns 400 and Chinese message', async () => {

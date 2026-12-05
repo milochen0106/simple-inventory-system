@@ -1,38 +1,82 @@
 // 總覽頁（spec §8.2）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount } from '../lib/dom.mjs';
+import { el, mount, twdMoney } from '../lib/dom.mjs';
+import { periodFor } from '../../shared/domain.mjs';
+
+function ymOfDate(dateStr) {
+  return String(dateStr || '').slice(0, 7);
+}
+
+function shiftMonth(ym, delta) {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function todayYmd() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function representativeDayForPeriodMonth(ym) {
+  // 以該月 25 日作為代表日，可穩定落在「截至該月 25 日」的帳務期間。
+  return `${ym}-25`;
+}
 
 /** 將 dashboard 資料轉成四張卡片（純函式，可測）。 */
 export function buildDashboardCards(d) {
   const { period, purchases, sales, gross_profit, margin, receivable } = d;
   const range = `${period.start.slice(5).replace('-', '/')} – ${period.end.slice(5).replace('-', '/')}`;
+  const label = period.label || `${period.end.slice(0, 7)} 月結`;
 
   return [
-    { label: '本期進貨', title: `本期進貨（${range}）`, range, value: money(purchases.net), subtitle: `${purchases.count} 筆進貨`, tone: '' },
-    { label: '本期銷貨', title: `本期銷貨（${range}）`, range, value: money(sales.net), subtitle: `${sales.count} 筆銷貨`, tone: 'is-accent' },
-    { label: '本期毛利', title: `本期毛利（${range}）`, range, value: money(gross_profit), subtitle: `毛利率 ${margin}%`, tone: gross_profit < 0 ? 'is-danger' : '' },
-    { label: '待收款', title: `待收款（${range}）`, range, value: money(receivable), subtitle: '本期未收款金額', tone: Number(receivable) > 0 ? 'is-warn' : '' },
+    { label: '進貨總額', periodLabel: label, range, value: twdMoney(purchases.net), subtitle: `${purchases.count} 筆進貨（未稅，CNY 折算顯示於明細）`, tone: '' },
+    { label: '銷貨總額', periodLabel: label, range, value: twdMoney(sales.net), subtitle: `${sales.count} 筆銷貨（未稅）`, tone: 'is-accent' },
+    { label: '毛利', periodLabel: label, range, value: twdMoney(gross_profit), subtitle: `毛利率 ${margin}%`, tone: gross_profit < 0 ? 'is-danger' : '' },
+    { label: '待收款', periodLabel: label, range, value: twdMoney(receivable), subtitle: '本期未收款金額（含稅）', tone: Number(receivable) > 0 ? 'is-warn' : '' },
   ];
 }
 
 /** 總覽視圖：四張卡 + 最近進貨/銷貨 + 低庫存清單。 */
 export async function renderDashboard(element, params) {
-  const cardsWrap = el('div', { class: 'stat-grid' });
+  const _nowPeriod = periodFor(todayYmd());
+  const monthInput = el('input', { type: 'month', value: ymOfDate(_nowPeriod.end), style: { width: '150px' } });
+  const prevBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '← 上期');
+  const nextBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '下期 →');
+  const thisBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, '本期');
+  const periodLabel = el('span', { style: { fontSize: '13px', color: 'var(--muted)' } }, '');
 
+  const toolbar = el('div', { class: 'toolbar', style: { marginBottom: '16px' } },
+    el('div', { class: 'toolbar-group' },
+      el('span', { class: 'toolbar-label' }, '帳務期間'),
+      prevBtn,
+      monthInput,
+      nextBtn,
+      thisBtn,
+    ),
+    el('div', { class: 'toolbar-spacer' }),
+    periodLabel,
+  );
+
+  const cardsWrap = el('div', { class: 'stat-grid' });
   const recentWrap = el('section', { class: 'section' });
   const lowStockWrap = el('section', { class: 'section' });
 
-  element.replaceChildren(cardsWrap, recentWrap, lowStockWrap);
+  element.replaceChildren(toolbar, cardsWrap, recentWrap, lowStockWrap);
 
   let dashboard = null;
   let recentPurchases = [];
   let recentSales = [];
   let lowStockProducts = [];
 
+  function selectedToday() {
+    return representativeDayForPeriodMonth(monthInput.value || ymOfDate(_nowPeriod.end));
+  }
+
   async function load() {
+    cardsWrap.replaceChildren(el('div', { class: 'empty-state', style: { gridColumn: '1 / -1' } }, el('div', { class: 'empty-state-desc' }, '載入中…')));
     try {
-      const _now = new Date();
-      const today = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
+      const today = selectedToday();
       const [dash, purchases, sales, lowProducts] = await Promise.all([
         api.get(`/api/dashboard?today=${today}`),
         api.get('/api/purchases'),
@@ -40,6 +84,8 @@ export async function renderDashboard(element, params) {
         api.get('/api/products?low=true'),
       ]);
       dashboard = dash;
+      monthInput.value = ymOfDate(dashboard.period.end);
+      periodLabel.textContent = `${dashboard.period.label}（${dashboard.period.start} ～ ${dashboard.period.end}）`;
       recentPurchases = (purchases || []).slice(0, 5);
       recentSales = (sales || []).slice(0, 5);
       lowStockProducts = lowProducts || [];
@@ -49,6 +95,7 @@ export async function renderDashboard(element, params) {
       renderLowStock();
     } catch (err) {
       element.replaceChildren(
+        toolbar,
         el('div', { class: 'empty-state' },
           el('div', { class: 'empty-state-title' }, '載入失敗'),
           el('div', { class: 'empty-state-desc' }, err.message),
@@ -62,7 +109,7 @@ export async function renderDashboard(element, params) {
     cardsWrap.replaceChildren(...cards.map((card) =>
       el('div', { class: `stat-card ${card.tone}`.trim() },
         el('div', { class: 'stat-label' },
-          el('span', {}, card.label || card.title),
+          el('span', {}, card.label),
           el('span', { class: 'stat-label-range' }, card.range),
         ),
         el('div', { class: 'stat-value' }, card.value),
@@ -74,6 +121,7 @@ export async function renderDashboard(element, params) {
   function renderRecent() {
     const header = el('div', { class: 'section-header' },
       el('h2', { class: 'section-title' }, '最近交易'),
+      el('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '顯示最新 8 筆（不受期間篩選）'),
     );
 
     if (recentPurchases.length === 0 && recentSales.length === 0) {
@@ -94,7 +142,7 @@ export async function renderDashboard(element, params) {
         date: p.date,
         doc_no: p.doc_no,
         party: p.supplier_name,
-        amount: money(p.total_cost_twd),
+        amount: twdMoney(p.total_cost_twd),
         hash: `#/purchases/${p.id}`,
       })),
       ...recentSales.map((s) => ({
@@ -103,7 +151,7 @@ export async function renderDashboard(element, params) {
         date: s.date,
         doc_no: s.doc_no,
         party: s.customer_name,
-        amount: money(s.total_twd),
+        amount: twdMoney(s.total_twd),
         hash: `#/sales/${s.id}`,
       })),
     ].sort((a, b) => b.date.localeCompare(a.date) || b.doc_no.localeCompare(a.doc_no)).slice(0, 8);
@@ -187,6 +235,11 @@ export async function renderDashboard(element, params) {
       )
     );
   }
+
+  monthInput.addEventListener('change', load);
+  prevBtn.addEventListener('click', () => { monthInput.value = shiftMonth(monthInput.value, -1); load(); });
+  nextBtn.addEventListener('click', () => { monthInput.value = shiftMonth(monthInput.value, 1); load(); });
+  thisBtn.addEventListener('click', () => { monthInput.value = ymOfDate(_nowPeriod.end); load(); });
 
   await load();
 }

@@ -35,8 +35,8 @@ test('demo data includes a product purchased at three different landed costs (mo
 
   const product = db.prepare(
     'select id, stock_qty, avg_cost_twd from products where name = ?',
-  ).get('UN 27*35*5');
-  assert.ok(product, '應有 UN 27*35*5 商品');
+  ).get('UN');
+  assert.ok(product, '應有 UN 商品');
 
   const landedCosts = db.prepare(`
     select distinct pi.landed_unit_cost_twd as cost
@@ -62,7 +62,7 @@ test('demo sales have moving-average COGS recorded', () => {
     select si.id, si.qty, si.cost_twd, si.amount_twd
       from sale_items si
       join products p on p.id = si.product_id
-     where p.name = 'UN 27*35*5'
+     where p.name = 'UN'
      order by si.id
   `).all();
 
@@ -75,7 +75,7 @@ test('demo sales have moving-average COGS recorded', () => {
   // 銷貨總成本應反映在 sales.cost_twd
   const sale = db.prepare(
     'select cost_twd, subtotal_twd from sales where id in (select sale_id from sale_items si join products p on p.id=si.product_id where p.name=?) order by id limit 1',
-  ).get('UN 27*35*5');
+  ).get('UN');
   assert.ok(Number(sale.cost_twd) > 0, '銷貨單應有成本');
   assert.ok(Number(sale.subtotal_twd) > 0, '銷貨單應有營收小計');
 });

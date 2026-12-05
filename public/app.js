@@ -60,10 +60,12 @@ function buildNav() {
   return el('nav', {},
     el('div', { class: 'nav-brand' },
       el('div', { class: 'nav-brand-mark' },
-        el('span', { class: 'nav-brand-icon', 'aria-hidden': 'true' }, '存'),
-        el('span', { class: 'nav-brand-name' }, '簡易進銷存'),
+        el('span', { class: 'nav-brand-icon', 'aria-hidden': 'true' }, '庫'),
+        el('div', { class: 'nav-brand-text' },
+          el('span', { class: 'nav-brand-name' }, '簡易進銷存'),
+          el('span', { class: 'nav-brand-sub' }, 'Inventory System'),
+        ),
       ),
-      el('div', { class: 'nav-brand-sub' }, 'Inventory System'),
     ),
     el('div', { class: 'nav-section-label' }, '功能選單'),
     el('ul', { class: 'nav-list' }, ...items),
@@ -78,8 +80,7 @@ function buildMain() {
   return el('main', {},
     el('div', { class: 'page-header' },
       el('div', { class: 'page-header-left' },
-        el('div', { class: 'page-eyebrow', id: 'page-eyebrow' }, '總覽'),
-        el('h1', { class: 'page-title', id: 'page-title' }, '總覽'),
+        el('h1', { class: 'page-title', id: 'page-title' }, ''),
       ),
       el('div', { class: 'page-header-right', id: 'page-header-right' },
         el('span', { id: 'breadcrumbs', class: 'breadcrumbs' }, ''),
@@ -114,10 +115,9 @@ function renderApp() {
 
   // 更新頁面標題
   const titleEl = document.getElementById('page-title');
-  const eyebrowEl = document.getElementById('page-eyebrow');
   const label = NAV_ITEMS.find((n) => n.hash === navHash)?.label || '總覽';
   if (titleEl) titleEl.textContent = label;
-  if (eyebrowEl) eyebrowEl.textContent = label;
+  document.title = `${label}｜簡易進銷存`;
 
   // 載入視圖
   const viewEl = document.getElementById('view');
