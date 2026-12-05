@@ -1,6 +1,6 @@
 // 銷貨紀錄頁與銷貨單表單（spec §8.5）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney, createSearchableSelect } from '../lib/dom.mjs';
 import {
   lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
@@ -307,12 +307,17 @@ export async function renderSaleForm(element, params) {
   }
 
   function addItemRow(item = {}) {
-    const productSelect = el('select', { style: { width: '100%' } });
+    const { container: productContainer, select: productSelect, setValue: setProductValue } = createSearchableSelect(
+      '',
+      ...products.map((p) => el('option', { value: p.id, 'data-stock': Number(p.stock_qty ?? 0), 'data-unit': p.price_unit || 'pcs' }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`))
+    );
+    productContainer.style.width = '100%';
     const stockHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
     const unitSelect = el('select', {},
-      el('option', { value: 'pcs' }, 'pcs（每個）')
+      el('option', { value: 'pcs' }, 'pcs（每個）'),
+      el('option', { value: 'set' }, 'set（每組）')
     );
     const amountDisplay = el('span', { class: 'mono', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
@@ -326,7 +331,7 @@ export async function renderSaleForm(element, params) {
       },
     }, '刪除');
 
-    const productCell = el('div', {}, productSelect, stockHint);
+    const productCell = el('div', {}, productContainer, stockHint);
 
     const rowEl = el('div', { class: 'line-item-row' },
       productCell, qtyInput, priceInput, unitSelect, amountDisplay, removeBtn,
@@ -338,11 +343,6 @@ export async function renderSaleForm(element, params) {
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
     };
-
-    for (const p of products) {
-      const stock = Number(p.stock_qty ?? 0);
-      productSelect.appendChild(el('option', { value: p.id, 'data-stock': stock, 'data-unit': p.price_unit || 'pcs' }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`));
-    }
 
     function updateStockHint() {
       const pid = Number(productSelect.value);
@@ -382,7 +382,13 @@ export async function renderSaleForm(element, params) {
     unitSelect.addEventListener('change', (e) => { rowData.price_unit = e.target.value; updateAmount(); });
 
     if (item.product_id) {
-      productSelect.value = item.product_id;
+      setProductValue(item.product_id);
+      rowData.product_id = item.product_id;
+      const opt = productSelect.options[productSelect.selectedIndex];
+      if (opt?.dataset?.unit) {
+        unitSelect.value = opt.dataset.unit;
+        rowData.price_unit = unitSelect.value;
+      }
     } else if (products.length > 0) {
       rowData.product_id = productSelect.value;
       rowData.price_unit = products[0].price_unit || 'pcs';
@@ -505,9 +511,10 @@ export async function renderSaleForm(element, params) {
     },
   },
     el('div', { class: 'section-header', style: { marginBottom: '20px' } },
-      el('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+      el('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
         el('h2', { class: 'section-title', style: { margin: 0 } }, isNew ? '新增銷貨單' : '編輯銷貨單'),
         el('span', { class: 'badge badge-sale' }, '銷貨'),
+        el('span', { id: 'sale-doc-no', style: { fontSize: '13px', color: 'var(--muted)', marginLeft: '10px' } }, isNew ? '單號：自動生成' : '單號：—'),
       ),
       el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/sales'; } }, '← 返回列表'),
     ),
@@ -567,6 +574,8 @@ export async function renderSaleForm(element, params) {
       taxRateInput.value = h.tax_rate;
       paidCheckbox.checked = h.paid === 1;
       noteInput.value = h.note || '';
+      const docNoEl = document.getElementById('sale-doc-no');
+      if (docNoEl) docNoEl.textContent = `單號：${h.doc_no || '—'}`;
 
       originalQtyByProduct.clear();
       for (const item of sale.items || []) {

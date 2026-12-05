@@ -62,7 +62,7 @@ test('dashboard uses the 26-25 accounting period, not the calendar month', () =>
 test('dashboard returns zeroes on an empty database without throwing', () => {
   const { db } = setup();
   const d = dashboard(db, '2026-12-03');
-  assert.equal(d.purchases.net, 0);
+  assert.equal(d.purchases.net_twd, 0);
   assert.equal(d.purchases.count, 0);
   assert.equal(d.sales.net, 0);
   assert.equal(d.sales.gross, 0);
@@ -87,7 +87,8 @@ test('dashboard computes gross_profit and margin from allocations', () => {
   });
 
   const d = dashboard(db, '2026-12-03');
-  assert.equal(d.purchases.net, 60000); // 500 × 12000 / 100
+  // 進貨總成本 (TWD 分)：60000 CNY 分 × 4.35 匯率 + 45000 開銷 = 306000
+  assert.equal(d.purchases.net_twd, 306000);
   assert.equal(d.sales.net, 96000);
   assert.equal(d.gross_profit, 96000 - 73440);
   // margin = 22560 / 96000 = 23.5% → 2350 / 100 = 23.5

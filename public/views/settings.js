@@ -165,6 +165,96 @@ export async function render(element, params) {
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0' } }, '最近 50 筆操作紀錄。'),
       auditWrap,
     ),
+
+    el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '資料匯入 / 匯出（CSV）'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
+        '支援快速匯入與匯出庫存（商品）、進銷貨單、供應商、客戶清單。匯入時會依欄位比對更新或新增資料；匯出會將目前資料以 CSV 編碼（UTF-8）下載。',
+      ),
+      el('div', { class: 'form-row', style: { marginBottom: '12px', flexWrap: 'wrap' } },
+        formGroup('資料類型', el('select', { id: 'csv-type', style: { width: '180px' } },
+          el('option', { value: 'products' }, '商品（庫存）'),
+          el('option', { value: 'suppliers' }, '供應商'),
+          el('option', { value: 'customers' }, '客戶'),
+          el('option', { value: 'purchases' }, '進貨單'),
+          el('option', { value: 'sales' }, '銷貨單'),
+        )),
+        el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '24px' } },
+          el('input', { type: 'file', id: 'csv-file', accept: '.csv', style: { display: 'none' } }),
+          el('button', {
+            type: 'button',
+            class: 'btn btn-primary',
+            onclick: async () => {
+              document.getElementById('csv-file').click();
+            },
+          }, '選擇 CSV 檔案'),
+          el('span', { id: 'csv-file-name', style: { fontSize: '13px', color: 'var(--muted)' } }, ''),
+        ),
+      ),
+      el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+        el('button', {
+          class: 'btn btn-primary',
+          onclick: async () => {
+            const type = document.getElementById('csv-type').value;
+            try {
+              const res = await fetch(`/api/settings/csv/export?type=${encodeURIComponent(type)}`);
+              if (!res.ok) throw new Error('匯出失敗');
+              const blob = await res.blob();
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `進銷存-${type}-${new Date().toISOString().slice(0, 10)}.csv`;
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              URL.revokeObjectURL(url);
+            } catch (err) {
+              alert(err.message || '匯出失敗');
+            }
+          },
+        }, '匯出 CSV'),
+        el('button', {
+          class: 'btn btn-ghost',
+          onclick: async () => {
+            const fileInput = document.getElementById('csv-file');
+            const file = fileInput.files?.[0];
+            if (!file) return alert('請先選擇 CSV 檔案');
+            const type = document.getElementById('csv-type').value;
+            const text = await file.text();
+            try {
+              const res = await fetch(`/api/settings/csv/import?type=${encodeURIComponent(type)}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+                body: text,
+              });
+              if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                throw new Error(err.error || '匯入失敗');
+              }
+              const result = await res.json();
+              alert(`匯入完成：成功 ${result.imported ?? 0} 筆，失敗 ${result.failed ?? 0} 筆。`);
+              fileInput.value = '';
+              document.getElementById('csv-file-name').textContent = '';
+            } catch (err) {
+              alert(err.message || '匯入失敗');
+            }
+          },
+        }, '匯入 CSV'),
+      ),
+      el('div', { id: 'csv-hint', style: { marginTop: '12px', fontSize: '12px', color: 'var(--muted)' } },
+        el('details', {},
+          el('summary', {}, '匯入格式說明'),
+          el('pre', { style: { marginTop: '8px', fontSize: '12px', background: 'var(--surface-alt)', padding: '8px', borderRadius: 'var(--radius)', overflowX: 'auto' } },
+            'products: name, spec, material, price_unit, safety_stock, note\n' +
+            'suppliers: name, contact, phone, mobile, fax, address, tax_id, payment_type, note\n' +
+            'customers: name, contact, phone, mobile, fax, address, tax_id, note\n' +
+            'purchases: date, supplier_name, exchange_rate, tax_rate, customs_duty_twd, freight_twd, note\n' +
+            'sales: date, customer_name, tax_rate, note\n' +
+            '第一列為標題欄，文字欄位請以 UTF-8 編碼儲存。'
+          ),
+        ),
+      ),
+    ),
   );
 
   // 載入稽核紀錄
@@ -208,6 +298,16 @@ export async function render(element, params) {
       el('div', { class: 'field-error' }, `載入稽核失敗：${err.message}`)
     );
   }
+
+  // CSV 檔案名稱顯示
+  const csvFileInput = document.getElementById('csv-file');
+  const csvFileNameDisplay = document.getElementById('csv-file-name');
+  if (csvFileInput && csvFileNameDisplay) {
+    csvFileInput.addEventListener('change', () => {
+      const file = csvFileInput.files?.[0];
+      csvFileNameDisplay.textContent = file ? file.name : '';
+    });
+  }
 }
 
 function field(label, input) {
@@ -215,4 +315,8 @@ function field(label, input) {
     el('label', {}, label),
     input,
   );
+}
+
+function formGroup(label, control, style = {}) {
+  return el('div', { class: 'form-group', style }, el('label', {}, label), control);
 }

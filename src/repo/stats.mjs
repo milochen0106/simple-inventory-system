@@ -21,11 +21,13 @@ export function dashboard(db, today) {
   const { start, end, label } = periodFor(today);
 
   const purchases = db.prepare(`
-    select coalesce(sum(subtotal_cny), 0) as net, count(*) as count
+    select coalesce(sum(subtotal_cny), 0) as net_cny,
+           coalesce(sum(total_cost_twd), 0) as net_twd,
+           count(*) as count
       from purchases
      where date >= ? and date <= ?
   `).get(start, end);
-  const p = { net: Number(purchases.net), count: Number(purchases.count) };
+  const p = { net_cny: Number(purchases.net_cny), net_twd: Number(purchases.net_twd), count: Number(purchases.count) };
 
   const sales = db.prepare(`
     select coalesce(sum(subtotal_twd), 0) as net,

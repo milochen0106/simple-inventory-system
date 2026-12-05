@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS products (
   spec         TEXT,
   material     TEXT,
   price_unit   TEXT    NOT NULL DEFAULT 'pcs'
-                       CHECK (price_unit IN ('pcs', '100pcs')),
+                       CHECK (price_unit IN ('pcs', 'set', '100pcs')),
   safety_stock REAL    NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
   stock_qty    REAL    NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
   avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS purchase_items (
   product_id           INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
   qty                  REAL    NOT NULL CHECK (qty > 0),          -- 數量（個）
   price_unit           TEXT    NOT NULL DEFAULT 'pcs'
-                               CHECK (price_unit IN ('pcs', '100pcs')),
+                               CHECK (price_unit IN ('pcs', 'set', '100pcs')),
   unit_price_cny       INTEGER NOT NULL,                            -- 未稅單價（人民幣分，依 price_unit）
   amount_cny           INTEGER NOT NULL,                            -- 未稅小計（人民幣分）
   landed_unit_cost_twd INTEGER NOT NULL,                            -- 分攤後每「個」成本（台幣分）
@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS sale_items (
   product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
   qty            REAL    NOT NULL CHECK (qty > 0),
   price_unit     TEXT    NOT NULL DEFAULT 'pcs'
-                         CHECK (price_unit IN ('pcs', '100pcs')),
+                         CHECK (price_unit IN ('pcs', 'set', '100pcs')),
   unit_price_twd INTEGER NOT NULL,                                  -- 未稅單價（台幣分，依 price_unit）
   amount_twd     INTEGER NOT NULL,                                  -- 未稅小計（台幣分）
   cost_twd       INTEGER NOT NULL DEFAULT 0,                        -- 本行成本（台幣分）

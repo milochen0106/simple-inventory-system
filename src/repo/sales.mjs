@@ -20,7 +20,7 @@ import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 
-const PRICE_UNITS = new Set(['pcs', '100pcs']);
+const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
 // 數量比較容差：qty 是 REAL，0.1 + 0.2 之類的加總可能多出極小尾差。
 const QTY_EPSILON = 1e-9;
