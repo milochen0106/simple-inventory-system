@@ -1,5 +1,6 @@
 # 執行時產生，不納入版本控制
 data/
+data-backup/
 runtime/node.exe
 *.db
 *.db-wal
