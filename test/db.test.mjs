@@ -31,6 +31,24 @@ test('migrate creates all tables and is idempotent', () => {
   }
 });
 
+test('v2 to v3 migration preserves purchase and sale rows with foreign keys enabled', () => {
+  const db = openDb();
+  db.prepare("insert into products (id, name) values (1, '產品')").run();
+  db.prepare("insert into suppliers (id, name) values (1, '供應商')").run();
+  db.prepare("insert into customers (id, name) values (1, '客戶')").run();
+  db.prepare("insert into purchases (id, doc_no, supplier_id, date, exchange_rate) values (1, 'P1', 1, '2026-12-06', 1)").run();
+  db.prepare("insert into purchase_items (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd) values (1, 1, 1, 'pcs', 100, 100, 100)").run();
+  db.prepare("insert into sales (id, doc_no, customer_id, date) values (1, 'S1', 1, '2026-12-06')").run();
+  db.prepare("insert into sale_items (sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd) values (1, 1, 1, 'pcs', 200, 200, 100)").run();
+  db.exec('PRAGMA user_version = 2');
+
+  assert.doesNotThrow(() => migrate(db));
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+  assert.equal(db.prepare('select count(*) n from purchase_items').get().n, 1);
+  assert.equal(db.prepare('select count(*) n from sale_items').get().n, 1);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
 test('foreign keys are enforced', () => {
   const db = openDb();
   assert.throws(() => {

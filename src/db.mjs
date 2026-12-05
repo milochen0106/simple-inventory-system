@@ -77,21 +77,36 @@ export function migrate(db) {
     );
   }
 
-  // SQLite 的 DDL 也在交易內，整份 schema 要嘛全上、要嘛全不上，
-  // 避免中途失敗留下半套資料表。
-  tx(db, () => {
-    db.exec(SCHEMA_SQL);
+  // v2 → v3 會重建 products 與明細表。SQLite 在 foreign_keys 啟用時
+  // 不允許 DROP 被明細引用的 products，因此只在遷移交易期間關閉外鍵，
+  // 並於 COMMIT 前執行 foreign_key_check 驗證所有關聯仍完整。
+  const rebuildingSetUnit = current === 2;
+  if (rebuildingSetUnit) db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    // SQLite 的 DDL 也在交易內，整份 schema 要嘛全上、要嘛全不上，
+    // 避免中途失敗留下半套資料表。
+    tx(db, () => {
+      db.exec(SCHEMA_SQL);
 
-    // v2 → v3：重建帶 CHECK 條件的表，以支援 'set' 計價單位。
-    // CREATE TABLE IF NOT EXISTS 不會修改現有表，故需顯式重建。
-    if (current === 2) {
-      rebuildTablesWithSetUnit(db);
-    }
+      // v2 → v3：重建帶 CHECK 條件的表，以支援 'set' 計價單位。
+      // CREATE TABLE IF NOT EXISTS 不會修改現有表，故需顯式重建。
+      if (rebuildingSetUnit) {
+        rebuildTablesWithSetUnit(db);
+        const violations = db.prepare('PRAGMA foreign_key_check').all();
+        if (violations.length > 0) {
+          throw new AppError('資料庫升級後外鍵檢查失敗，遷移已取消。', 'CONFLICT', {
+            violations,
+          });
+        }
+      }
 
-    if (current < SCHEMA_VERSION) {
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-    }
-  });
+      if (current < SCHEMA_VERSION) {
+        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      }
+    });
+  } finally {
+    if (rebuildingSetUnit) db.exec('PRAGMA foreign_keys = ON');
+  }
 }
 
 /** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */
