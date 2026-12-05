@@ -44,6 +44,7 @@ export function buildPartyRows(parties) {
     contact: p.contact ?? '',
     phone: p.phone ?? '',
     mobile: p.mobile ?? '',
+    fax: p.fax ?? '',
     address: p.address ?? '',
     tax_id: p.tax_id ?? '',
     payment_type: p.payment_type ?? '',
@@ -192,7 +193,8 @@ async function renderPartyList(kind, element) {
               el('span', { class: 'badge badge-warn' }, row.last_month_unreceived > 0 ? row.last_month_unreceived : 0),
               el('span', { style: { marginLeft: '8px' } }, '上月未付')
             )
-          ]),
+          )
+        ]),
       el('td', {}, statusBadge),
       el('td', {},
         el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
@@ -407,7 +409,6 @@ async function renderPartyDetail(kind, element, id) {
             )
           ),
         ),
-      ),
     );
   } catch (err) {
     element.replaceChildren(

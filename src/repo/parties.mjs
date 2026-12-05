@@ -188,30 +188,28 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
   // 月度統計：本月/上月收入(未稅/含稅根據docs.totalExpr)、本月已收/上月未收
   const { start: curStart, end: curEnd } = monthStartEnd(true);
   const { start: lastStart, end: lastEnd } = monthStartEnd(false);
-  const monthWhereCurrent = `and ${docs.table}.date >= ? and ${docs.table}.date <= ?`;
-  const monthWhereLast = `and ${docs.table}.date >= ? and ${docs.table}.date <= ?`;
 
   const sql = `
-    select p*,
+    select p.*,
            coalesce(sum(${docs.totalExpr}), 0) as total_cents,
            coalesce(sum(case when d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
            count(d.id) as doc_count,
            max(d.date) as last_doc_date,
            -- 本月收入/成本
-           coalesce(sum(case when ${docs.table}.date >= ? and ${docs.table}.date <= ? then ${docs.totalExpr} else 0 end), 0) as this_month_total,
+           coalesce(sum(case when d.date >= ? and d.date <= ? then ${docs.totalExpr} else 0 end), 0) as this_month_total,
            -- 上月未收/未付（未結清）
-           coalesce(sum(case when ${docs.table}.date >= ? and ${docs.table}.date <= ? and d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as last_month_unreceived,
+           coalesce(sum(case when d.date >= ? and d.date <= ? and d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as last_month_unreceived,
            -- 本月已收/已付
-           coalesce(sum(case when ${docs.table}.date >= ? and ${docs.table}.date <= ? and d.paid = 1 then ${docs.totalExpr} else 0 end), 0) as this_month_received
+           coalesce(sum(case when d.date >= ? and d.date <= ? and d.paid = 1 then ${docs.totalExpr} else 0 end), 0) as this_month_received
       from ${table} p
       left join ${docs.table} d on d.${docs.column} = p.id
      ${where.length ? `where ${where.join(' and ')}` : ''}
-     ${monthWhereCurrent} ${monthWhereLast}
     group by p.id
     order by ${orderBy}
   `;
-  const stmt = db.prepare(sql);
-  const rows = stmt.run(curStart, curEnd, lastStart, lastEnd).all(...params).map((row) => ({
+  const rows = db.prepare(sql)
+    .all(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, ...params)
+    .map((row) => ({
     ...row,
     total_cents: Number(row.total_cents),
     unpaid_cents: Number(row.unpaid_cents),
@@ -257,7 +255,7 @@ export function getParty(db, kind, id) {
       from ${docs.table}
      where ${docs.column} = ?
     `,
-  ).get(curStart, curEnd, lastStart, lastEnd, id);
+  ).get(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, id);
 
   return {
     ...party,
@@ -292,6 +290,7 @@ export function createParty(db, kind, data = {}) {
     optionalText(data.contact),
     optionalText(data.phone),
     optionalText(data.mobile),
+    optionalText(data.fax),
     optionalText(data.address),
     optionalText(data.tax_id),
     paymentType,
@@ -332,6 +331,10 @@ export function updateParty(db, kind, id, data = {}) {
   if (Object.hasOwn(data, 'mobile')) {
     sets.push('mobile = ?');
     params.push(optionalText(data.mobile));
+  }
+  if (Object.hasOwn(data, 'fax')) {
+    sets.push('fax = ?');
+    params.push(optionalText(data.fax));
   }
   if (Object.hasOwn(data, 'address')) {
     sets.push('address = ?');

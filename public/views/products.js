@@ -36,7 +36,7 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
       spec: p.spec ?? '',
       material: p.material ?? '',
       stock_qty: stock,
-      stockText: stock === 0 ? '缺貨' : stock.toString(),
+      stockText: stock.toString(),
       avg_cost_twd: Number(p.avg_cost_twd ?? 0),
       safety_stock: safety,
       isLow: isLow,
@@ -164,6 +164,7 @@ export async function renderProducts(element, params) {
         )
       );
       return;
+    }
 
     const header = el('thead', {},
       el('tr', {},
@@ -263,7 +264,8 @@ export async function renderProducts(element, params) {
             }
           } }, '新增商品'),
         )
-      );
+      )
+    );
     document.body.appendChild(dlg);
     nameInput.focus();
   }
@@ -323,6 +325,7 @@ export async function renderProductDetail(element, params) {
               ),
           )
         ),
+        ),
 
         sectionWithTable('歷史進價',
           ['日期', '供應商', '數量', '單價 (CNY)', '匯率'],
@@ -347,7 +350,8 @@ export async function renderProductDetail(element, params) {
           ]),
           '尚無銷貨紀錄。'
         ),
-      );
+      ),
+    );
   } catch (err) {
     element.replaceChildren(
       el('div', { class: 'empty-state' },
@@ -375,7 +379,8 @@ function sectionWithTable(title, headers, rows, emptyText) {
   const section = el('section', { class: 'section' },
     el('div', { class: 'section-header' },
       el('h3', { class: 'section-title' }, title),
-    );
+    )
+  );
 
   if (!rows || rows.length === 0) {
     section.appendChild(
@@ -404,7 +409,7 @@ function sectionWithTable(title, headers, rows, emptyText) {
           ))
         )
       )
-    );
+    )
   );
   return section;
 }
