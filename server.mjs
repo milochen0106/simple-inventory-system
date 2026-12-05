@@ -66,9 +66,11 @@ export function createApp({ db }) {
   createRoutes({ router, repo, db });
 
   return async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    const origin = req.headers.origin;
+    if (origin && !isAllowedLocalOrigin(origin, req.headers.host)) {
+      sendJson(res, 403, { error: '拒絕跨來源存取本機進銷存資料。' });
+      return;
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -94,6 +96,21 @@ export function createApp({ db }) {
 
     sendJson(res, 404, { error: '找不到此路徑' });
   };
+}
+
+/** 只允許同一個 loopback origin，避免任意網站讀寫 localhost API。 */
+function isAllowedLocalOrigin(origin, hostHeader = '') {
+  try {
+    const originUrl = new URL(origin);
+    const hostUrl = new URL(`http://${hostHeader}`);
+    const loopback = new Set(['127.0.0.1', 'localhost', '[::1]']);
+    return originUrl.protocol === 'http:'
+      && loopback.has(originUrl.hostname)
+      && loopback.has(hostUrl.hostname)
+      && originUrl.origin === hostUrl.origin;
+  } catch {
+    return false;
+  }
 }
 
 /** 嘗試讀取單一檔案並輸出回應；成功回傳 true。 */

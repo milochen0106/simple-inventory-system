@@ -6,8 +6,9 @@
 //   500 時只回「系統發生錯誤，請重試」，完整錯誤寫 console.error，不洩漏堆疊。
 
 import { AppError } from '../errors.mjs';
+import { tx } from '../db.mjs';
 import { backupDb, pruneBackups } from '../backup.mjs';
-import { createReadStream, readdirSync, writeFileSync } from 'node:fs';
+import { createReadStream, readdirSync } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -29,14 +30,52 @@ function toCsv(rows, fields) {
   return lines.join('\r\n');
 }
 
-/** 簡單 CSV 解析器：處理引號、逗號、換行。回傳 { headers, rows }。 */
+/** CSV 解析器：支援引號、逗號及引號欄位中的換行。 */
 function parseCsvText(text) {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim() !== '');
-  if (lines.length === 0) return { headers: [], rows: [] };
-  const headers = parseCsvLine(lines[0]);
+  const source = String(text).replace(/^\uFEFF/, '');
+  const records = [];
+  let record = [];
+  let field = '';
+  let quoted = false;
+
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    if (quoted) {
+      if (char === '"' && source[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else if (char === '"') {
+        quoted = false;
+      } else {
+        field += char;
+      }
+      continue;
+    }
+
+    if (char === '"' && field === '') {
+      quoted = true;
+    } else if (char === ',') {
+      record.push(field);
+      field = '';
+    } else if (char === '\n' || char === '\r') {
+      record.push(field);
+      if (record.some((value) => value !== '')) records.push(record);
+      record = [];
+      field = '';
+      if (char === '\r' && source[i + 1] === '\n') i++;
+    } else {
+      field += char;
+    }
+  }
+
+  if (quoted) throw new Error('CSV 引號未結束');
+  record.push(field);
+  if (record.some((value) => value !== '')) records.push(record);
+  if (records.length === 0) return { headers: [], rows: [] };
+
+  const headers = records[0].map((header) => header.trim());
   const rows = [];
-  for (let i = 1; i < lines.length; i++) {
-    const values = parseCsvLine(lines[i]);
+  for (const values of records.slice(1)) {
     const obj = {};
     for (let j = 0; j < headers.length; j++) {
       obj[headers[j]] = values[j] ?? '';
@@ -44,44 +83,6 @@ function parseCsvText(text) {
     rows.push(obj);
   }
   return { headers, rows };
-}
-
-/** 解析單一 CSV 行（處理引號內的逗號）。 */
-function parseCsvLine(line) {
-  const fields = [];
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === '"') {
-      i++;
-      let field = '';
-      while (i < line.length) {
-        if (line[i] === '"') {
-          if (i + 1 < line.length && line[i + 1] === '"') {
-            field += '"';
-            i += 2;
-          } else {
-            i++;
-            break;
-          }
-        } else {
-          field += line[i];
-          i++;
-        }
-      }
-      fields.push(field);
-      if (i < line.length && line[i] === ',') i++;
-    } else {
-      const comma = line.indexOf(',', i);
-      if (comma === -1) {
-        fields.push(line.slice(i));
-        i = line.length;
-      } else {
-        fields.push(line.slice(i, comma));
-        i = comma + 1;
-      }
-    }
-  }
-  return fields;
 }
 
 const STATUS_BY_CODE = {
@@ -99,6 +100,32 @@ export function readJsonBody(req) {
     req.on('end', () => {
       if (!body || !body.trim()) return resolve({});
       try { resolve(JSON.parse(body)); } catch (err) { reject(err); }
+    });
+    req.on('error', reject);
+  });
+}
+
+/** 讀取有限大小的文字 body，避免 CSV 匯入無上限佔用記憶體。 */
+function readTextBody(req, maxBytes = 5 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) {
+        reject(new AppError('CSV 檔案不可超過 5 MB。', 'BAD_REQUEST'));
+        return;
+      }
+      resolve(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('error', reject);
   });
@@ -557,15 +584,14 @@ export function createRoutes({ router, repo, db }) {
   router.add('POST', '/api/settings/csv/import', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
     const type = q.type ?? '';
-    const body = await readJsonBody(req);
-    // import endpoint 接收純文字 body（readJsonBody 會失敗，因為 body 不是 JSON）
-    // 改為直接讀取 raw body
-    let rawBody = '';
-    await new Promise((resolve, reject) => {
-      req.on('data', (chunk) => { rawBody += chunk; });
-      req.on('end', resolve);
-      req.on('error', reject);
-    });
+    const rawBody = await readTextBody(req);
+
+    if (!['products', 'suppliers', 'customers'].includes(type)) {
+      sendJson(res, 400, {
+        error: '目前僅支援商品、供應商及客戶 CSV 匯入；進貨／銷貨匯入需要完整明細格式。',
+      });
+      return;
+    }
 
     let parsed;
     try {
@@ -615,13 +641,6 @@ export function createRoutes({ router, repo, db }) {
                 tax_id: row.tax_id || null,
                 note: row.note || null,
               });
-            } else if (type === 'purchases' || type === 'sales') {
-              // 進銷貨單匯入需要關聯對象與明細，這裡僅建立單頭，明細需後續補登
-              failed += rows.length;
-              throw new Error('進銷貨單匯入需包含明細，請先匯入主檔資料');
-            } else {
-              failed++;
-              continue;
             }
             imported++;
           } catch {

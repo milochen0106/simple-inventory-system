@@ -50,6 +50,66 @@ test('HTTP API server', async (t) => {
       assert.ok(!/Error at/i.test(body.error));
     });
 
+    await t.test('requests from other websites cannot read or change local data', async () => {
+      const res = await fetch(`${baseUrl}/api/products`, {
+        headers: { Origin: 'https://attacker.example' },
+      });
+      assert.equal(res.status, 403);
+      assert.equal(res.headers.get('access-control-allow-origin'), null);
+
+      const createRes = await fetch(`${baseUrl}/api/products`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://attacker.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: '不應建立的商品' }),
+      });
+      assert.equal(createRes.status, 403);
+
+      const sameOriginRes = await fetch(`${baseUrl}/api/products`, {
+        headers: { Origin: baseUrl },
+      });
+      assert.equal(sameOriginRes.status, 200);
+    });
+
+    await t.test('CSV import accepts plain text, BOM, quoted commas, and multiline cells', async () => {
+      const csv = '\uFEFFname,spec,note\r\n"測試,商品",R1,"第一行\n第二行"\r\n';
+      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: csv,
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { data: { imported: 1, failed: 0, total: 1 } });
+
+      const list = await (await fetch(`${baseUrl}/api/products?q=${encodeURIComponent('測試,商品')}`)).json();
+      const product = list.data.find((item) => item.name === '測試,商品');
+      assert.ok(product);
+      const details = await (await fetch(`${baseUrl}/api/products/${product.id}`)).json();
+      assert.equal(details.data.note, '第一行\n第二行');
+    });
+
+    await t.test('CSV import clearly rejects unsupported transaction imports', async () => {
+      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: 'date,customer_name\n2026-12-01,客戶',
+      });
+      assert.equal(res.status, 400);
+      assert.match((await res.json()).error, /僅支援商品、供應商及客戶/);
+    });
+
+    await t.test('CSV import rejects oversized files with a clear message', async () => {
+      const res = await fetch(`${baseUrl}/api/settings/csv/import?type=products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: 'x'.repeat(5 * 1024 * 1024 + 1),
+      });
+      assert.equal(res.status, 400);
+      assert.match((await res.json()).error, /不可超過 5 MB/);
+    });
+
     await t.test('static file handler serves index.html at /', async () => {
       const res = await fetch(`${baseUrl}/`);
       assert.equal(res.status, 200);
