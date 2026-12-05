@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.5.5**
+**目前版本：v1.5.6**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -9,6 +9,7 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Products**: name, spec (e.g. `UN 27*35*5`), material (NBR/FKM/Silicone/EPDM/PU), note, stock + safety stock
 - **Purchases**: CNY pricing, manually entered exchange rate locked per purchase, customs duty + freight included in total cost, auto-increase stock, query historical prices by supplier/date
 - **Sales**: Auto-decrease stock with insufficient-stock warning, query historical sale prices by customer/date
+- **Inventory costing**: Moving average is replayed by effective document date; backdated edits recompute later sale costs, while locked statement periods are protected
 - **Tax**: 5% default, auto-compute untaxed/tax/gross, reverse-derive untaxed from gross
 - **Monthly close**: 25th of each month (e.g. November = 10/26–11/25), auto-suggested, manually editable
 - **Suppliers**: prepaid (pay-on-order) or monthly; customers monthly
