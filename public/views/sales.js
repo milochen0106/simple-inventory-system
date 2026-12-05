@@ -2,7 +2,7 @@
 import { api } from '../lib/api.mjs';
 import { el, money, mount } from '../lib/dom.mjs';
 import {
-  lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow,
+  lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow, fmtTwdMoney,
 } from '../../shared/domain.mjs';
 
 /** 建立銷貨列表 API 查詢字串（純函式）。 */

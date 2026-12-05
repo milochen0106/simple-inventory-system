@@ -4,7 +4,7 @@
 import { api } from '../lib/api.mjs';
 import { el, money, mount } from '../lib/dom.mjs';
 import {
-  lineAmount, taxOf, apportion, roundHalfUp, parseAmountOrThrow,
+  lineAmount, taxOf, apportion, roundHalfUp, parseAmountOrThrow, fmtTwdMoney,
 } from '../../shared/domain.mjs';
 
 /** 建立進貨列表 API 查詢字串（純函式）。 */
