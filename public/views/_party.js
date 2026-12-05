@@ -195,11 +195,11 @@ async function renderPartyList(kind, element) {
           : [el('td', { style: { fontSize: '13px', lineHeight: '1.4' } },
             el('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
               el('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' } },
-                el('span', { class: 'badge badge-ok' }, String(row.this_month_received > 0 ? row.this_month_received : 0)),
+                el('span', { class: 'badge badge-ok' }, twdMoney(row.this_month_received > 0 ? row.this_month_received : 0)),
                 el('span', { style: { fontSize: '11px', color: 'var(--muted)', whiteSpace: 'nowrap' } }, '本期收'),
               ),
               el('div', { style: { display: 'flex', alignItems: 'baseline', gap: '6px' } },
-                el('span', { class: row.last_month_unreceived > 0 ? 'badge badge-warn' : 'badge badge-muted' }, String(row.last_month_unreceived > 0 ? row.last_month_unreceived : 0)),
+                el('span', { class: row.last_month_unreceived > 0 ? 'badge badge-warn' : 'badge badge-muted' }, twdMoney(row.last_month_unreceived > 0 ? row.last_month_unreceived : 0)),
                 el('span', { style: { fontSize: '11px', color: 'var(--muted)', whiteSpace: 'nowrap' } }, '上期未付'),
               ),
             )

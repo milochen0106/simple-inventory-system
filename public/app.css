@@ -1033,9 +1033,15 @@ tr.row-sale > td:first-child::before { background: var(--sale); }
   align-items: center;
 }
 
+.purchase-line-item-row, .purchase-line-item-header {
+  grid-template-columns: minmax(220px, 2fr) minmax(88px, .75fr) minmax(120px, 1fr) minmax(112px, .9fr) minmax(120px, .9fr) minmax(130px, 1fr) 72px;
+}
+.purchase-line-item-row > :nth-child(6), .purchase-line-item-header > :nth-child(6) { justify-self: center; text-align: center; }
+.purchase-line-item-row > :nth-child(7) { justify-self: end; }
+
 @media (max-width: 1100px) {
   .line-item-header { display: none; }
-  .line-item-row {
+  .line-item-row, .purchase-line-item-row {
     grid-template-columns: 1fr 1fr;
   }
   .line-item-row > *:first-child { grid-column: 1 / -1; }
@@ -1236,7 +1242,9 @@ button[hidden], [hidden] { display: none !important; }
   .nav-brand-icon { width: 30px; height: 30px; }
   .nav-list { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-inline: contain; }
   .nav-list a { white-space: nowrap; min-height: 42px; }
-  .nav-footer { display: none; }
+  .nav-footer { display: contents; }
+  .nav-footer > span { display: none; }
+  .theme-toggle { position: fixed; z-index: 20; right: 12px; bottom: 12px; margin: 0; }
   main { flex: 1 0 auto; min-height: auto; padding: 16px 12px 32px; }
   .page-title { font-size: 24px; }
   .toolbar { flex-wrap: wrap; }
@@ -1246,15 +1254,43 @@ button[hidden], [hidden] { display: none !important; }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #101820; --bg-deep: #17232e; --surface: #1c2a36; --surface-alt: #223341;
-  --ink: #edf3f8; --ink-soft: #c7d4df; --muted: #a5b5c3; --muted-light: #8fa1b0;
-  --border: #3b4b58; --border-strong: #637583; --primary: #72b7ff; --primary-hover: #9acbff;
-  --primary-soft: #203e59; --primary-muted: #315a7a; --nav-bg: #111c25; --nav-bg-deep: #0c141b;
-  --nav-text: #dbe6ee; --nav-muted: #a5b5c3; --nav-active: #23415a;
+  --bg: #111820; --bg-deep: #18222c; --surface: #1a2530; --surface-alt: #202d39;
+  --ink: #edf2f7; --ink-soft: #c5d0db; --muted: #a5b2bf; --muted-light: #8696a5;
+  --border: #354452; --border-strong: #536473; --primary: #72b7ff; --primary-hover: #9acbff;
+  --primary-soft: #20384d; --primary-muted: #294861; --nav-bg: #151f29; --nav-bg-deep: #101820;
+  --nav-text: #dce5ed; --nav-muted: #a5b2bf; --nav-active: #20384d;
+  --purchase: #83c6ff; --purchase-soft: #20384d; --sale: #c4a7ff; --sale-soft: #332b48;
+  --success: #7bd6a2; --warning: #f2c879; --warning-soft: #45391f;
+  --danger: #ff8e8e; --danger-soft: #46272b;
 }
 :root[data-theme="dark"] body { background: var(--bg); color: var(--ink); }
-:root[data-theme="dark"] input, :root[data-theme="dark"] select, :root[data-theme="dark"] textarea { background: var(--surface); color: var(--ink); border-color: var(--border); }
-:root[data-theme="dark"] table th { background: var(--surface-alt); color: var(--ink-soft); }
+:root[data-theme="dark"] nav { background: linear-gradient(180deg, #18232e, #141d26); border-color: var(--border); }
+:root[data-theme="dark"] .page-header, :root[data-theme="dark"] .form-section, :root[data-theme="dark"] .section,
+:root[data-theme="dark"] .stat-card, :root[data-theme="dark"] .table-wrap, :root[data-theme="dark"] .detail-panel,
+:root[data-theme="dark"] .modal, :root[data-theme="dark"] .form-grid { background-color: var(--surface); border-color: var(--border); }
+:root[data-theme="dark"] input, :root[data-theme="dark"] select, :root[data-theme="dark"] textarea { background: #151f28; color: var(--ink); border-color: var(--border-strong); }
+:root[data-theme="dark"] input::placeholder { color: #9aa9b7; }
+:root[data-theme="dark"] table th { background: #202d39; color: #d8e2eb; }
+:root[data-theme="dark"] table tbody tr:nth-child(even) { background: #17222c; }
+:root[data-theme="dark"] table tbody tr:hover { background: #223442; }
+:root[data-theme="dark"] .badge-ok { color: #a5efc2; background: #1c4236; }
+:root[data-theme="dark"] .badge-warn { color: #ffe0a0; background: #4a3b20; }
+:root[data-theme="dark"] .badge-danger { color: #ffb3b3; background: #4b292d; }
+:root[data-theme="dark"] .badge-muted { color: #e1e8ef; background: #3a4956; }
+:root[data-theme="dark"] .badge-purchase { color: #b9e1ff; background: #20384d; }
+:root[data-theme="dark"] .badge-sale { color: #e0d2ff; background: #332b48; }
+:root[data-theme="dark"] .badge-warn { color: #ffe7ad; background: #514222; }
+:root[data-theme="dark"] .line-item-row { background: #202d39; border-color: var(--border); }
+:root[data-theme="dark"] .line-item-header { color: #b6c4d0; }
+:root[data-theme="dark"] .totals-bar { background: #151f28; border-color: var(--border); }
+:root[data-theme="dark"] .btn-primary { background: #236da8; border-color: #3989c9; color: #fff; }
+:root[data-theme="dark"] .btn-ghost { color: #d6e0e9; border-color: var(--border-strong); }
+:root[data-theme="dark"] .btn-ghost:hover { background: #293844; }
+:root[data-theme="dark"] .theme-toggle { background: #253442; color: #edf2f7; border-color: #526373; }
+:root[data-theme="dark"] .nav-list a.active { background: #203f59 !important; color: #d7edff !important; }
+:root[data-theme="dark"] .nav-list a.active::before { background: #79bfff; }
+:root[data-theme="dark"] .nav-footer { color: #bdcad5; border-color: var(--border); }
+:root[data-theme="dark"] .nav-footer .nav-footer-ver { color: #dbe6ef; }
 .theme-toggle { margin-top: 8px; padding: 7px 10px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); cursor: pointer; border-radius: 2px; }
 
 /* ========== 工具類 ========== */

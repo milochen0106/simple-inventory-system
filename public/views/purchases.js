@@ -330,6 +330,7 @@ export async function renderPurchaseForm(element, params) {
     el('option', { value: 'local' }, '本土進貨'),
   );
   importModeSelect.value = 'overseas';
+  let lastOverseasCurrency = 'CNY';
 
   // 付款方式
   const paymentMethodSelect = el('select', { style: { width: '150px' } },
@@ -383,6 +384,7 @@ export async function renderPurchaseForm(element, params) {
   //   海外進口時不顯示未稅/稅額/含稅（不涉及本地稅率），只顯示總成本
   function applyImportMode() {
     const isOverseas = importModeSelect.value === 'overseas';
+    if (!isOverseas && currencySelect.value !== 'TWD') lastOverseasCurrency = currencySelect.value;
 
     // 匯率：海外進口顯示，本土進貨隱藏（都是 TWD，不需要匯率）
     const rateRow = exchangeRateInput.closest('.form-group');
@@ -403,6 +405,8 @@ export async function renderPurchaseForm(element, params) {
     currencySelect.disabled = !isOverseas;
     if (!isOverseas) {
       currencySelect.value = 'TWD';
+    } else {
+      currencySelect.value = lastOverseasCurrency;
     }
 
     // 重新計算所有明細行（幣別可能已變更，匯率/稅率/關稅顯示狀態也可能改變）
@@ -418,7 +422,15 @@ export async function renderPurchaseForm(element, params) {
     subTotalLabelSpan.textContent = isTwd ? '小計 (TWD)' : '小計 (CNY)';
   }
 
-  importModeSelect.addEventListener('change', applyImportMode);
+  importModeSelect.addEventListener('change', () => {
+    if (importModeSelect.value === 'overseas') currencySelect.value = lastOverseasCurrency;
+    applyImportMode();
+    for (const row of itemsRows) {
+      const value = currencySelect.value === 'TWD' ? row.unit_price_twd : row.unit_price_cny;
+      if (value !== '') row.priceInput.value = value;
+      row.updateAmount?.();
+    }
+  });
   paymentMethodSelect.addEventListener('change', () => {
     paymentCustomInput.style.display = paymentMethodSelect.value === '__custom__' ? 'block' : 'none';
   });
@@ -452,7 +464,7 @@ export async function renderPurchaseForm(element, params) {
     productContainer.style.width = '100%';
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (CNY)', style: { width: '120px' } });
-    const twdAmountDisplay = el('span', { class: 'mono', style: { fontSize: '12px', textAlign: 'right', color: 'var(--muted)' } }, '');
+    const twdAmountDisplay = el('span', { class: 'mono line-item-twd-amount', style: { fontSize: '12px', textAlign: 'right', color: 'var(--muted)' } }, '');
     const unitSelect = el('select', {},
       el('option', { value: 'pcs' }, 'pcs（每個）'),
       el('option', { value: 'set' }, 'set（每組）')
@@ -469,7 +481,7 @@ export async function renderPurchaseForm(element, params) {
       },
     }, '刪除');
 
-    const rowEl = el('div', { class: 'line-item-row' },
+    const rowEl = el('div', { class: 'line-item-row purchase-line-item-row' },
       productContainer, qtyInput, priceInput, twdAmountDisplay, unitSelect, amountDisplay, removeBtn,
     );
 
@@ -612,7 +624,7 @@ export async function renderPurchaseForm(element, params) {
       totalsItemTwdTotal.style.display = 'none';
       totalsItemCost.style.display = '';
     } else {
-      // 本土進貨：顯示所有欄位
+      // 本土進貨：顯示台幣未稅、稅額與總額，不顯示任何匯率換算欄位
       totalsItemCnySub.style.display = '';
       totalsItemCnyTax.style.display = '';
       totalsItemCnyTotal.style.display = '';
@@ -620,6 +632,12 @@ export async function renderPurchaseForm(element, params) {
       totalsItemTwdTotal.style.display = 'none';
       totalsItemCost.style.display = '';
     }
+    for (const row of itemsRows) {
+      const approx = row.priceInput?.closest('.line-item-row')?.querySelector('.line-item-twd-amount');
+      if (approx) approx.hidden = !isOverseas;
+    }
+    const approxHeader = itemsContainer.parentElement?.querySelector('.line-item-twd-header');
+    if (approxHeader) approxHeader.hidden = !isOverseas;
   }
 
   function updateTotals() {
@@ -846,11 +864,11 @@ export async function renderPurchaseForm(element, params) {
         ),
         el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項'),
       ),
-      el('div', { class: 'line-item-header' },
+      el('div', { class: 'line-item-header purchase-line-item-header' },
         el('span', {}, '商品'),
         el('span', {}, '數量'),
         priceLabelSpan,
-        el('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '≈ TWD'),
+        el('span', { class: 'line-item-twd-header', style: { fontSize: '12px', color: 'var(--muted)' } }, '≈ TWD'),
         el('span', {}, '單位'),
         subTotalLabelSpan,
         el('span', {}, ''),
