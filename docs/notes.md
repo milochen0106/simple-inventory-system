@@ -31,9 +31,9 @@
 
 ## 未解決問題
 
-- 需使用者確認後 commit 與打 tag（v1.4.0）
+- (無)
 
 ## 下一步
 
-- 使用者確認後 commit 並建立 annotated tag `v1.4.0`
-- 推送 main 與 v1.4.0 tag 到 GitHub
+- 本地 main worktree 可執行 `git pull` 同步最新內容
+- 若要不同內容的示範資料，修改 `src/seed.mjs` 後重建資料庫
