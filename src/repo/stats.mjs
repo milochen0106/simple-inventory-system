@@ -1,6 +1,7 @@
 // 查詢與統計：總覽、商品歷史、往來明細。
 //
-// 全部用 SQL 聚合，避免在 JS 迴圈裡加總大表。金額皆為整數分。
+// 彙總以 SQL 聚合為主；供應商往來明細需要逐行換算應付台幣（payableTwd），
+// 因此一次 join 取回後在 JS 分組（避免 N+1），其餘統計仍在 SQL 聚合。金額皆為整數分。
 
 import { AppError } from '../errors.mjs';
 import { payableTwd, periodFor, roundHalfUp } from '../../shared/domain.mjs';

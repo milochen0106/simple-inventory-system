@@ -28,6 +28,9 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Portability**: Ship `runtime/node.exe` (~98.9 MB) in-project; no install, no admin rights, no registry/AppData writes
 - **Weighted moving average costing**: purchases update `products.avg_cost_twd` and `stock_qty`; sales record COGS as `qty × avg_cost_twd` at sale time
 - **All money stored as integer cents (分)**; display divides by 100
+- **Non-negative stock**: `products.stock_qty` has `CHECK (stock_qty >= 0)`; if replay finds a shortage, the whole document operation rolls back and returns `CONFLICT`
+- **Quantity precision**: quantities accept at most 3 decimal places; internally they accumulate as integer thousandths (`qtyMilli`); more than 3 decimals is rejected, never silently rounded
+- **Exact money arithmetic**: `exchange_rate`, `tax_rate` and quantities are stored as REAL, but every money multiplication and division goes through the exact-decimal helpers in `shared/domain.mjs` (`mulHalfUp`, `divHalfUp`, `lineAmount`, `taxOf`, `netFromGross`, `apportion`), never float multiplication. Supplier payable TWD = each line converted separately then summed + tax converted once for the whole document (`payableTwd`)
 
 ## Quick Start
 
@@ -60,6 +63,7 @@ Then open `http://127.0.0.1:3847/`
 │   │   ├── parties.mjs   # suppliers & customers
 │   │   ├── purchases.mjs
 │   │   ├── sales.mjs     # moving-average COGS + stock deduction
+│   │   ├── inventory.mjs # replay stock, average cost and COGS in effective order
 │   │   ├── statements.mjs # monthly statements + period locking
 │   │   ├── inventory-adjustments.mjs # opening stock and stocktake movements
 │   │   └── stats.mjs     # dashboard, product history, party ledger
@@ -90,7 +94,8 @@ Then open `http://127.0.0.1:3847/`
 ├── backups/              # Database backups
 ├── runtime/              # node.exe (copied by make-runtime.ps1)
 ├── scripts/
-│   └── make-runtime.ps1  # Copy node.exe to runtime/
+│   ├── make-runtime.ps1  # Copy node.exe to runtime/
+│   └── audit-money.mjs   # Read-only payable audit for backup copies
 └── test/                 # Node.js built-in tests (node --test test/)
 ```
 
@@ -111,10 +116,24 @@ node server.mjs
 powershell -ExecutionPolicy Bypass -File scripts/make-runtime.ps1
 ```
 
+## Auditing payable differences
+
+Run the read-only audit against a backup copy, not a live database:
+
+```bash
+node scripts/audit-money.mjs path/to/backup.db
+```
+
+It compares the old `roundHalfUp(total_cny × exchange_rate)` with `payableTwd` (each line converted separately, then tax converted once), prints every differing purchase, and ends with the number of differences and the total difference in cents. Rows covered by an `issued` or `paid` supplier statement are marked as snapshot-protected: the issued snapshot is not rewritten. The script only runs `SELECT`s and does not modify the database file; because the database is in WAL mode, opening it may still create or update `-shm` / `-wal` sidecars, hence the backup-copy warning.
+
+## Known Limitations
+
+- `purchase_items.landed_unit_cost_twd` and `products.avg_cost_twd` are stored as integer cents. Sale COGS and stock valuation can therefore drift by up to about 0.5 cent × quantity. Purchase, sale and statement amounts themselves are exact and are not affected.
+
 ## Design Decisions
 
 - **All money as integer cents**: Avoids floating-point errors; display divides by 100
-- **Weighted moving average costing**: `products.stock_qty` and `products.avg_cost_twd` are updated on purchase create/edit/delete; sales snapshot COGS as `roundHalfUp(qty × avg_cost_twd)` without changing avg cost. **Editing a sale's items** restores old stock and reissues at the **current** `avg_cost_twd` (COGS is recalculated at re-edit time), while header/tax-only edits keep existing cost snapshots.
+- **Weighted moving average costing**: after a document is created or deleted, or edited in a way that changes its date, items or cost inputs (including backdated edits), `src/repo/inventory.mjs` replays every movement in effective order and rewrites `products.stock_qty`, `products.avg_cost_twd` and the COGS snapshot of each affected sale. Replay order is date, created time, type (`purchase` → `adjustment` → `sale`), document id, item id. Sale header-only edits that change neither the items nor the date (for example note, paid flag or tax rate) do not trigger a replay, so existing cost snapshots are kept; purchase edits trigger a replay when the date, exchange rate, tax, fees or items change (`updatePurchase`).
 - **Exchange rate locked per purchase**: Historical costs are never rewritten by rate changes
 - **Monthly accounting period**: 26th–25th, not calendar month
 - **Statement locking**: `issued` and `paid` statements lock the period; must void before editing

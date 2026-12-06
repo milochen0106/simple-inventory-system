@@ -3,8 +3,10 @@
 // 用法：
 //   node scripts/audit-money.mjs <SQLite 檔案路徑>
 //
-// 保證：只用 readOnly 連線與 SELECT，不寫入資料庫、不建立 WAL、不改任何資料。
-import { existsSync } from 'node:fs';
+// 保證：只用 readOnly 連線與 SELECT，本腳本不會修改主資料庫檔案。
+// 注意：資料庫為 WAL 模式時，開啟（即使唯讀）可能產生或更新 <路徑>-shm、
+//       <路徑>-wal 副檔；請對備份副本執行，勿對執行中的資料庫執行。
+import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { payableTwd, roundHalfUp } from '../shared/domain.mjs';
@@ -12,6 +14,8 @@ import { payableTwd, roundHalfUp } from '../shared/domain.mjs';
 function usage() {
   console.error('用法：node scripts/audit-money.mjs <SQLite 檔案路徑>');
 }
+
+console.error('警告：請對備份副本執行，勿對執行中的資料庫執行。');
 
 const inputPath = process.argv[2];
 if (!inputPath) {
@@ -23,6 +27,19 @@ const dbPath = resolve(inputPath);
 if (!existsSync(dbPath)) {
   console.error(`找不到資料庫檔案：${dbPath}`);
   process.exit(1);
+}
+
+// WAL 尚未 checkpoint 時，最新資料可能還在 -wal 副檔；只複製主檔會漏資料。
+const walPath = `${dbPath}-wal`;
+if (existsSync(walPath)) {
+  const walSize = statSync(walPath).size;
+  if (walSize > 0) {
+    console.error(
+      `警告：偵測到 ${walPath}（${walSize} bytes）。`
+      + '資料庫可能正在使用或尚未 checkpoint，只複製主檔會漏掉最新資料；'
+      + '請關閉程式後再執行，或改用程式內建備份檔。',
+    );
+  }
 }
 
 let db;

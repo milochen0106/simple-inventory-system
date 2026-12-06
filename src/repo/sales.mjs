@@ -5,7 +5,7 @@
 //   subtotal      = Σ amount_twd
 //   tax_twd       = taxOf(subtotal, tax_rate)
 //   total_twd     = subtotal + tax_twd
-//   line_cost_twd = roundHalfUp(qty * product.avg_cost_twd_at_sale)
+//   line_cost_twd = halfUp(qtyMilli × 平均成本 ÷ 1000)（BigInt）
 //   cost_twd      = Σ line_cost_twd
 //
 // 成本以進銷貨有效日期重播計算；補登或更正較早單據時會更新後續銷貨成本。
