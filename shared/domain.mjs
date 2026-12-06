@@ -70,6 +70,31 @@ function toDecimal(value, label = '數值') {
   return { digits: sign * BigInt(digitsText), scale };
 }
 
+/**
+ * 以最短十進位表示判斷小數位數（不使用浮點乘法）。
+ * @param {number} value
+ * @param {string} [label='數值']
+ * @returns {number}
+ */
+export function decimalPlaces(value, label = '數值') {
+  return toDecimal(value, label).scale;
+}
+
+/**
+ * 數量轉成「千分之一」整數，供庫存精確累加與比較。
+ * 超過 3 位小數一律丟 AppError；判定使用最短十進位字串，不經浮點乘法。
+ * @param {number} value
+ * @param {string} [label='數量']
+ * @returns {number} 千分之一單位的安全整數
+ */
+export function qtyToMilli(value, label = '數量') {
+  const decimal = toDecimal(value, label);
+  if (decimal.scale > 3) {
+    throw new AppError(`「${label}」最多只能有 3 位小數`);
+  }
+  return toSafeInteger(decimal.digits * 10n ** BigInt(3 - decimal.scale));
+}
+
 /** BigInt 有理數 half-up（.5 遠離零）。denominator 必須為正。 */
 function halfUpDivide(numerator, denominator) {
   const negative = numerator < 0n;
@@ -100,6 +125,26 @@ export function mulHalfUp(a, b) {
   const right = toDecimal(b);
   const numerator = left.digits * right.digits;
   const denominator = 10n ** BigInt(left.scale + right.scale);
+  return toSafeInteger(halfUpDivide(numerator, denominator));
+}
+
+/**
+ * 精確除法：a ÷ b，結果以 half-up 取整。除數不可為 0。
+ * 適合「匯率換算」與「單位成本 = 總成本 ÷ 數量」。
+ * @param {number} a
+ * @param {number} b
+ * @returns {number} 整數
+ */
+export function divHalfUp(a, b) {
+  const left = toDecimal(a);
+  const right = toDecimal(b);
+  if (right.digits === 0n) throw new AppError('「除數」不是有效數字');
+  let numerator = left.digits * 10n ** BigInt(right.scale);
+  let denominator = right.digits * 10n ** BigInt(left.scale);
+  if (denominator < 0n) {
+    numerator = -numerator;
+    denominator = -denominator;
+  }
   return toSafeInteger(halfUpDivide(numerator, denominator));
 }
 

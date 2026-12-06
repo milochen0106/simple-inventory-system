@@ -14,7 +14,7 @@
 // 庫存檢查先合併「同商品多列」的總需求量再比對，不足時整張單不儲存。
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
-import { lineAmount, taxOf } from '../../shared/domain.mjs';
+import { decimalPlaces, lineAmount, qtyToMilli, taxOf } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
@@ -78,6 +78,13 @@ function normalizeQty(value, index) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new AppError(
       `第 ${index + 1} 列數量必須大於 0`,
+      'BAD_REQUEST',
+      { index: index + 1, qty: value },
+    );
+  }
+  if (decimalPlaces(value) > 3) {
+    throw new AppError(
+      `第 ${index + 1} 列數量最多只能有 3 位小數`,
       'BAD_REQUEST',
       { index: index + 1, qty: value },
     );
@@ -176,7 +183,8 @@ export function availableStock(db, productId) {
   if (!row) {
     throw new AppError(`找不到商品（id：${productId}）`, 'NOT_FOUND', { id: productId });
   }
-  return { total: Number(row.stock_qty) };
+  // 以千分之一整數讀出再轉回數量，與重播時的比較基準一致。
+  return { total: qtyToMilli(Number(row.stock_qty), '庫存') / 1000 };
 }
 
 /**

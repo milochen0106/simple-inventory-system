@@ -1,10 +1,28 @@
 import { AppError } from '../errors.mjs';
-import { roundHalfUp } from '../../shared/domain.mjs';
+import { qtyToMilli } from '../../shared/domain.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 
-const QTY_EPSILON = 1e-9;
+/** BigInt 有理數 half-up（.5 遠離零）；denominator 必須為正。 */
+function halfUpDivide(numerator, denominator) {
+  const negative = numerator < 0n;
+  const abs = negative ? -numerator : numerator;
+  const quotient = abs / denominator;
+  const remainder = abs % denominator;
+  const rounded = remainder * 2n >= denominator ? quotient + 1n : quotient;
+  return negative ? -rounded : rounded;
+}
 
-/** Rebuild current stock and sale cost snapshots in effective transaction order. */
+/** 千分之一整數 → 一般數量（僅用於顯示與寫回 REAL 欄位）。 */
+function milliToQty(milli) {
+  return Number(milli) / 1000;
+}
+
+/**
+ * Rebuild current stock and sale cost snapshots in effective transaction order.
+ *
+ * 數量一律換成「千分之一」整數（qtyMilli）累加與比較，避免浮點誤差；
+ * 加權平均與銷貨成本用 BigInt 有理數一次 half-up。
+ */
 export function rebuildInventory(db, productIds) {
   const ids = [...new Set(productIds)];
   const productRows = ids.map((id) => db.prepare(
@@ -46,66 +64,78 @@ export function rebuildInventory(db, productIds) {
        order by date, created_at, kind_order, doc_id, item_id
     `).all(product.id, product.id, product.id);
 
-    let stockQty = 0;
-    let avgCost = 0;
+    // 庫存與平均成本全部以整數運算：stockMilli = 千分之一單位，avgCost = 分/個。
+    let stockMilli = 0n;
+    let avgCost = 0n;
     const checkedSales = new Set();
     for (const movement of movements) {
-      const qty = Number(movement.qty);
-      if (movement.kind === 'purchase' || (movement.kind === 'adjustment' && qty > 0)) {
-        const nextQty = stockQty + qty;
-        avgCost = roundHalfUp((stockQty * avgCost + qty * Number(movement.unit_cost)) / nextQty);
-        stockQty = nextQty;
+      const qtyMilli = BigInt(qtyToMilli(Number(movement.qty), '數量'));
+
+      if (movement.kind === 'purchase' || (movement.kind === 'adjustment' && qtyMilli > 0n)) {
+        const nextMilli = stockMilli + qtyMilli;
+        const unitCost = BigInt(Number(movement.unit_cost));
+        // 加權平均：roundHalfUp((stock × avg + qty × unitCost) ÷ next)
+        avgCost = halfUpDivide(stockMilli * avgCost + qtyMilli * unitCost, nextMilli);
+        stockMilli = nextMilli;
         continue;
       }
 
       if (movement.kind === 'adjustment') {
-        const removedQty = Math.abs(qty);
-        if (stockQty <= QTY_EPSILON || removedQty > stockQty + QTY_EPSILON) {
+        const removedMilli = -qtyMilli;
+        if (stockMilli <= 0n || removedMilli > stockMilli) {
           throw new AppError(
-            `庫存不足，無法依日期順序重算：${product.name} 的調整單 ${movement.doc_no} 要減少 ${removedQty} 個，當時庫存 ${stockQty} 個。`,
+            `庫存不足，無法依日期順序重算：${product.name} 的調整單 ${movement.doc_no} 要減少 ${milliToQty(removedMilli)} 個，當時庫存 ${milliToQty(stockMilli)} 個。`,
             'CONFLICT',
-            [{ product_id: product.id, need: removedQty, have: stockQty, adjustment_id: movement.doc_id }],
+            [{
+              product_id: product.id,
+              need: milliToQty(removedMilli),
+              have: milliToQty(stockMilli),
+              adjustment_id: movement.doc_id,
+            }],
           );
         }
-        stockQty += qty;
-        if (stockQty <= QTY_EPSILON) stockQty = 0;
+        stockMilli += qtyMilli;
         continue;
       }
 
       if (!checkedSales.has(movement.doc_id)) {
         checkedSales.add(movement.doc_id);
-        const saleQty = Number(db.prepare(
-          'select coalesce(sum(qty), 0) as qty from sale_items where sale_id = ? and product_id = ?',
-        ).get(movement.doc_id, product.id).qty);
-        if (stockQty <= QTY_EPSILON || saleQty > stockQty + QTY_EPSILON) {
+        const saleRows = db.prepare(
+          'select qty from sale_items where sale_id = ? and product_id = ?',
+        ).all(movement.doc_id, product.id);
+        const saleMilli = saleRows.reduce(
+          (sum, row) => sum + BigInt(qtyToMilli(Number(row.qty), '數量')),
+          0n,
+        );
+        if (stockMilli <= 0n || saleMilli > stockMilli) {
           const details = [{
             product_id: product.id,
             product_name: product.name,
-            need: saleQty,
-            have: stockQty,
+            need: milliToQty(saleMilli),
+            have: milliToQty(stockMilli),
           }];
           const extras = [product.spec, product.material].filter((value) => value != null && value !== '');
           const label = extras.length ? `${product.name}（${extras.join('，')}）` : product.name;
           throw new AppError(
-            `庫存不足，無法依日期順序重算：「${label}」需要 ${saleQty} 個，現有 ${stockQty} 個（銷貨單 ${movement.doc_no}，${movement.date}）。`,
+            `庫存不足，無法依日期順序重算：「${label}」需要 ${milliToQty(saleMilli)} 個，現有 ${milliToQty(stockMilli)} 個（銷貨單 ${movement.doc_no}，${movement.date}）。`,
             'CONFLICT',
             details,
           );
         }
       }
 
-      const itemCost = roundHalfUp(qty * avgCost);
-      if (itemCost !== Number(movement.existing_cost)) {
+      // 銷貨成本：roundHalfUp(qtyMilli × avgCost ÷ 1000)
+      const itemCost = halfUpDivide(qtyMilli * avgCost, 1000n);
+      if (Number(itemCost) !== Number(movement.existing_cost ?? 0)) {
         const sale = db.prepare('select customer_id, date from sales where id = ?').get(movement.doc_id);
         assertPeriodUnlocked(db, 'customer', sale.customer_id, sale.date);
-        updateSaleItem.run(itemCost, movement.item_id);
+        updateSaleItem.run(Number(itemCost), movement.item_id);
       }
       affectedSales.add(movement.doc_id);
-      stockQty -= qty;
-      if (stockQty <= QTY_EPSILON) stockQty = 0;
+      stockMilli -= qtyMilli;
     }
 
-    updateProduct.run(stockQty, avgCost, at, product.id);
+    updateProduct.run(milliToQty(stockMilli), Number(avgCost), at, product.id);
   }
 
   const updateSale = db.prepare(`

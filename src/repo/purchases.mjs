@@ -2,17 +2,17 @@
 //
 // 核心規則：一筆進貨明細更新商品 stock_qty / avg_cost_twd（加權移動平均）。
 //   subtotal_cny = Σ amount_cny
-//   tax_cny      = roundHalfUp(subtotal_cny × tax_rate)
+//   tax_cny      = taxOf(subtotal_cny, tax_rate)            （BigInt 有理數）
 //   total_cny    = subtotal_cny + tax_cny
-//   overhead     = 關稅 + 運費 + (tax_in_cost ? roundHalfUp(tax_cny × 匯率) : 0)
+//   overhead     = 關稅 + 運費 + (tax_in_cost ? mulHalfUp(tax_cny, 匯率) : 0)
 //   share        = apportion(各列 amount_cny 權重, overhead)
-//   landed_unit_cost_twd = roundHalfUp((amount_cny × 匯率 + share) / qty)
+//   landed_unit_cost_twd = divHalfUp(mulHalfUp(amount_cny, 匯率) + share, qty)
 //
 // 匯率永遠跟著該筆進貨走，之後匯率變動不會回寫歷史成本。
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
-  apportion, lineAmount, mulHalfUp, roundHalfUp, taxOf,
+  apportion, decimalPlaces, divHalfUp, lineAmount, mulHalfUp, taxOf,
 } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
@@ -61,6 +61,13 @@ function normalizeQty(value, index) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new AppError(
       `第 ${index + 1} 列數量必須大於 0`,
+      'BAD_REQUEST',
+      { index: index + 1, qty: value },
+    );
+  }
+  if (decimalPlaces(value) > 3) {
+    throw new AppError(
+      `第 ${index + 1} 列數量最多只能有 3 位小數`,
       'BAD_REQUEST',
       { index: index + 1, qty: value },
     );
@@ -215,8 +222,8 @@ function insertItemsAndApplyStock(db, purchaseId, items, shares, exchangeRate) {
      values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   items.forEach((item, index) => {
-    const landedUnitCost = roundHalfUp(
-      (mulHalfUp(item.amount_cny, exchangeRate) + shares[index]) / item.qty,
+    const landedUnitCost = divHalfUp(
+      mulHalfUp(item.amount_cny, exchangeRate) + shares[index], item.qty,
     );
 
     insertItem.run(

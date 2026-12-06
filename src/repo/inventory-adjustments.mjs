@@ -1,6 +1,7 @@
 // 期初庫存與盤點差異；庫存/移動平均由時間線重播維護。
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
+import { decimalPlaces } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { rebuildInventory } from './inventory.mjs';
 
@@ -27,6 +28,9 @@ function normalize(data) {
   }
   if (typeof data.qty_delta !== 'number' || !Number.isFinite(data.qty_delta) || data.qty_delta === 0) {
     throw new AppError('調整數量不可為 0，正數代表增加、負數代表減少。', 'BAD_REQUEST', { qty_delta: data.qty_delta });
+  }
+  if (decimalPlaces(data.qty_delta) > 3) {
+    throw new AppError('第 1 列調整數量最多只能有 3 位小數', 'BAD_REQUEST', { qty_delta: data.qty_delta });
   }
   if (!REASONS.has(data.reason)) {
     throw new AppError('請選擇有效的調整原因。', 'BAD_REQUEST', { reason: data.reason });

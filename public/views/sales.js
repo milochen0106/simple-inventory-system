@@ -2,7 +2,7 @@
 import { api } from '../lib/api.mjs';
 import { el, money, mount, twdMoney, createSearchableSelect, lineItemCell, confirmDialog } from '../lib/dom.mjs';
 import {
-  lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow,
+  lineAmount, taxOf, netFromGross, parseAmountOrThrow, qtyToMilli,
 } from '../../shared/domain.mjs';
 
 /** 建立銷貨列表 API 查詢字串（純函式）。 */
@@ -63,25 +63,40 @@ export function validateSaleForm(form, stockMap = {}) {
     return { ok: false, errors };
   }
 
-  // 合併同商品多列的總需求量（spec §7.3：先合併再檢查庫存）
+  // 合併同商品多列的總需求量（spec §7.3：先合併再檢查庫存）。
+  // 數量一律換成千分之一整數比較，避免 0.1 + 0.2 這類浮點誤差。
   const demandByProduct = new Map();
-  for (const item of form.items) {
+  for (let i = 0; i < form.items.length; i++) {
+    const item = form.items[i];
     const pid = item.product_id;
-    demandByProduct.set(pid, (demandByProduct.get(pid) ?? 0) + Number(item.qty));
+
+    const qty = Number(item.qty);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      errors.push(`第 ${i + 1} 列數量必須大於 0`);
+      continue;
+    }
+    let qtyMilli;
+    try {
+      qtyMilli = qtyToMilli(qty, '數量');
+    } catch {
+      errors.push(`第 ${i + 1} 列數量最多只能有 3 位小數`);
+      continue;
+    }
+    demandByProduct.set(pid, (demandByProduct.get(pid) ?? 0) + qtyMilli);
 
     if (item.unit_price_twd !== undefined && item.unit_price_twd !== '') {
       const price = Number(item.unit_price_twd);
       if (!Number.isFinite(price) || price < 0) {
-        errors.push(`第 ${form.items.indexOf(item) + 1} 列單價不可為負`);
+        errors.push(`第 ${i + 1} 列單價不可為負`);
       }
     }
   }
 
   // 庫存檢查放在最前面，確保 errors[0] 是庫存錯誤
-  for (const [pid, need] of demandByProduct) {
-    const have = Number(stockMap[pid] ?? 0);
-    if (need > have) {
-      errors.push(`庫存不足：需要 ${need} 個，現有 ${have} 個`);
+  for (const [pid, needMilli] of demandByProduct) {
+    const haveMilli = qtyToMilli(Number(stockMap[pid] ?? 0), '庫存');
+    if (needMilli > haveMilli) {
+      errors.push(`庫存不足：需要 ${needMilli / 1000} 個，現有 ${haveMilli / 1000} 個`);
     }
   }
 
@@ -350,8 +365,9 @@ export async function renderSaleForm(element, params) {
     function updateStockHint() {
       const pid = Number(productSelect.value);
       const opt = productSelect.options[productSelect.selectedIndex];
-      const baseStock = Number(opt?.dataset?.stock ?? 0);
-      const stock = baseStock + (originalQtyByProduct.get(pid) ?? 0);
+      const baseMilli = qtyToMilli(Number(opt?.dataset?.stock ?? 0), '庫存');
+      const originalMilli = Number(originalQtyByProduct.get(pid) ?? 0);
+      const stock = (baseMilli + originalMilli) / 1000;
       stockHint.textContent = stock > 0 ? `可出貨 ${stock} 個` : '無庫存';
       stockHint.style.color = stock > 0 ? 'var(--muted)' : 'var(--danger)';
     }
@@ -476,7 +492,10 @@ export async function renderSaleForm(element, params) {
 
       const stockMap = {};
       for (const p of products) {
-        stockMap[p.id] = Number(p.stock_qty ?? 0) + (originalQtyByProduct.get(p.id) ?? 0);
+        stockMap[p.id] = (
+          qtyToMilli(Number(p.stock_qty ?? 0), '庫存')
+          + Number(originalQtyByProduct.get(p.id) ?? 0)
+        ) / 1000;
       }
 
       let formData;
@@ -587,11 +606,13 @@ export async function renderSaleForm(element, params) {
       const docNoEl = document.getElementById('sale-doc-no');
       if (docNoEl) docNoEl.textContent = `單號：${h.doc_no || '—'}`;
 
+      // 以千分之一整數累加原單數量，避免 0.1 + 0.2 的浮點殘差。
       originalQtyByProduct.clear();
       for (const item of sale.items || []) {
         originalQtyByProduct.set(
           item.product_id,
-          (originalQtyByProduct.get(item.product_id) ?? 0) + Number(item.qty),
+          (originalQtyByProduct.get(item.product_id) ?? 0)
+            + qtyToMilli(Number(item.qty), '數量'),
         );
       }
 

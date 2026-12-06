@@ -1,12 +1,12 @@
 // 進貨紀錄頁與進貨單表單（spec §8.4）。
-// buildPurchaseTotals 呼叫 shared/domain.mjs 的 lineAmount/taxOf/apportion/roundHalfUp，
+// buildPurchaseTotals 呼叫 shared/domain.mjs 的 lineAmount/taxOf/apportion/mulHalfUp/divHalfUp，
 // 不得自行寫一套金額演算法。
 import { api } from '../lib/api.mjs';
 import {
   el, money, mount, twdMoney, createSearchableSelect, lineItemCell, confirmDialog,
 } from '../lib/dom.mjs';
 import {
-  lineAmount, taxOf, apportion, roundHalfUp, parseAmountOrThrow, fmtTwdMoney,
+  lineAmount, taxOf, apportion, divHalfUp, mulHalfUp, decimalPlaces, parseAmountOrThrow, fmtTwdMoney,
 } from '../../shared/domain.mjs';
 
 /** 建立進貨列表 API 查詢字串（純函式）。 */
@@ -55,7 +55,7 @@ export function buildPurchaseTotals(form) {
   const totalCny = subtotalCny + taxCny;
 
   const includeTaxInCost = importMode !== 'overseas' && taxInCost;
-  const taxTwd = includeTaxInCost ? roundHalfUp(taxCny * exchangeRate) : 0;
+  const taxTwd = includeTaxInCost ? mulHalfUp(taxCny, exchangeRate) : 0;
   const overheadTwd = Number(customsDuty) + Number(freight) + taxTwd;
   const shares = apportion(
     lineItems.map((item) => ({ amountCny: item.amount_cny })),
@@ -63,8 +63,8 @@ export function buildPurchaseTotals(form) {
   );
 
   const lines = lineItems.map((item, i) => {
-    const landedUnitCost = roundHalfUp(
-      (item.amount_cny * exchangeRate + shares[i]) / Number(item.qty),
+    const landedUnitCost = divHalfUp(
+      mulHalfUp(item.amount_cny, exchangeRate) + shares[i], item.qty,
     );
     return {
       ...item,
@@ -74,7 +74,7 @@ export function buildPurchaseTotals(form) {
   });
 
   const goodsTwd = lineItems.reduce(
-    (sum, item) => sum + roundHalfUp(item.amount_cny * exchangeRate),
+    (sum, item) => sum + mulHalfUp(item.amount_cny, exchangeRate),
     0,
   );
   const totalCostTwd = goodsTwd + overheadTwd;
@@ -116,6 +116,8 @@ export function validatePurchaseForm(form) {
       const qty = Number(item.qty);
       if (!Number.isFinite(qty) || qty <= 0) {
         errors[`${prefix}.qty`] = '數量必須大於 0';
+      } else if (decimalPlaces(qty) > 3) {
+        errors[`${prefix}.qty`] = '數量最多只能有 3 位小數';
       }
       const priceCny = Number(item.unit_price_cny);
       const priceTwd = Number(item.unit_price_twd);
@@ -531,10 +533,10 @@ export async function renderPurchaseForm(element, params) {
             // Input is TWD, convert to CNY for storage
             const rate = Number(exchangeRateInput.value || 1);
             amtTwd = lineAmount(qty, priceCents, unitSelect.value);
-            amtCny = rate > 0 ? roundHalfUp(amtTwd / rate) : 0;
+            amtCny = rate > 0 ? divHalfUp(amtTwd, rate) : 0;
             rowData.unit_price_twd = priceInput.value;
             // 單價 CNY 分 = 單價 TWD 分 / 匯率（單價，非總金額）
-            const unitPriceCny = rate > 0 ? roundHalfUp(priceCents / rate) : 0;
+            const unitPriceCny = rate > 0 ? divHalfUp(priceCents, rate) : 0;
             rowData.unit_price_cny = centsToInput(unitPriceCny);
             // TWD 幣別：金額欄位顯示 TWD
             amountDisplay.textContent = twdMoney(amtTwd);
@@ -543,10 +545,10 @@ export async function renderPurchaseForm(element, params) {
             // Input is CNY
             amtCny = lineAmount(qty, priceCents, unitSelect.value);
             const rate = Number(exchangeRateInput.value || 1);
-            amtTwd = rate > 0 ? roundHalfUp(amtCny * rate) : 0;
+            amtTwd = rate > 0 ? mulHalfUp(amtCny, rate) : 0;
             rowData.unit_price_cny = priceInput.value;
             // 單價 TWD 分 = 單價 CNY 分 × 匯率（單價，非總金額）
-            const unitPriceTwd = rate > 0 ? roundHalfUp(priceCents * rate) : 0;
+            const unitPriceTwd = rate > 0 ? mulHalfUp(priceCents, rate) : 0;
             rowData.unit_price_twd = centsToInput(unitPriceTwd);
             // CNY 幣別：金額欄位顯示 CNY
             amountDisplay.textContent = money(amtCny);
@@ -681,7 +683,7 @@ export async function renderPurchaseForm(element, params) {
         if (isTwd) {
           // TWD 單價轉 CNY 單價：單價 TWD 分 / 匯率 = 單價 CNY 分
           const priceTwd = it.unit_price_twd === '' ? 0 : parseAmountOrThrow(String(it.unit_price_twd), '單價');
-          unitPriceCny = rate > 0 ? roundHalfUp(priceTwd / rate) : 0;
+          unitPriceCny = rate > 0 ? divHalfUp(priceTwd, rate) : 0;
         } else {
           unitPriceCny = it.unit_price_cny === '' ? 0 : parseAmountOrThrow(String(it.unit_price_cny), '單價');
         }
@@ -704,9 +706,9 @@ export async function renderPurchaseForm(element, params) {
 
       if (isTwd) {
         // TWD 幣別：直接顯示 TWD 金額，CNY 作為約略換算
-        setTotal('t-sub', twdMoney(roundHalfUp(t.subtotal_cny * rate)));
-        setTotal('t-tax', twdMoney(roundHalfUp(t.tax_cny * rate)));
-        setTotal('t-total', twdMoney(roundHalfUp(t.total_cny * rate)));
+        setTotal('t-sub', twdMoney(mulHalfUp(t.subtotal_cny, rate)));
+        setTotal('t-tax', twdMoney(mulHalfUp(t.tax_cny, rate)));
+        setTotal('t-total', twdMoney(mulHalfUp(t.total_cny, rate)));
         setTotal('t-sub-twd', money(t.subtotal_cny));
         setTotal('t-total-twd', money(t.total_cny));
       } else {
@@ -714,8 +716,8 @@ export async function renderPurchaseForm(element, params) {
         setTotal('t-sub', money(t.subtotal_cny));
         setTotal('t-tax', money(t.tax_cny));
         setTotal('t-total', money(t.total_cny));
-        setTotal('t-sub-twd', twdMoney(roundHalfUp(t.subtotal_cny * rate)));
-        setTotal('t-total-twd', twdMoney(roundHalfUp(t.total_cny * rate)));
+        setTotal('t-sub-twd', twdMoney(mulHalfUp(t.subtotal_cny, rate)));
+        setTotal('t-total-twd', twdMoney(mulHalfUp(t.total_cny, rate)));
       }
       setTotal('t-cost', twdMoney(t.total_cost_twd));
     } catch {
@@ -796,7 +798,7 @@ export async function renderPurchaseForm(element, params) {
           items: itemsRows.map((it) => {
             if (currencySelect.value === 'TWD') {
               const twdPrice = it.unit_price_twd === '' ? 0 : parseAmountOrThrow(String(it.unit_price_twd), '單價');
-              const cnyPrice = rate > 0 ? roundHalfUp(twdPrice / rate) : 0;
+              const cnyPrice = rate > 0 ? divHalfUp(twdPrice, rate) : 0;
               return {
                 product_id: Number(it.product_id),
                 qty: Number(it.qty),
@@ -928,7 +930,7 @@ export async function renderPurchaseForm(element, params) {
         const rate = Number(h.exchange_rate || 1);
         const itemWithTwd = {
           ...item,
-          unit_price_twd: item.unit_price_cny != null ? centsToInput(roundHalfUp(Number(item.unit_price_cny) * rate)) : '',
+          unit_price_twd: item.unit_price_cny != null ? centsToInput(mulHalfUp(Number(item.unit_price_cny), rate)) : '',
         };
         addItemRow(itemWithTwd);
       }
