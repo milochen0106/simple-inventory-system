@@ -1,6 +1,6 @@
 // 供應商／客戶共用：供應商／客戶詳情的骨架與純函式。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney, alertDialog } from '../lib/dom.mjs';
 
 /** 將 getParty 回傳的總額轉成顯示用文字（純函式，可測）。 */
 export function buildPartySummary(party) {
@@ -232,7 +232,7 @@ async function renderPartyList(kind, element) {
       await api.put(`/api/${kind}s/${id}`, { is_active: isActive ? 1 : 0 });
       await load();
     } catch (err) {
-      alert(err.message || '操作失敗');
+      await alertDialog({ title: '操作失敗', message: err.message || '操作失敗', tone: 'error' });
     }
   }
 

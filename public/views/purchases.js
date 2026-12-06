@@ -2,7 +2,9 @@
 // buildPurchaseTotals 呼叫 shared/domain.mjs 的 lineAmount/taxOf/apportion/roundHalfUp，
 // 不得自行寫一套金額演算法。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney } from '../lib/dom.mjs';
+import {
+  el, money, mount, twdMoney, createSearchableSelect, lineItemCell, confirmDialog,
+} from '../lib/dom.mjs';
 import {
   lineAmount, taxOf, apportion, roundHalfUp, parseAmountOrThrow, fmtTwdMoney,
 } from '../../shared/domain.mjs';
@@ -133,7 +135,7 @@ export function validatePurchaseForm(form) {
 
 /** 進貨列表視圖。 */
 export async function renderPurchases(element, params) {
-  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、供應商或備註…', style: { width: '220px' } });
+  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、供應商或備註…' });
   const fromInput = el('input', { type: 'date', style: { width: '150px' } });
   const toInput = el('input', { type: 'date', style: { width: '150px' } });
   const exactDateInput = el('input', { type: 'date', style: { width: '150px' } });
@@ -458,18 +460,17 @@ export async function renderPurchaseForm(element, params) {
 
   function addItemRow(item = {}) {
     const { container: productContainer, select: productSelect, setValue: setProductValue } = createSearchableSelect(
-      '',
+      '搜尋並選擇商品…',
       ...products.map((p) => el('option', { value: p.id, 'data-unit': p.price_unit || 'pcs' }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`))
     );
-    productContainer.style.width = '100%';
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
-    const priceInput = el('input', { type: 'text', placeholder: '單價 (CNY)', style: { width: '120px' } });
+    const priceInput = el('input', { type: 'text', placeholder: '單價 (CNY)' });
     const twdAmountDisplay = el('span', { class: 'mono line-item-twd-amount', style: { fontSize: '12px', textAlign: 'right', color: 'var(--muted)' } }, '');
     const unitSelect = el('select', {},
       el('option', { value: 'pcs' }, 'pcs（每個）'),
       el('option', { value: 'set' }, 'set（每組）')
     );
-    const amountDisplay = el('span', { class: 'mono', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
+    const amountDisplay = el('span', { class: 'mono line-item-subtotal', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
       type: 'button',
       class: 'btn btn-danger btn-sm',
@@ -482,7 +483,13 @@ export async function renderPurchaseForm(element, params) {
     }, '刪除');
 
     const rowEl = el('div', { class: 'line-item-row purchase-line-item-row' },
-      productContainer, qtyInput, priceInput, twdAmountDisplay, unitSelect, amountDisplay, removeBtn,
+      lineItemCell('商品', productContainer),
+      lineItemCell('數量', qtyInput),
+      lineItemCell('單價', priceInput),
+      lineItemCell('約略台幣', twdAmountDisplay),
+      lineItemCell('單位', unitSelect),
+      lineItemCell('小計', amountDisplay),
+      el('div', { class: 'line-item-actions' }, removeBtn),
     );
 
     const rowData = {
@@ -495,8 +502,10 @@ export async function renderPurchaseForm(element, params) {
     };
 
     if (item.product_id) {
-      productSelect.value = item.product_id;
+      setProductValue(item.product_id);
+      rowData.product_id = item.product_id;
     } else if (products.length > 0) {
+      setProductValue(products[0].id);
       rowData.product_id = productSelect.value;
       rowData.price_unit = products[0].price_unit || 'pcs';
     }
@@ -633,11 +642,12 @@ export async function renderPurchaseForm(element, params) {
       totalsItemCost.style.display = '';
     }
     for (const row of itemsRows) {
-      const approx = row.priceInput?.closest('.line-item-row')?.querySelector('.line-item-twd-amount');
-      if (approx) approx.hidden = !isOverseas;
+      const cell = row.priceInput?.closest('.line-item-row')?.querySelector('.line-item-twd-amount')?.closest('.line-item-cell');
+      if (cell) cell.hidden = !isOverseas;
     }
     const approxHeader = itemsContainer.parentElement?.querySelector('.line-item-twd-header');
     if (approxHeader) approxHeader.hidden = !isOverseas;
+    itemsContainer.parentElement?.classList.toggle('is-local', !isOverseas);
   }
 
   function updateTotals() {
@@ -746,7 +756,13 @@ export async function renderPurchaseForm(element, params) {
     type: 'button',
     class: 'btn btn-danger',
     onclick: async () => {
-      if (!confirm('確定要刪除此進貨單嗎？（若批次已售出將無法刪除）')) return;
+      const ok = await confirmDialog({
+        title: '刪除進貨單',
+        message: '確定要刪除此進貨單嗎？（若批次已售出將無法刪除）',
+        confirmText: '確認刪除',
+        danger: true,
+      });
+      if (!ok) return;
       errorBox.style.display = 'none';
       try {
         await api.del(`/api/purchases/${params.id}`);
@@ -937,83 +953,6 @@ function totalItem(label, value, key, grand = false) {
     el('span', { class: 'totals-label' }, label),
     el('span', { class: 'totals-value', 'data-k': key }, value),
   );
-}
-
-/** 可搜尋的下拉選單：container 內含搜尋輸入框與 select，輸入時過濾選項。 */
-function createSearchableSelect(placeholder, ...options) {
-  const container = el('div', { style: { position: 'relative', display: 'flex', flexDirection: 'column', gap: '4px' } });
-  const searchInput = el('input', {
-    type: 'search',
-    placeholder: placeholder || '搜尋…',
-    style: {
-      padding: '7px 8px',
-      fontSize: '13px',
-      border: '1px solid var(--border)',
-      borderRadius: 'var(--radius)',
-      background: '#ffffff',
-      width: '100%',
-    },
-  });
-  const select = el('select', { style: { display: 'none' } }, ...options);
-  container.appendChild(searchInput);
-  container.appendChild(select);
-
-  let allOptions = Array.from(select.options);
-
-  function filter() {
-    const q = searchInput.value.toLowerCase().trim();
-    for (const opt of allOptions) {
-      const match = q === '' || opt.textContent.toLowerCase().includes(q);
-      opt.style.display = match ? '' : 'none';
-    }
-    // 若目前選中的 option 被隱藏，自動選第一個可見選項
-    if (select.selectedIndex >= 0) {
-      const cur = allOptions[select.selectedIndex];
-      if (cur.style.display === 'none') {
-        const firstVisible = allOptions.find((o) => o.style.display !== 'none');
-        if (firstVisible) select.value = firstVisible.value;
-      }
-    }
-  }
-
-  searchInput.addEventListener('input', filter);
-
-  // 點選搜尋框時顯示 select（作為下拉使用），失焦時隱藏
-  searchInput.addEventListener('focus', () => {
-    select.style.display = 'block';
-    select.style.position = 'absolute';
-    select.style.top = '100%';
-    select.style.left = '0';
-    select.style.right = '0';
-    select.style.zIndex = '50';
-    select.style.maxHeight = '240px';
-    select.style.overflowY = 'auto';
-    select.style.border = '1px solid var(--border)';
-    select.style.borderTop = 'none';
-    select.style.borderRadius = `0 0 var(--radius) var(--radius)`;
-    select.style.background = '#ffffff';
-    filter();
-  });
-
-  searchInput.addEventListener('blur', (e) => {
-    // 延遲隱藏，給使用者時間點選選項
-    setTimeout(() => {
-      if (!select.matches(':focus')) select.style.display = 'none';
-    }, 150);
-  });
-
-  select.addEventListener('change', () => {
-    searchInput.value = select.options[select.selectedIndex]?.textContent || '';
-    select.style.display = 'none';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-
-  function setValue(value) {
-    select.value = value;
-    searchInput.value = select.options[select.selectedIndex]?.textContent || '';
-  }
-
-  return { container, select, setValue };
 }
 
 export async function render(element, params) {

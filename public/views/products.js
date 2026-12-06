@@ -1,7 +1,7 @@
 // 商品庫存頁與商品詳情（spec §8.3）。
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney, alertDialog } from '../lib/dom.mjs';
 
 /** 建立商品列表 API 查詢字串（純函式）。 */
 export function buildProductListQuery({
@@ -71,7 +71,6 @@ export async function renderProducts(element, params) {
     type: 'search',
     class: 'search-input',
     placeholder: '搜尋品名、規格或材質…',
-    style: { width: '220px' },
   });
   const materialSelect = el('select', { style: { minWidth: '140px' } });
   const lowCheckbox = el('input', { type: 'checkbox', id: 'low-stock-filter' });
@@ -218,7 +217,7 @@ export async function renderProducts(element, params) {
       await api.put(`/api/products/${id}`, { is_active: isActive ? 1 : 0 });
       await load();
     } catch (err) {
-      alert(err.message || '操作失敗');
+      await alertDialog({ title: '操作失敗', message: err.message || '操作失敗', tone: 'error' });
     }
   }
 
@@ -262,7 +261,7 @@ export async function renderProducts(element, params) {
               dlg.remove();
               await load();
             } catch (err) {
-              alert(err.message || '新增失敗');
+              await alertDialog({ title: '新增失敗', message: err.message || '新增失敗', tone: 'error' });
             }
           } }, '新增商品'),
         )
