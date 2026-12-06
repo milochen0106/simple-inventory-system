@@ -19,6 +19,102 @@ export function roundHalfUp(n) {
   return n >= 0 ? Math.floor(n + 0.5) : -Math.floor(-n + 0.5);
 }
 
+// 科學記號最多展開到小數/整數 100 位；再大就明確丟錯，避免 BigInt 無界膨脹。
+const MAX_DECIMAL_EXPONENT = 100;
+
+/**
+ * 把 number 轉成「最短十進位表示」的整數 × 10^-scale。
+ * 例：1.005 → { digits: 1005n, scale: 3 }、1e-7 → { digits: 1n, scale: 7 }。
+ * 科學記號會展開；超過 MAX_DECIMAL_EXPONENT 位則丟 AppError。
+ * @param {number} value
+ * @param {string} [label='數值']
+ * @returns {{ digits: bigint, scale: number }}
+ */
+function toDecimal(value, label = '數值') {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new AppError(`「${label}」不是有效數字`);
+  }
+
+  // String(number) 是 JS 的最短來回轉換字串，能還原使用者實際輸入的十進位值。
+  let text = String(value);
+  let sign = 1n;
+  if (text[0] === '-') {
+    sign = -1n;
+    text = text.slice(1);
+  } else if (text[0] === '+') {
+    text = text.slice(1);
+  }
+
+  let exponent = 0;
+  const eIndex = text.search(/[eE]/);
+  if (eIndex !== -1) {
+    exponent = Number(text.slice(eIndex + 1));
+    if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > MAX_DECIMAL_EXPONENT) {
+      throw new AppError(`「${label}」超出可精確處理的範圍`);
+    }
+    text = text.slice(0, eIndex);
+  }
+
+  const match = /^(\d+)(?:\.(\d*))?$/.exec(text);
+  if (!match) throw new AppError(`「${label}」不是有效數字`);
+
+  const intPart = match[1];
+  const fracPart = match[2] ?? '';
+  let digitsText = `${intPart}${fracPart}`;
+  let scale = fracPart.length - exponent;
+  if (scale < 0) {
+    digitsText += '0'.repeat(-scale);
+    scale = 0;
+  }
+
+  return { digits: sign * BigInt(digitsText), scale };
+}
+
+/** BigInt 有理數 half-up（.5 遠離零）。denominator 必須為正。 */
+function halfUpDivide(numerator, denominator) {
+  const negative = numerator < 0n;
+  const abs = negative ? -numerator : numerator;
+  const quotient = abs / denominator;
+  const remainder = abs % denominator;
+  const rounded = remainder * 2n >= denominator ? quotient + 1n : quotient;
+  return negative ? -rounded : rounded;
+}
+
+/** BigInt → number，超出安全整數範圍一律丟錯。 */
+function toSafeInteger(value) {
+  const result = Number(value);
+  if (!Number.isSafeInteger(result)) throw new AppError('「數值」過大');
+  return result;
+}
+
+/**
+ * 精確乘法：a × b，結果以 half-up 取整。
+ * 以兩數的最短十進位字串轉成 BigInt 有理數運算，不經過二進位浮點乘法。
+ * 適合「匯率 × 金額（分）」這類必須與人工十進位計算一致的場景。
+ * @param {number} a
+ * @param {number} b
+ * @returns {number} 整數
+ */
+export function mulHalfUp(a, b) {
+  const left = toDecimal(a);
+  const right = toDecimal(b);
+  const numerator = left.digits * right.digits;
+  const denominator = 10n ** BigInt(left.scale + right.scale);
+  return toSafeInteger(halfUpDivide(numerator, denominator));
+}
+
+/** 精確 (a × b) ÷ divisor，最後才 half-up（避免先乘後除的二次捨入）。 */
+function mulDivHalfUp(a, b, divisor) {
+  if (!Number.isSafeInteger(divisor) || divisor <= 0) {
+    throw new AppError('「除數」不是有效數字');
+  }
+  const left = toDecimal(a);
+  const right = toDecimal(b);
+  const numerator = left.digits * right.digits;
+  const denominator = 10n ** BigInt(left.scale + right.scale) * BigInt(divisor);
+  return toSafeInteger(halfUpDivide(numerator, denominator));
+}
+
 /** 全形數字、小數點、逗號轉半形。 */
 function toHalfWidth(str) {
   return str.replace(/[０-９．，]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
@@ -59,7 +155,8 @@ export function parseAmountOrThrow(input, label = '數值') {
 
   if (typeof input === 'number') {
     if (!Number.isFinite(input)) fail();
-    return roundHalfUp(input * 100);
+    // 不可用 input * 100：1.005 * 100 在二進位浮點是 100.4999…，會少 1 分。
+    return mulHalfUp(input, 100);
   }
   if (typeof input !== 'string') fail();
 
@@ -86,7 +183,8 @@ export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs') {
     throw new AppError(`「計價單位」不支援：${priceUnit}`);
   }
   const divisor = priceUnit === '100pcs' ? 100 : 1;
-  return roundHalfUp((qty * unitPriceCents) / divisor);
+  // 精確 (qty × 單價) ÷ divisor，最後才 half-up：2.3 × 2995 = 6888.5 → 6889。
+  return mulDivHalfUp(qty, unitPriceCents, divisor);
 }
 
 /**

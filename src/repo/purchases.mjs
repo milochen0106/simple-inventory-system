@@ -12,7 +12,7 @@
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
-  apportion, lineAmount, roundHalfUp, taxOf,
+  apportion, lineAmount, mulHalfUp, roundHalfUp, taxOf,
 } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
@@ -184,7 +184,7 @@ function computeTotals(items, {
   const taxCny = taxOf(subtotalCny, taxRate);
   const totalCny = subtotalCny + taxCny;
 
-  const taxTwd = taxInCost ? roundHalfUp(taxCny * exchangeRate) : 0;
+  const taxTwd = taxInCost ? mulHalfUp(taxCny, exchangeRate) : 0;
   const overheadTwd = customsDuty + freight + taxTwd;
   const shares = apportion(
     items.map((item) => ({ amountCny: item.amount_cny })),
@@ -193,7 +193,7 @@ function computeTotals(items, {
 
   // 總成本以「逐列貨款先四捨五入再加總」計算，與單行成本的組成來源一致。
   const goodsTwd = items.reduce(
-    (sum, item) => sum + roundHalfUp(item.amount_cny * exchangeRate),
+    (sum, item) => sum + mulHalfUp(item.amount_cny, exchangeRate),
     0,
   );
   const totalCostTwd = goodsTwd + overheadTwd;
@@ -216,7 +216,7 @@ function insertItemsAndApplyStock(db, purchaseId, items, shares, exchangeRate) {
   );
   items.forEach((item, index) => {
     const landedUnitCost = roundHalfUp(
-      (item.amount_cny * exchangeRate + shares[index]) / item.qty,
+      (mulHalfUp(item.amount_cny, exchangeRate) + shares[index]) / item.qty,
     );
 
     insertItem.run(
