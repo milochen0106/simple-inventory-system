@@ -30,7 +30,9 @@ globalThis.document = {
   },
 };
 
-import { el, parseHash, money } from '../public/lib/dom.mjs';
+import {
+  el, parseHash, money, lineItemCell, createSearchableSelect, confirmDialog, alertDialog,
+} from '../public/lib/dom.mjs';
 
 test('el builds nested elements with attributes', () => {
   const root = el('div', { class: 'box', 'data-id': '42' },
@@ -58,4 +60,19 @@ test('parseHash splits view and id', () => {
   assert.deepEqual(parseHash(''), { view: 'dashboard', id: null });
   assert.deepEqual(parseHash('#/'), { view: 'dashboard', id: null });
   assert.deepEqual(parseHash('#/statements'), { view: 'statements', id: null });
+});
+
+test('lineItemCell wraps label and control with mobile label class', () => {
+  const cell = lineItemCell('數量', el('input', { type: 'text' }));
+  assert.equal(cell.className, 'line-item-cell');
+  assert.equal(cell.children.length, 2);
+  assert.equal(cell.children[0].className, 'line-item-mobile-label');
+  assert.equal(cell.children[0].textContent, '數量');
+  assert.equal(cell.children[1].tagName, 'INPUT');
+});
+
+test('dialog and searchable select helpers are exported functions', () => {
+  assert.equal(typeof createSearchableSelect, 'function');
+  assert.equal(typeof confirmDialog, 'function');
+  assert.equal(typeof alertDialog, 'function');
 });

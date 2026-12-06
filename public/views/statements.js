@@ -1,6 +1,6 @@
 // 月結帳單頁與列印樣式（spec §8.7）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney, confirmDialog } from '../lib/dom.mjs';
 import { periodFor } from '../../shared/domain.mjs';
 
 /** 建立預覽查詢字串。 */
@@ -226,7 +226,13 @@ export async function renderStatements(element, params) {
   }
 
   async function removeStatement(id) {
-    if (!confirm('確定要刪除此對帳單嗎？')) return;
+    const ok = await confirmDialog({
+      title: '刪除對帳單',
+      message: '確定要刪除此對帳單嗎？',
+      confirmText: '確認刪除',
+      danger: true,
+    });
+    if (!ok) return;
     clearError();
     try {
       await api.del(`/api/statements/${id}`);

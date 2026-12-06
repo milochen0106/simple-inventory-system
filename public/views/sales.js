@@ -1,6 +1,6 @@
 // 銷貨紀錄頁與銷貨單表單（spec §8.5）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney, createSearchableSelect } from '../lib/dom.mjs';
+import { el, money, mount, twdMoney, createSearchableSelect, lineItemCell, confirmDialog } from '../lib/dom.mjs';
 import {
   lineAmount, taxOf, netFromGross, roundHalfUp, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
@@ -98,7 +98,7 @@ export function validateSaleForm(form, stockMap = {}) {
 
 /** 銷貨列表視圖。 */
 export async function renderSales(element, params) {
-  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、客戶或備註…', style: { width: '220px' } });
+  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、客戶或備註…' });
   const fromInput = el('input', { type: 'date', style: { width: '150px' } });
   const toInput = el('input', { type: 'date', style: { width: '150px' } });
   const exactDateInput = el('input', { type: 'date', style: { width: '150px' } });
@@ -129,6 +129,7 @@ export async function renderSales(element, params) {
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '狀態'), statusSelect),
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '排序'), sortSelect),
     clearBtn,
+    el('div', { class: 'toolbar-spacer' }),
     el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/sales/new'; } }, '+ 新增銷貨'),
   );
 
@@ -308,10 +309,9 @@ export async function renderSaleForm(element, params) {
 
   function addItemRow(item = {}) {
     const { container: productContainer, select: productSelect, setValue: setProductValue } = createSearchableSelect(
-      '',
+      '搜尋並選擇商品…',
       ...products.map((p) => el('option', { value: p.id, 'data-stock': Number(p.stock_qty ?? 0), 'data-unit': p.price_unit || 'pcs' }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`))
     );
-    productContainer.style.width = '100%';
     const stockHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
@@ -319,7 +319,7 @@ export async function renderSaleForm(element, params) {
       el('option', { value: 'pcs' }, 'pcs（每個）'),
       el('option', { value: 'set' }, 'set（每組）')
     );
-    const amountDisplay = el('span', { class: 'mono', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
+    const amountDisplay = el('span', { class: 'mono line-item-subtotal', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
       type: 'button',
       class: 'btn btn-danger btn-sm',
@@ -331,10 +331,13 @@ export async function renderSaleForm(element, params) {
       },
     }, '刪除');
 
-    const productCell = el('div', {}, productContainer, stockHint);
-
     const rowEl = el('div', { class: 'line-item-row' },
-      productCell, qtyInput, priceInput, unitSelect, amountDisplay, removeBtn,
+      lineItemCell('商品', productContainer, stockHint),
+      lineItemCell('數量', qtyInput),
+      lineItemCell('單價 (TWD)', priceInput),
+      lineItemCell('單位', unitSelect),
+      lineItemCell('小計', amountDisplay),
+      el('div', { class: 'line-item-actions' }, removeBtn),
     );
 
     const rowData = {
@@ -390,6 +393,7 @@ export async function renderSaleForm(element, params) {
         rowData.price_unit = unitSelect.value;
       }
     } else if (products.length > 0) {
+      setProductValue(productSelect.value);
       rowData.product_id = productSelect.value;
       rowData.price_unit = products[0].price_unit || 'pcs';
     }
@@ -447,7 +451,13 @@ export async function renderSaleForm(element, params) {
     type: 'button',
     class: 'btn btn-danger',
     onclick: async () => {
-      if (!confirm('確定要刪除此銷貨單嗎？庫存將會自動回沖。')) return;
+      const ok = await confirmDialog({
+        title: '刪除銷貨單',
+        message: '確定要刪除此銷貨單嗎？庫存將會自動回沖。',
+        confirmText: '確認刪除',
+        danger: true,
+      });
+      if (!ok) return;
       errorBox.style.display = 'none';
       try {
         await api.del(`/api/sales/${params.id}`);

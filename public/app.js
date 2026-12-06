@@ -79,12 +79,8 @@ function buildNav() {
         const dark = document.documentElement.dataset.theme !== 'dark';
         document.documentElement.dataset.theme = dark ? 'dark' : 'light';
         localStorage.setItem('inventory-theme', dark ? 'dark' : 'light');
-        const activeLink = document.querySelector('.nav-list a.active');
-        if (activeLink) {
-          activeLink.style.backgroundColor = dark ? '#203f59' : '';
-          activeLink.style.color = dark ? '#d7edff' : '';
-        }
-        document.querySelector('.theme-toggle').textContent = dark ? '☀️ 淺色模式' : '🌙 深色模式';
+        const toggleBtn = document.querySelector('.theme-toggle');
+        if (toggleBtn) toggleBtn.textContent = dark ? '☀️ 淺色模式' : '🌙 深色模式';
       } }, localStorage.getItem('inventory-theme') === 'dark' ? '☀️ 淺色模式' : '🌙 深色模式'),
     ),
   );
@@ -125,10 +121,6 @@ function renderApp() {
     if (link.getAttribute('href') === navHash) {
       link.classList.add('active');
       link.setAttribute('aria-current', 'page');
-      if (document.documentElement.dataset.theme === 'dark') {
-        link.style.backgroundColor = '#203f59';
-        link.style.color = '#d7edff';
-      }
     }
   }
 

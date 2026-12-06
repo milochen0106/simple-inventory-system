@@ -1,5 +1,5 @@
 import { api } from '../lib/api.mjs';
-import { el, money, twdMoney } from '../lib/dom.mjs';
+import { el, money, twdMoney, confirmDialog, alertDialog } from '../lib/dom.mjs';
 
 const LABELS = { opening: '期初入庫', count: '盤點差異', correction: '更正', damage: '損壞', loss: '遺失', other: '其他' };
 const todayLocal = () => {
@@ -30,10 +30,20 @@ export async function render(element) {
         el('td', {}, a.date), el('td', { class: 'mono' }, a.doc_no), el('td', {}, `${a.product_name}${a.product_spec ? `｜${a.product_spec}` : ''}`),
         el('td', {}, LABELS[a.reason] || a.reason), el('td', { class: 'numeric' }, `${a.qty_delta > 0 ? '+' : ''}${a.qty_delta}`),
         el('td', { class: 'numeric' }, a.unit_cost_twd == null ? '沿用當時平均成本' : `NT$${money(a.unit_cost_twd)}`), el('td', {}, a.note || '—'),
-        el('td', {}, el('button', { class: 'btn btn-ghost btn-sm', onclick: () => openEditor(a, element) }, '編輯'), el('button', { class: 'btn btn-ghost btn-sm', onclick: async () => {
-          if (!confirm(`刪除 ${a.doc_no}？系統會重算該商品後續庫存與成本。`)) return;
-          try { await api.del(`/api/inventory-adjustments/${a.id}`); render(element); } catch (err) { alert(err.message); }
-        } }, '刪除')),
+        el('td', {}, el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+          el('button', { class: 'btn btn-ghost btn-sm', onclick: () => openEditor(a, element) }, '編輯'),
+          el('button', { class: 'btn btn-danger btn-sm', onclick: async () => {
+            const ok = await confirmDialog({
+              title: '刪除庫存調整',
+              message: `確定要刪除 ${a.doc_no} 嗎？系統會重算該商品後續庫存與成本。`,
+              confirmText: '確認刪除',
+              danger: true,
+            });
+            if (!ok) return;
+            try { await api.del(`/api/inventory-adjustments/${a.id}`); render(element); }
+            catch (err) { await alertDialog({ title: '刪除失敗', message: err.message || '刪除失敗', tone: 'error' }); }
+          } }, '刪除'),
+        )),
       ))),
     ));
     const save = el('button', { class: 'btn btn-primary', onclick: async () => {
@@ -65,10 +75,14 @@ function openEditor(row, element) {
   const note = el('input', { value: row.note ?? '', 'aria-label': '備註' });
   const error = el('p', { role: 'alert', class: 'field-error', hidden: true });
   const modal = el('div', { class: 'modal-overlay', role: 'presentation', onclick: (event) => { if (event.target === modal) modal.remove(); } },
-    el('section', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'adjust-edit-title' },
-      el('h2', { id: 'adjust-edit-title', class: 'modal-title' }, `編輯庫存調整 ${row.doc_no}`),
-      el('div', { class: 'form-grid' }, field('商品', product), field('日期', date), field('數量變化', qty), field('增加庫存單位成本（分）', cost), field('原因', reason), field('備註', note)),
-      error,
+    el('section', { class: 'modal modal-wide', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'adjust-edit-title' },
+      el('div', { class: 'modal-header' },
+        el('h2', { id: 'adjust-edit-title', class: 'modal-title' }, `編輯庫存調整 ${row.doc_no}`),
+      ),
+      el('div', { class: 'modal-body' },
+        el('div', { class: 'form-grid' }, field('商品', product), field('日期', date), field('數量變化', qty), field('增加庫存單位成本（分）', cost), field('原因', reason), field('備註', note)),
+        error,
+      ),
       el('div', { class: 'modal-footer' }, el('button', { class: 'btn btn-ghost', onclick: () => modal.remove() }, '取消'), el('button', { class: 'btn btn-primary', onclick: async () => {
         const delta = Number(qty.value);
         const payload = { date: date.value, qty_delta: delta, reason: reason.value, note: note.value };

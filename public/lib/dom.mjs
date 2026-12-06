@@ -59,76 +59,341 @@ export function mount(element, ...children) {
   element.replaceChildren(...children);
 }
 
-/** 可搜尋的下拉選單：container 內含搜尋輸入框與 select，輸入時過濾選項。 */
+/** 可搜尋的下拉選單：container 內含搜尋輸入框、主題一致的自訂下拉清單與同步的隱藏 select。 */
 export function createSearchableSelect(placeholder, ...options) {
-  const container = el('div', { style: { position: 'relative', display: 'flex', flexDirection: 'column', gap: '4px' } });
+  const container = el('div', { class: 'searchable-select' });
   const searchInput = el('input', {
     type: 'search',
-    placeholder: placeholder || '搜尋…',
-    style: {
-      padding: '7px 8px',
-      fontSize: '13px',
-      border: '1px solid var(--border)',
-      borderRadius: 'var(--radius)',
-      background: '#ffffff',
-      width: '100%',
-    },
+    class: 'searchable-select-input',
+    placeholder: placeholder || '搜尋並選擇…',
+    autocomplete: 'off',
+    role: 'combobox',
+    'aria-autocomplete': 'list',
+    'aria-expanded': 'false',
   });
-  const select = el('select', { style: { display: 'none' } }, ...options);
+  const select = el('select', { class: 'searchable-select-native', tabindex: '-1', 'aria-hidden': 'true', style: { display: 'none' } }, ...options);
+  const menu = el('div', { class: 'searchable-select-menu', role: 'listbox', hidden: true });
   container.appendChild(searchInput);
+  container.appendChild(menu);
   container.appendChild(select);
 
-  let allOptions = Array.from(select.options);
+  let isOpen = false;
+  let activeIndex = -1;
+  let visibleOptions = [];
+  let isTyping = false;
 
-  function filter() {
-    const q = searchInput.value.toLowerCase().trim();
-    for (const opt of allOptions) {
-      const match = q === '' || opt.textContent.toLowerCase().includes(q);
-      opt.style.display = match ? '' : 'none';
+  function selectedText() {
+    return select.options[select.selectedIndex]?.textContent || '';
+  }
+
+  function renderMenu(filterText) {
+    const allOptions = Array.from(select.options);
+    const q = String(filterText ?? '').toLowerCase().trim();
+    visibleOptions = q === ''
+      ? allOptions
+      : allOptions.filter((opt) => opt.textContent.toLowerCase().includes(q));
+
+    if (visibleOptions.length === 0) {
+      activeIndex = -1;
+      menu.replaceChildren(
+        el('div', { class: 'searchable-select-empty' }, '沒有符合的項目')
+      );
+      return;
     }
-    if (select.selectedIndex >= 0) {
-      const cur = allOptions[select.selectedIndex];
-      if (cur.style.display === 'none') {
-        const firstVisible = allOptions.find((o) => o.style.display !== 'none');
-        if (firstVisible) select.value = firstVisible.value;
-      }
+
+    const currentValue = select.value;
+    if (activeIndex < 0 || activeIndex >= visibleOptions.length) {
+      const selIdx = visibleOptions.findIndex((o) => o.value === currentValue);
+      activeIndex = selIdx >= 0 ? selIdx : 0;
+    }
+
+    const buttons = visibleOptions.map((opt, idx) => {
+      const isSelected = opt.value === currentValue;
+      const isActive = idx === activeIndex;
+      return el('button', {
+        type: 'button',
+        class: `searchable-select-option${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`,
+        role: 'option',
+        'aria-selected': isSelected ? 'true' : 'false',
+        onmousedown: (e) => {
+          // 阻止 blur 先於選取觸發
+          e.preventDefault();
+        },
+        onclick: () => {
+          chooseOption(opt);
+        },
+      }, opt.textContent);
+    });
+    menu.replaceChildren(...buttons);
+  }
+
+  function openMenu(showAll = false) {
+    isOpen = true;
+    menu.hidden = false;
+    searchInput.setAttribute('aria-expanded', 'true');
+    const query = showAll ? '' : searchInput.value;
+    activeIndex = -1;
+    renderMenu(query);
+    if (typeof searchInput.getBoundingClientRect === 'function' && typeof window !== 'undefined') {
+      const rect = searchInput.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      menu.classList.toggle('is-upward', spaceBelow < 220 && spaceAbove > spaceBelow);
     }
   }
 
-  searchInput.addEventListener('input', filter);
+  function closeMenu({ restoreText = true } = {}) {
+    if (!isOpen && menu.hidden) return;
+    isOpen = false;
+    isTyping = false;
+    menu.hidden = true;
+    menu.classList.remove('is-upward');
+    searchInput.setAttribute('aria-expanded', 'false');
+    if (restoreText) {
+      searchInput.value = selectedText();
+    }
+  }
+
+  function chooseOption(opt) {
+    if (!opt) return;
+    const changed = select.value !== opt.value;
+    select.value = opt.value;
+    searchInput.value = opt.textContent || '';
+    closeMenu({ restoreText: false });
+    if (changed) {
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  const onDocPointerDown = (e) => {
+    if (!isOpen) return;
+    if (!container.isConnected) {
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
+      return;
+    }
+    if (!container.contains(e.target)) {
+      closeMenu({ restoreText: true });
+    }
+  };
+  document.addEventListener('pointerdown', onDocPointerDown, true);
 
   searchInput.addEventListener('focus', () => {
-    select.style.display = 'block';
-    select.style.position = 'absolute';
-    select.style.top = '100%';
-    select.style.left = '0';
-    select.style.right = '0';
-    select.style.zIndex = '50';
-    select.style.maxHeight = '240px';
-    select.style.overflowY = 'auto';
-    select.style.border = '1px solid var(--border)';
-    select.style.borderTop = 'none';
-    select.style.borderRadius = `0 0 var(--radius) var(--radius)`;
-    select.style.background = '#ffffff';
-    filter();
+    isTyping = false;
+    openMenu(true);
   });
 
-  searchInput.addEventListener('blur', (e) => {
-    setTimeout(() => {
-      if (!select.matches(':focus')) select.style.display = 'none';
-    }, 150);
+  searchInput.addEventListener('click', () => {
+    if (!isOpen) {
+      isTyping = false;
+      openMenu(true);
+    }
   });
 
-  select.addEventListener('change', () => {
-    searchInput.value = select.options[select.selectedIndex]?.textContent || '';
-    select.style.display = 'none';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
+  searchInput.addEventListener('input', () => {
+    isTyping = true;
+    activeIndex = -1;
+    if (!isOpen) {
+      isOpen = true;
+      menu.hidden = false;
+      searchInput.setAttribute('aria-expanded', 'true');
+    }
+    renderMenu(searchInput.value);
+  });
+
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!isOpen) openMenu(!isTyping);
+      if (visibleOptions.length > 0) {
+        activeIndex = (activeIndex + 1) % visibleOptions.length;
+        renderMenu(isTyping ? searchInput.value : '');
+        menu.children[activeIndex]?.scrollIntoView?.({ block: 'nearest' });
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!isOpen) openMenu(!isTyping);
+      if (visibleOptions.length > 0) {
+        activeIndex = activeIndex <= 0 ? visibleOptions.length - 1 : activeIndex - 1;
+        renderMenu(isTyping ? searchInput.value : '');
+        menu.children[activeIndex]?.scrollIntoView?.({ block: 'nearest' });
+      }
+    } else if (e.key === 'Enter') {
+      if (isOpen && visibleOptions.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        chooseOption(visibleOptions[Math.max(0, activeIndex)]);
+      }
+    } else if (e.key === 'Escape') {
+      if (isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu({ restoreText: true });
+      }
+    }
+  });
+
+  container.addEventListener('focusout', (e) => {
+    if (e.relatedTarget && !container.contains(e.relatedTarget)) {
+      closeMenu({ restoreText: true });
+    }
   });
 
   function setValue(value) {
-    select.value = value;
-    searchInput.value = select.options[select.selectedIndex]?.textContent || '';
+    select.value = value == null ? '' : String(value);
+    searchInput.value = selectedText();
   }
 
   return { container, select, setValue };
+}
+
+/** 明細列欄位包裝：寬螢幕由表頭顯示欄名，窄螢幕自動顯示欄位小標籤。 */
+export function lineItemCell(label, ...children) {
+  return el('div', { class: 'line-item-cell' },
+    label ? el('span', { class: 'line-item-mobile-label' }, label) : null,
+    ...children,
+  );
+}
+
+/** 永遠置中於畫面的確認對話方框（取代原生 window.confirm）。 */
+export function confirmDialog({
+  title = '確認操作',
+  message = '',
+  confirmText = '確認',
+  cancelText = '取消',
+  danger = false,
+} = {}) {
+  return new Promise((resolve) => {
+    const previousFocus = document.activeElement;
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
+      overlay.remove();
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        try { previousFocus.focus(); } catch { /* ignore */ }
+      }
+      resolve(result);
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false);
+      }
+    };
+
+    const cancelBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost',
+      onclick: () => finish(false),
+    }, cancelText);
+
+    const confirmBtn = el('button', {
+      type: 'button',
+      class: danger ? 'btn btn-danger-solid' : 'btn btn-primary',
+      onclick: () => finish(true),
+    }, confirmText);
+
+    const titleId = `dlg-title-${Math.random().toString(36).slice(2)}`;
+    const overlay = el('div', {
+      class: 'modal-overlay',
+      role: 'presentation',
+      onclick: (e) => {
+        if (e.target === overlay) finish(false);
+      },
+    },
+      el('div', {
+        class: 'modal modal-dialog',
+        role: 'alertdialog',
+        'aria-modal': 'true',
+        'aria-labelledby': titleId,
+      },
+        el('div', { class: 'modal-header' },
+          el('h3', { id: titleId, class: 'modal-title' }, title),
+        ),
+        el('div', { class: 'modal-body' },
+          el('p', { class: 'modal-message' }, message),
+        ),
+        el('div', { class: 'modal-footer' },
+          cancelBtn,
+          confirmBtn,
+        ),
+      ),
+    );
+
+    document.addEventListener('keydown', onKeyDown, true);
+    document.body.appendChild(overlay);
+    (danger ? cancelBtn : confirmBtn).focus();
+  });
+}
+
+/** 永遠置中於畫面的訊息對話方框（取代原生 window.alert）。 */
+export function alertDialog({
+  title = '系統提示',
+  message = '',
+  buttonText = '確定',
+  tone = 'info',
+} = {}) {
+  return new Promise((resolve) => {
+    const previousFocus = document.activeElement;
+    let settled = false;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
+      overlay.remove();
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        try { previousFocus.focus(); } catch { /* ignore */ }
+      }
+      resolve();
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish();
+      }
+    };
+
+    const okBtn = el('button', {
+      type: 'button',
+      class: tone === 'error' ? 'btn btn-danger-solid' : 'btn btn-primary',
+      onclick: finish,
+    }, buttonText);
+
+    const titleId = `dlg-title-${Math.random().toString(36).slice(2)}`;
+    const overlay = el('div', {
+      class: 'modal-overlay',
+      role: 'presentation',
+      onclick: (e) => {
+        if (e.target === overlay) finish();
+      },
+    },
+      el('div', {
+        class: 'modal modal-dialog',
+        role: 'alertdialog',
+        'aria-modal': 'true',
+        'aria-labelledby': titleId,
+      },
+        el('div', { class: 'modal-header' },
+          el('h3', { id: titleId, class: 'modal-title' }, title),
+        ),
+        el('div', { class: 'modal-body' },
+          el('p', { class: `modal-message${tone === 'error' ? ' is-error' : ''}` }, message),
+        ),
+        el('div', { class: 'modal-footer' },
+          okBtn,
+        ),
+      ),
+    );
+
+    document.addEventListener('keydown', onKeyDown, true);
+    document.body.appendChild(overlay);
+    okBtn.focus();
+  });
 }

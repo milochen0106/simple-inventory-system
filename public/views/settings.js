@@ -1,6 +1,6 @@
 // 設定頁（spec §8：公司資料、備份、重建）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount } from '../lib/dom.mjs';
+import { el, money, mount, confirmDialog, alertDialog } from '../lib/dom.mjs';
 
 export async function render(element, params) {
   element.replaceChildren(
@@ -36,7 +36,7 @@ export async function render(element, params) {
     el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
   );
   const auditAction = el('select', { 'aria-label': '稽核動作篩選' }, el('option', { value: '' }, '所有動作'), ...['create', 'update', 'delete', 'reset', 'restore'].map((value) => el('option', { value }, value)));
-  const auditSearch = el('input', { type: 'search', placeholder: '搜尋資料表、備註或記錄 ID', 'aria-label': '搜尋稽核紀錄' });
+  const auditSearch = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋資料表、備註或記錄 ID', 'aria-label': '搜尋稽核紀錄' });
   const auditControls = el('div', { class: 'toolbar' }, auditAction, auditSearch, el('button', { class: 'btn btn-ghost', onclick: () => loadAudit() }, '套用篩選'));
   let pendingCsv = null;
   const csvPreviewWrap = el('div', { class: 'table-wrap', style: { marginTop: '12px' } });
@@ -47,13 +47,13 @@ export async function render(element, params) {
       const response = await fetch(`/api/settings/csv/import?type=${encodeURIComponent(pendingCsv.type)}&confirm=1`, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: pendingCsv.text });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || '匯入失敗');
-      alert(`匯入完成：新增 ${body.data.imported} 筆，略過 ${body.data.skipped} 筆，錯誤 ${body.data.errors.length} 筆。`);
+      await alertDialog({ title: '匯入完成', message: `匯入完成：新增 ${body.data.imported} 筆，略過 ${body.data.skipped} 筆，錯誤 ${body.data.errors.length} 筆。` });
       pendingCsv = null;
       csvConfirmBtn.hidden = true;
       csvPreviewWrap.replaceChildren();
       document.getElementById('csv-file').value = '';
       document.getElementById('csv-file-name').textContent = '';
-    } catch (err) { alert(err.message || '匯入失敗'); }
+    } catch (err) { await alertDialog({ title: '匯入失敗', message: err.message || '匯入失敗', tone: 'error' }); }
   } }, '確認匯入');
 
   element.replaceChildren(
@@ -85,7 +85,7 @@ export async function render(element, params) {
               saveMsg.style.display = 'inline';
               setTimeout(() => { saveMsg.style.display = 'none'; }, 2500);
             } catch (err) {
-              alert(err.message || '儲存失敗');
+              await alertDialog({ title: '儲存失敗', message: err.message || '儲存失敗', tone: 'error' });
             }
           },
         }, '儲存設定'),
@@ -117,9 +117,9 @@ export async function render(element, params) {
               lastBackupDisplay.textContent = new Date().toLocaleString('zh-TW');
               lastBackupDisplay.style.color = 'var(--ink-soft)';
               backupDirDisplay.textContent = data?.path || 'backups/';
-              alert(`已備份至：${data?.path || 'backups/'}`);
+              await alertDialog({ title: '備份完成', message: `已備份至：${data?.path || 'backups/'}` });
             } catch (err) {
-              alert(err.message || '備份失敗');
+              await alertDialog({ title: '備份失敗', message: err.message || '備份失敗', tone: 'error' });
             }
           },
         }, '立即備份'),
@@ -139,36 +139,36 @@ export async function render(element, params) {
               document.body.removeChild(a);
               URL.revokeObjectURL(url);
             } catch (err) {
-              alert(err.message || '備份下載失敗');
+              await alertDialog({ title: '下載失敗', message: err.message || '備份下載失敗', tone: 'error' });
             }
           },
         }, '下載備份'),
         el('button', {
           class: 'btn btn-danger',
           onclick: async () => {
-            const rebuildConfirm = el('input', { type: 'text', placeholder: '輸入「重建空白資料庫」以確認', style: { marginRight: '8px' } });
+            const rebuildConfirm = el('input', { type: 'text', placeholder: '輸入「重建空白資料庫」以確認', style: { width: '100%', marginTop: '8px' } });
             const dlg = el('div', { class: 'modal-overlay', onclick: (ev) => { if (ev.target === dlg) dlg.remove(); } },
               el('div', { class: 'modal' },
                 el('div', { class: 'modal-header' }, el('h3', { class: 'modal-title' }, '確認重建空白資料庫')),
                 el('div', { class: 'modal-body' },
                   el('div', { style: { marginBottom: '12px' } },
                     el('span', { style: { color: 'var(--danger)', fontWeight: '700' } }, '⚠ 此操作會清空所有資料，且無法復原。')),
-                  el('div', {}, el('label', {}, '請輸入「重建空白資料庫」：'), el('br'), rebuildConfirm),
+                  el('div', {}, el('label', {}, '請輸入「重建空白資料庫」：'), rebuildConfirm),
                 ),
                 el('div', { class: 'modal-footer' },
                   el('button', { class: 'btn btn-ghost', onclick: () => dlg.remove() }, '取消'),
-                  el('button', { class: 'btn btn-danger', onclick: async () => {
+                  el('button', { class: 'btn btn-danger-solid', onclick: async () => {
                     if (rebuildConfirm.value.trim() !== '重建空白資料庫') {
-                      alert('確認文字不符，操作已取消。');
+                      await alertDialog({ title: '驗證未通過', message: '確認文字不符，操作已取消。', tone: 'error' });
                       return;
                     }
                     dlg.remove();
                     try {
                       const result = await api.post('/api/settings/reset', { confirm: rebuildConfirm.value.trim() });
-                      alert(`已清空營運資料。重設前備份：${result.backupPath}`);
+                      await alertDialog({ title: '重建完成', message: `已清空營運資料。重設前備份：${result.backupPath}` });
                       location.hash = '#/dashboard';
                     } catch (err) {
-                      alert(err.message || '重建失敗');
+                      await alertDialog({ title: '重建失敗', message: err.message || '重建失敗', tone: 'error' });
                     }
                   } }, '確認重建'),
                 ),
@@ -181,16 +181,22 @@ export async function render(element, params) {
         restoreFile,
         el('button', { class: 'btn btn-ghost', onclick: async () => {
           const file = restoreFile.files?.[0];
-          if (!file) return alert('請先選擇 SQLite 備份檔。');
-          if (!confirm(`還原 ${file.name} 會以備份內容取代目前資料。系統會先備份目前資料，繼續嗎？`)) return;
+          if (!file) return await alertDialog({ title: '尚未選擇檔案', message: '請先選擇 SQLite 備份檔。', tone: 'error' });
+          const ok = await confirmDialog({
+            title: '確認還原備份',
+            message: `還原 ${file.name} 會以備份內容取代目前資料。系統會先備份目前資料，確定要繼續嗎？`,
+            confirmText: '確認還原',
+            danger: true,
+          });
+          if (!ok) return;
           try {
             const response = await fetch('/api/settings/restore', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || '還原失敗');
-            alert(`還原完成。原資料備份：${result.data.backupPath}`);
+            await alertDialog({ title: '還原完成', message: `還原完成。原資料備份：${result.data.backupPath}` });
             location.hash = '#/dashboard';
             location.reload();
-          } catch (err) { alert(err.message || '還原失敗'); }
+          } catch (err) { await alertDialog({ title: '還原失敗', message: err.message || '還原失敗', tone: 'error' }); }
         } }, '驗證並還原備份'),
       ),
     ),
@@ -215,7 +221,7 @@ export async function render(element, params) {
           el('option', { value: 'purchases' }, '進貨單'),
           el('option', { value: 'sales' }, '銷貨單'),
         )),
-        el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '24px' } },
+        el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
           el('input', { type: 'file', id: 'csv-file', accept: '.csv', style: { display: 'none' } }),
           el('button', {
             type: 'button',
@@ -245,7 +251,7 @@ export async function render(element, params) {
               document.body.removeChild(a);
               URL.revokeObjectURL(url);
             } catch (err) {
-              alert(err.message || '匯出失敗');
+              await alertDialog({ title: '匯出失敗', message: err.message || '匯出失敗', tone: 'error' });
             }
           },
         }, '匯出 CSV'),
@@ -254,7 +260,7 @@ export async function render(element, params) {
           onclick: async () => {
             const fileInput = document.getElementById('csv-file');
             const file = fileInput.files?.[0];
-            if (!file) return alert('請先選擇 CSV 檔案');
+            if (!file) return await alertDialog({ title: '尚未選擇檔案', message: '請先選擇 CSV 檔案。', tone: 'error' });
             const type = document.getElementById('csv-type').value;
             const text = await file.text();
             try {
@@ -276,7 +282,7 @@ export async function render(element, params) {
               );
               csvConfirmBtn.hidden = result.ready === 0;
             } catch (err) {
-              alert(err.message || '匯入失敗');
+              await alertDialog({ title: '預覽失敗', message: err.message || '匯入失敗', tone: 'error' });
             }
           },
         }, '預覽匯入'),
