@@ -75,7 +75,7 @@ function buildNav() {
     el('div', { class: 'nav-footer' },
       el('span', { class: 'nav-footer-meta' }, '零依賴 · 本機資料'),
       el('div', { class: 'nav-footer-row' },
-        el('span', { class: 'nav-footer-ver' }, 'v1.6.4 離線版'),
+        el('span', { class: 'nav-footer-ver' }, 'v1.6.5 離線版'),
         el('button', { class: 'theme-toggle', type: 'button', 'aria-label': '切換深色模式', onclick: () => {
           const dark = document.documentElement.dataset.theme !== 'dark';
           document.documentElement.dataset.theme = dark ? 'dark' : 'light';
