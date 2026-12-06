@@ -115,6 +115,28 @@ function mulDivHalfUp(a, b, divisor) {
   return toSafeInteger(halfUpDivide(numerator, denominator));
 }
 
+/**
+ * 供應商應付台幣（分）：逐行貨款各自換算後加總，稅額整張單據換算一次。
+ *
+ * 不可改成 mulHalfUp(Σ lineAmounts + tax, rate)：逐行 half-up 與整張一次
+ * half-up 的結果可能差 1 分，本函式固定採「逐行」規則。
+ *
+ * @param {{ lineAmountsCny:number[], taxCny:number, rate:number }} input
+ * @returns {number} 台幣分
+ */
+export function payableTwd({ lineAmountsCny = [], taxCny = 0, rate } = {}) {
+  if (!Array.isArray(lineAmountsCny)) {
+    throw new AppError('「貨款明細」不是有效數字');
+  }
+
+  let total = 0n;
+  for (const amountCny of lineAmountsCny) {
+    total += BigInt(mulHalfUp(amountCny, rate));
+  }
+  total += BigInt(mulHalfUp(taxCny, rate));
+  return toSafeInteger(total);
+}
+
 /** 全形數字、小數點、逗號轉半形。 */
 function toHalfWidth(str) {
   return str.replace(/[０-９．，]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
@@ -194,7 +216,8 @@ export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs') {
  * @returns {number} 分
  */
 export function taxOf(netCents, rate) {
-  return roundHalfUp(netCents * rate);
+  // 精確十進位乘法：避免 0.03 這類匯率在二進位浮點下少算 1 分。
+  return mulHalfUp(netCents, rate);
 }
 
 /**
@@ -207,7 +230,16 @@ export function netFromGross(grossCents, rate) {
   if (!Number.isFinite(rate) || rate <= -1) {
     throw new AppError('「稅率」不是有效數字');
   }
-  return roundHalfUp(grossCents / (1 + rate));
+
+  // rate = d ÷ 10^s，因此 gross ÷ (1 + rate) = gross × 10^s ÷ (10^s + d)。
+  const gross = toDecimal(grossCents, '金額');
+  const rateDecimal = toDecimal(rate, '稅率');
+  const scaleFactor = 10n ** BigInt(rateDecimal.scale);
+  const numerator = gross.digits * scaleFactor;
+  const denominator = (10n ** BigInt(gross.scale)) * (scaleFactor + rateDecimal.digits);
+
+  if (denominator <= 0n) throw new AppError('「稅率」不是有效數字');
+  return toSafeInteger(halfUpDivide(numerator, denominator));
 }
 
 /**
@@ -220,27 +252,43 @@ export function netFromGross(grossCents, rate) {
 export function apportion(items, overheadCents) {
   const n = items.length;
   if (n === 0) return [];
+  if (!Number.isSafeInteger(overheadCents)) {
+    throw new AppError('「分攤金額」不是有效數字');
+  }
 
-  const weights = items.map((item) => {
-    const w = Number(item.amountCny);
-    if (!Number.isFinite(w)) throw new AppError('「明細金額」不是有效數字');
-    return w;
+  // 權重先轉成「共同小數位」的 BigInt 整數單位，總和也用 BigInt，
+  // 避免 overhead × weight 超過 2^53 後失去精確度。
+  const decimals = items.map((item) => {
+    const weight = Number(item.amountCny);
+    if (!Number.isFinite(weight)) throw new AppError('「明細金額」不是有效數字');
+    return toDecimal(weight, '明細金額');
   });
-  const total = weights.reduce((a, b) => a + b, 0);
-  const useEqual = total === 0;
+  const commonScale = Math.max(0, ...decimals.map((decimal) => decimal.scale));
+  let units = decimals.map(
+    (decimal) => decimal.digits * 10n ** BigInt(commonScale - decimal.scale),
+  );
+  let totalUnits = units.reduce((sum, unit) => sum + unit, 0n);
+
+  // 讓分母保持正數；比例不變。
+  if (totalUnits < 0n) {
+    totalUnits = -totalUnits;
+    units = units.map((unit) => -unit);
+  }
+
+  const overhead = BigInt(overheadCents);
+  const useEqual = totalUnits === 0n;
 
   const parts = [];
-  let allocated = 0;
+  let allocated = 0n;
   for (let i = 0; i < n - 1; i++) {
-    const share = useEqual
-      ? overheadCents / n
-      : (overheadCents * weights[i]) / total;
-    const part = roundHalfUp(share);
-    parts.push(part);
+    const part = useEqual
+      ? halfUpDivide(overhead, BigInt(n))
+      : halfUpDivide(overhead * units[i], totalUnits);
+    parts.push(toSafeInteger(part));
     allocated += part;
   }
   // 最後一項吸收尾差，確保總和精確等於 overheadCents。
-  parts.push(overheadCents - allocated);
+  parts.push(toSafeInteger(overhead - allocated));
   return parts;
 }
 

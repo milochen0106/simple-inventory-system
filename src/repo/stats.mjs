@@ -3,7 +3,7 @@
 // 全部用 SQL 聚合，避免在 JS 迴圈裡加總大表。金額皆為整數分。
 
 import { AppError } from '../errors.mjs';
-import { periodFor, roundHalfUp } from '../../shared/domain.mjs';
+import { payableTwd, periodFor, roundHalfUp } from '../../shared/domain.mjs';
 
 function optionalText(value) {
   if (value == null || value === '') return null;
@@ -201,45 +201,66 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     if (start) { where.push('p.date >= ?'); params.push(start); }
     if (end) { where.push('p.date <= ?'); params.push(end); }
 
-    // 應付金額 = 含稅貨款 × 該筆匯率（不含關稅運費）。
-    const rows = db.prepare(`
-      select p.doc_no as doc_no, p.date as date,
+    // 應付台幣 = 逐行 amount_cny × rate 各自換算後加總 + 稅額整張換算一次
+    // （不含關稅運費）。一次 join 取回明細後在 JS 分組，不做 N+1。
+    const rawRows = db.prepare(`
+      select p.id as purchase_id, p.doc_no as doc_no, p.date as date,
              p.subtotal_cny as net, p.tax_cny as tax, p.total_cny as gross,
              p.exchange_rate as rate,
-             cast(round(p.total_cny * p.exchange_rate) as integer) as twd,
-             case when p.paid = 1 then p.total_cny else 0 end as paid
+             case when p.paid = 1 then p.total_cny else 0 end as paid,
+             pi.amount_cny
         from purchases p
+        left join purchase_items pi on pi.purchase_id = p.id
        where p.supplier_id = ?
          ${where.length ? 'and ' + where.join(' and ') : ''}
-       order by p.date desc, p.id desc
+       order by p.date desc, p.id desc, pi.id
     `).all(...params);
+
+    const docs = new Map();
+    for (const row of rawRows) {
+      let doc = docs.get(row.purchase_id);
+      if (!doc) {
+        doc = { header: row, amounts: [] };
+        docs.set(row.purchase_id, doc);
+      }
+      if (row.amount_cny != null) doc.amounts.push(Number(row.amount_cny));
+    }
+
+    const rows = [...docs.values()].map(({ header, amounts }) => {
+      const tax = Number(header.tax);
+      const lineAmountsCny = amounts.length
+        ? amounts
+        : [Number(header.gross) - tax];
+      return {
+        doc_no: header.doc_no,
+        date: header.date,
+        net: Number(header.net),
+        tax,
+        gross: Number(header.gross),
+        rate: Number(header.rate),
+        twd: payableTwd({
+          lineAmountsCny,
+          taxCny: tax,
+          rate: Number(header.rate),
+        }),
+        paid: Number(header.paid),
+        currency: 'CNY',
+      };
+    });
 
     const totals = rows.reduce(
       (acc, row) => {
-        acc.net += Number(row.net);
-        acc.tax += Number(row.tax);
-        acc.gross += Number(row.gross);
-        acc.paid += Number(row.paid);
+        acc.net += row.net;
+        acc.tax += row.tax;
+        acc.gross += row.gross;
+        acc.paid += row.paid;
         return acc;
       },
       { net: 0, tax: 0, gross: 0, paid: 0 },
     );
     totals.balance = totals.gross - totals.paid;
 
-    return {
-      rows: rows.map((row) => ({
-        doc_no: row.doc_no,
-        date: row.date,
-        net: Number(row.net),
-        tax: Number(row.tax),
-        gross: Number(row.gross),
-        rate: Number(row.rate),
-        twd: Number(row.twd),
-        paid: Number(row.paid),
-        currency: 'CNY',
-      })),
-      totals: { ...totals, currency: 'CNY' },
-    };
+    return { rows, totals: { ...totals, currency: 'CNY' } };
   }
 
   throw new AppError(

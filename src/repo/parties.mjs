@@ -2,20 +2,20 @@
 // 兩張表結構相同，對外共用一支 API。表名只從下方常數取得，任何情況都不把使用者輸入拼進 SQL 的表名。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
+import { payableTwd } from '../../shared/domain.mjs';
 
 const PARTY_TABLES = Object.freeze({
   supplier: 'suppliers',
   customer: 'customers',
 });
 
-// 各類型對應的交易單據與累計金額表示式。
-// 供應商應付 = 含稅貨款（CNY）× 該筆匯率；關稅與運費付給海關／報關行，不算應付。
+// 各類型對應的交易單據。供應商應付需在 JS 用 payableTwd 逐行精確換算，
+// 不能在 SQL 用 round(total_cny * exchange_rate)（SQLite 只能做浮點乘法）。
 const PARTY_DOCS = Object.freeze({
   supplier: {
     table: 'purchases',
     column: 'supplier_id',
     label: '進貨',
-    totalExpr: 'cast(round(total_cny * exchange_rate) as integer)',
   },
   customer: {
     table: 'sales',
@@ -68,6 +68,109 @@ function monthStartEnd(isCurrent) {
     const start = `${prevY}-${String(prevMo).padStart(2, '0')}-01`;
     const end = `${prevY}-${String(prevMo).padStart(2, '0')}-31`;
     return { start, end };
+  }
+}
+
+function emptySupplierStats() {
+  return {
+    total_cents: 0,
+    unpaid_cents: 0,
+    doc_count: 0,
+    this_month_total: 0,
+    last_month_unreceived: 0,
+    this_month_received: 0,
+    last_doc_date: null,
+  };
+}
+
+/**
+ * 一次取回多個供應商的進貨與明細，於 JS 分組後用 payableTwd 計算應付。
+ * 兩層 Map 僅為分組，不會對每個供應商各自查詢（避免 N+1）。
+ *
+ * 舊資料若沒有 purchase_items（例如直接手動 INSERT 的測試資料），
+ * 以 total_cny − tax_cny 視為單一貨款列，維持原本的整張換算行為。
+ */
+function supplierStatsByParty(db, partyIds, {
+  curStart, curEnd, lastStart, lastEnd,
+}) {
+  const stats = new Map();
+  if (partyIds.length === 0) return stats;
+
+  const placeholders = partyIds.map(() => '?').join(', ');
+  const rows = db.prepare(`
+    select p.id as purchase_id, p.supplier_id, p.date, p.paid,
+           p.tax_cny, p.total_cny, p.exchange_rate,
+           pi.amount_cny
+      from purchases p
+      left join purchase_items pi on pi.purchase_id = p.id
+     where p.supplier_id in (${placeholders})
+     order by p.id, pi.id
+  `).all(...partyIds);
+
+  const docs = new Map();
+  for (const row of rows) {
+    let doc = docs.get(row.purchase_id);
+    if (!doc) {
+      doc = { header: row, amounts: [] };
+      docs.set(row.purchase_id, doc);
+    }
+    if (row.amount_cny != null) doc.amounts.push(Number(row.amount_cny));
+  }
+
+  for (const { header, amounts } of docs.values()) {
+    const taxCny = Number(header.tax_cny);
+    const lineAmountsCny = amounts.length
+      ? amounts
+      : [Number(header.total_cny) - taxCny];
+    const payable = payableTwd({
+      lineAmountsCny,
+      taxCny,
+      rate: Number(header.exchange_rate),
+    });
+
+    let agg = stats.get(header.supplier_id);
+    if (!agg) {
+      agg = emptySupplierStats();
+      stats.set(header.supplier_id, agg);
+    }
+
+    agg.total_cents += payable;
+    agg.doc_count += 1;
+    if (agg.last_doc_date == null || header.date > agg.last_doc_date) {
+      agg.last_doc_date = header.date;
+    }
+    if (Number(header.paid) === 0) agg.unpaid_cents += payable;
+    if (header.date >= curStart && header.date <= curEnd) {
+      agg.this_month_total += payable;
+      if (Number(header.paid) === 1) agg.this_month_received += payable;
+    }
+    if (header.date >= lastStart && header.date <= lastEnd && Number(header.paid) === 0) {
+      agg.last_month_unreceived += payable;
+    }
+  }
+
+  return stats;
+}
+
+/** 與 SQLite 預設 BINARY 排序一致的比較（null 在 asc 時排最前）。 */
+function compareSqlValue(a, b) {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function partySortValue(row, column) {
+  switch (column) {
+    case 'p.id': return row.id;
+    case 'p.name': return row.name;
+    case 'p.updated_at': return row.updated_at;
+    case 'unpaid_cents': return row.unpaid_cents;
+    case 'total_cents': return row.total_cents;
+    case 'last_doc_date': return row.last_doc_date;
+    default: return row.id;
   }
 }
 
@@ -180,9 +283,52 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
   const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
   const orderBy = sortCol ? `${sortCol} ${direction}, p.id asc` : 'p.id asc';
 
-  // 月度統計：本月/上月收入(未稅/含稅根據docs.totalExpr)、本月已收/上月未收
+  // 月度統計：本月/上月收入、本月已收/上月未收
   const { start: curStart, end: curEnd } = monthStartEnd(true);
   const { start: lastStart, end: lastEnd } = monthStartEnd(false);
+
+  if (kind === 'supplier') {
+    // 應付台幣必須逐行精確換算；SQLite 只能做浮點乘法，因此一次取出
+    // 進貨與明細後在 JS 分組計算（不是每位供應商各查一次）。
+    const parties = db.prepare(`
+      select p.* from ${table} p
+       ${where.length ? `where ${where.join(' and ')}` : ''}
+    `).all(...params);
+    const stats = supplierStatsByParty(
+      db,
+      parties.map((party) => party.id),
+      { curStart, curEnd, lastStart, lastEnd },
+    );
+    const rows = parties.map((party) => {
+      const agg = stats.get(party.id) ?? emptySupplierStats();
+      return {
+        ...party,
+        total_cents: agg.total_cents,
+        unpaid_cents: agg.unpaid_cents,
+        doc_count: agg.doc_count,
+        last_doc_date: agg.last_doc_date,
+        this_month_total: agg.this_month_total,
+        last_month_unreceived: agg.last_month_unreceived,
+        this_month_received: agg.this_month_received,
+      };
+    });
+
+    if (sortCol) {
+      const directionMultiplier = direction === 'desc' ? -1 : 1;
+      rows.sort((a, b) => {
+        const cmp = compareSqlValue(
+          partySortValue(a, sortCol),
+          partySortValue(b, sortCol),
+        );
+        return cmp === 0
+          ? compareSqlValue(a.id, b.id)
+          : cmp * directionMultiplier;
+      });
+    } else {
+      rows.sort((a, b) => compareSqlValue(a.id, b.id));
+    }
+    return rows;
+  }
 
   const sql = `
     select p.*,
@@ -235,6 +381,23 @@ export function getParty(db, kind, id) {
   const docs = PARTY_DOCS[kind];
   const { start: curStart, end: curEnd } = monthStartEnd(true);
   const { start: lastStart, end: lastEnd } = monthStartEnd(false);
+
+  if (kind === 'supplier') {
+    const agg = supplierStatsByParty(
+      db,
+      [id],
+      { curStart, curEnd, lastStart, lastEnd },
+    ).get(id) ?? emptySupplierStats();
+    return {
+      ...party,
+      total_cents: agg.total_cents,
+      unpaid_cents: agg.unpaid_cents,
+      doc_count: agg.doc_count,
+      this_month_total: agg.this_month_total,
+      last_month_unreceived: agg.last_month_unreceived,
+      this_month_received: agg.this_month_received,
+    };
+  }
 
   const totals = db.prepare(
     `select

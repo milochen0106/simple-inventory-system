@@ -1,0 +1,119 @@
+// 唯讀金額稽核：比較「舊的整張 total_cny × rate」與「新的 payableTwd 逐行換算」。
+//
+// 用法：
+//   node scripts/audit-money.mjs <SQLite 檔案路徑>
+//
+// 保證：只用 readOnly 連線與 SELECT，不寫入資料庫、不建立 WAL、不改任何資料。
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { payableTwd, roundHalfUp } from '../shared/domain.mjs';
+
+function usage() {
+  console.error('用法：node scripts/audit-money.mjs <SQLite 檔案路徑>');
+}
+
+const inputPath = process.argv[2];
+if (!inputPath) {
+  usage();
+  process.exit(1);
+}
+
+const dbPath = resolve(inputPath);
+if (!existsSync(dbPath)) {
+  console.error(`找不到資料庫檔案：${dbPath}`);
+  process.exit(1);
+}
+
+let db;
+try {
+  db = new DatabaseSync(dbPath, { readOnly: true });
+  db.exec('PRAGMA query_only = ON');
+
+  const rows = db.prepare(`
+    select p.id as purchase_id, p.doc_no, p.supplier_id, p.date,
+           p.total_cny, p.tax_cny, p.exchange_rate,
+           pi.amount_cny
+      from purchases p
+      left join purchase_items pi on pi.purchase_id = p.id
+     order by p.date, p.id, pi.id
+  `).all();
+
+  const docs = new Map();
+  for (const row of rows) {
+    let doc = docs.get(row.purchase_id);
+    if (!doc) {
+      doc = { header: row, amounts: [] };
+      docs.set(row.purchase_id, doc);
+    }
+    if (row.amount_cny != null) doc.amounts.push(Number(row.amount_cny));
+  }
+
+  // 已開立（issued／paid）的供應商對帳單期間；只用來標示快照保護狀態。
+  const issuedStatements = db.prepare(`
+    select party_id, period_start, period_end, doc_no, status
+      from statements
+     where type = 'supplier' and status != 'draft'
+     order by period_start, id
+  `).all();
+
+  const differences = [];
+  for (const { header, amounts } of docs.values()) {
+    const taxCny = Number(header.tax_cny);
+    const rate = Number(header.exchange_rate);
+    const lineAmountsCny = amounts.length
+      ? amounts
+      : [Number(header.total_cny) - taxCny];
+
+    const oldValue = roundHalfUp(Number(header.total_cny) * rate);
+    const newValue = payableTwd({ lineAmountsCny, taxCny, rate });
+    if (oldValue === newValue) continue;
+
+    const covering = issuedStatements.find((stmt) => (
+      Number(stmt.party_id) === Number(header.supplier_id)
+      && stmt.period_start <= header.date
+      && stmt.period_end >= header.date
+    ));
+
+    differences.push({
+      docNo: header.doc_no,
+      date: header.date,
+      oldValue,
+      newValue,
+      difference: newValue - oldValue,
+      snapshotProtected: Boolean(covering),
+      statementDocNo: covering?.doc_no ?? null,
+    });
+  }
+
+  const totalDifference = differences.reduce((sum, item) => sum + item.difference, 0);
+
+  console.log(`資料庫：${dbPath}（唯讀開啟）`);
+  console.log('');
+  if (differences.length === 0) {
+    console.log('沒有差異：所有進貨單的新舊算法結果一致。');
+  } else {
+    console.log('單號\t日期\t舊值\t新值\t差額\t快照狀態');
+    for (const item of differences) {
+      const snapshotNote = item.snapshotProtected
+        ? `已開立 ${item.statementDocNo}，快照不會被改寫`
+        : '未開立對帳單（草稿／即時查詢會用新值）';
+      console.log([
+        item.docNo,
+        item.date,
+        item.oldValue,
+        item.newValue,
+        item.difference,
+        snapshotNote,
+      ].join('\t'));
+    }
+    console.log('');
+  }
+  console.log(`差異筆數：${differences.length}`);
+  console.log(`總差額（新 - 舊）：${totalDifference} 分`);
+} catch (err) {
+  console.error(`稽核失敗：${err.message}`);
+  process.exitCode = 1;
+} finally {
+  if (db) db.close();
+}

@@ -3,13 +3,14 @@
 // 核心規則（spec §6.10、§8.7）：
 //  - 草稿明細即時查詢；開立時凍結完整顯示快照，避免日後主檔改名改變歷史帳單。
 //  - 客戶帳單：net/tax/gross 用 TWD 分；稅額按各列未稅金額分攤，保證直欄加總等於單據稅額。
-//  - 供應商帳單：net/tax/gross 用 CNY 分，另附匯率與台幣折算（ROUND(total_cny × rate)，不含關稅運費）。
+//  - 供應商帳單：net/tax/gross 用 CNY 分，另附匯率與台幣折算
+//    （逐行 amount_cny × rate 各自 half-up 後加總，稅額整張換算一次；不含關稅運費）。
 //  - issued 與 paid 都鎖定期間；鎖定範圍是「同類型＋同對象」。
 //  - 作廢時只把「沒有被其他已付款帳單涵蓋」的單據退回未付款。
 
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
-import { apportion, periodFor, roundHalfUp } from '../../shared/domain.mjs';
+import { apportion, payableTwd, periodFor } from '../../shared/domain.mjs';
 import { getParty } from './parties.mjs';
 
 const DOC_TYPES = new Set(['customer', 'supplier']);
@@ -164,10 +165,20 @@ export function previewStatement(db, { type, party_id, start, end }) {
         gross: Number(row.gross),
         currency: type === 'customer' ? 'TWD' : 'CNY',
         rate: type === 'supplier' ? Number(row.rate) : undefined,
-        twd_total: type === 'supplier' ? roundHalfUp(Number(row.gross) * Number(row.rate)) : undefined,
       });
     }
     docs.get(row.doc_id).lines.push(row);
+  }
+
+  // 供應商台幣折算：逐行貨款各自換算後加總，稅額整張換算一次。
+  if (type === 'supplier') {
+    for (const doc of docs.values()) {
+      doc.twd_total = payableTwd({
+        lineAmountsCny: doc.lines.map((line) => Number(line.net)),
+        taxCny: doc.tax,
+        rate: doc.rate,
+      });
+    }
   }
 
   const rows = [];
