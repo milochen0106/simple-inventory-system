@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.6.3**
+**目前版本：v1.6.4**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
