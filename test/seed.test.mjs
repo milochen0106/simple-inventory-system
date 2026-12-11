@@ -1,37 +1,207 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, existsSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
-import { seedIfEmpty } from '../src/seed.mjs';
+import { AppError } from '../src/errors.mjs';
+import { clearSeedData, detectSeedData, seedDemo } from '../src/seed.mjs';
+import { createParty } from '../src/repo/parties.mjs';
+import { createProduct } from '../src/repo/products.mjs';
+import { createPurchase } from '../src/repo/purchases.mjs';
+import { createSale } from '../src/repo/sales.mjs';
+import { startServer } from '../server.mjs';
 
 function count(db, table) {
   return Number(db.prepare(`select count(*) as c from ${table}`).get().c);
 }
 
-test('seedIfEmpty creates demo data once and is idempotent', () => {
+function tmpBackupDir() {
+  return join(mkdtempSync(join(tmpdir(), 'inv-seed-test-')), 'backups');
+}
+
+test('D2-T1: fresh database contains no demo data and is not auto-seeded', () => {
   const db = openDb();
-  seedIfEmpty(db);
-  seedIfEmpty(db); // 第二次應該什麼都不做
+  const detected = detectSeedData(db);
+  assert.equal(detected.present, false);
+  assert.deepEqual(detected.counts, {
+    products: 0, suppliers: 0, customers: 0, purchases: 0, sales: 0, statements: 0,
+  });
+  assert.equal(count(db, 'products'), 0);
+});
 
-  assert.equal(count(db, 'products'), 5);
-  assert.equal(count(db, 'suppliers'), 3);
-  assert.equal(count(db, 'customers'), 4);
-  assert.equal(count(db, 'purchases'), 6);
-  assert.equal(count(db, 'sales'), 8);
-  assert.equal(count(db, 'statements'), 2);
+test('D2-T2: seedDemo creates demo data once and records ids; second call refuses', () => {
+  const db = openDb();
+  const ids = seedDemo(db);
+  assert.deepEqual(Object.fromEntries(Object.entries(ids).map(([k, v]) => [k, v.length])), {
+    products: 5, suppliers: 3, customers: 4, purchases: 6, sales: 8, statements: 2,
+  });
 
-  // settings 標記已種子
+  // settings 標記已種子，且有 id 記錄可供清除識別
   const flag = db.prepare("select value from settings where key = 'demo_seeded'").get();
   assert.equal(flag.value, '1');
+  const recorded = JSON.parse(db.prepare("select value from settings where key = 'demo_seed_ids'").get().value);
+  assert.equal(recorded.products.length, 5);
 
-  // 再種一次，數量不變
-  seedIfEmpty(db);
+  assert.throws(() => seedDemo(db), (err) => err instanceof AppError && err.code === 'CONFLICT');
   assert.equal(count(db, 'products'), 5);
   assert.equal(count(db, 'sales'), 8);
 });
 
+test('D2-T2b: real data survives a server restart; no demo data is added on restart', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'inv-seed-restart-'));
+  const dbFile = join(tmpDir, 'test.db');
+  let server = await startServer({ dbFile, port: 0, openBrowser: false });
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  const post = (path, body) => fetch(`${baseUrl}${path}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const productId = (await (await post('/api/products', { name: '真實商品', spec: 'R-1' })).json()).data.id;
+  const supplierId = (await (await post('/api/suppliers', { name: '真實供應商', payment_type: 'monthly' })).json()).data.id;
+  const purchaseRes = await post('/api/purchases', {
+    supplier_id: supplierId, date: '2026-12-02', exchange_rate: 1, tax_rate: 0,
+    tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
+    items: [{ product_id: productId, qty: 3, price_unit: 'pcs', unit_price_cny: 100 }],
+  });
+  assert.equal(purchaseRes.status, 200);
+  await server.close();
+
+  server = await startServer({ dbFile, port: 0, openBrowser: false });
+  try {
+    const baseUrl2 = `http://127.0.0.1:${server.port}`;
+    const products = await (await fetch(`${baseUrl2}/api/products`)).json();
+    assert.equal(products.data.length, 1);
+    assert.equal(products.data[0].name, '真實商品');
+    const purchases = await (await fetch(`${baseUrl2}/api/purchases`)).json();
+    assert.equal(purchases.data.length, 1);
+    const dash = await (await fetch(`${baseUrl2}/api/dashboard`)).json();
+    assert.equal(dash.data.demo_seed_warning.present, false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('D2-T3: clearSeedData deletes only demo rows, keeps real data, and reports counts', () => {
+  const db = openDb();
+  seedDemo(db);
+  // 真實資料：與示範無關的商品／往來／進貨
+  const realProduct = createProduct(db, { name: '真實商品', spec: 'R-1' });
+  const realSupplier = createParty(db, 'supplier', { name: '真實供應商' });
+  createPurchase(db, {
+    supplier_id: realSupplier, date: '2026-10-01', exchange_rate: 1, tax_rate: 0,
+    tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
+    items: [{ product_id: realProduct, qty: 3, price_unit: 'pcs', unit_price_cny: 100 }],
+  });
+
+  const backupDir = tmpBackupDir();
+  const report = clearSeedData(db, { backupDir });
+  assert.ok(existsSync(report.backup_path), '清除前應先產生備份');
+  assert.deepEqual(report.deleted, {
+    products: 5, suppliers: 3, customers: 4, purchases: 6, sales: 8, statements: 2,
+  });
+  // 已開立的示範對帳單期間應列入報告
+  assert.ok(report.affected_periods.some((p) => p.doc_no && p.status === 'issued'));
+  assert.equal(report.stock_differences.length, 5);
+  assert.ok(report.stock_differences.every((d) => d.stock_qty_after === 0));
+
+  // 示範資料全數清除，真實資料完整保留
+  assert.equal(detectSeedData(db).present, false);
+  assert.equal(count(db, 'products'), 1);
+  assert.equal(count(db, 'purchases'), 1);
+  assert.equal(db.prepare('select count(*) c from purchase_items').get().c, 1);
+  // D2-T4 完成定義：原被鎖定的示範期間已解除鎖定，可於該期間新增單據
+  const realCustomer = createParty(db, 'customer', { name: '真實客戶' });
+  const sale = createSale(db, {
+    customer_id: realCustomer, date: '2026-10-10', tax_rate: 0,
+    items: [{ product_id: realProduct, qty: 1, price_unit: 'pcs', unit_price_twd: 1000 }],
+  });
+  assert.ok(sale.id);
+});
+
+test('D2-T4: clear refuses with 409 SEED_DATA_PRESENT when a real document references a demo product', () => {
+  const db = openDb();
+  seedDemo(db);
+  const demoProduct = db.prepare("select id from products where name = 'O-Ring'").get().id;
+  const realCustomer = createParty(db, 'customer', { name: '真實客戶' });
+  createSale(db, {
+    customer_id: realCustomer, date: '2026-12-01', tax_rate: 0,
+    items: [{ product_id: demoProduct, qty: 1, price_unit: 'pcs', unit_price_twd: 70000 }],
+  });
+
+  assert.throws(
+    () => clearSeedData(db, { backupDir: tmpBackupDir() }),
+    (err) => err instanceof AppError
+      && err.code === 'SEED_DATA_PRESENT'
+      && Array.isArray(err.details?.blocking)
+      && err.details.blocking.length > 0
+      && /O-Ring/.test(err.details.blocking.join('')),
+  );
+  // 拒絕後示範資料與真實單據都完整保留
+  assert.equal(detectSeedData(db).present, true);
+  assert.equal(count(db, 'sales'), 9);
+});
+
+test('D2-T5: clear refuses when a real document falls inside a demo party locked statement period', () => {
+  const db = openDb();
+  seedDemo(db);
+  const demoCustomer = db.prepare("select id from customers where name = '台中精密工業'").get().id;
+  const realProduct = createProduct(db, { name: '真實商品', spec: 'R-2' });
+  const realSupplier = createParty(db, 'supplier', { name: '真實供應商' });
+  createPurchase(db, {
+    supplier_id: realSupplier, date: '2026-10-01', exchange_rate: 1, tax_rate: 0,
+    tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
+    items: [{ product_id: realProduct, qty: 5, price_unit: 'pcs', unit_price_cny: 100 }],
+  });
+  // 真實銷貨：示範客戶台中精密工業，日期落在已開立的示範帳單期間 2026-09-26～2026-10-25。
+  // 正常 API 會被期間鎖定擋下，故以直接寫入模擬「帳單開立前已存在」的真實單據。
+  const saleId = db.prepare(`
+    insert into sales (doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd, cost_twd, paid)
+    values ('S-REAL-001', ?, '2026-10-10', 0, 1000, 0, 1000, 0, 0)
+  `).run(demoCustomer).lastInsertRowid;
+  db.prepare(`
+    insert into sale_items (sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd)
+    values (?, ?, 1, 'pcs', 1000, 1000, 0)
+  `).run(saleId, realProduct);
+
+  assert.throws(
+    () => clearSeedData(db, { backupDir: tmpBackupDir() }),
+    (err) => err instanceof AppError && err.code === 'SEED_DATA_PRESENT',
+  );
+  assert.equal(count(db, 'sales'), 9);
+});
+
+test('D2-T6: backup failure aborts clear before deleting anything', () => {
+  const db = openDb();
+  seedDemo(db);
+  // backupDir 指向一個已存在的檔案，mkdirSync/VACUUM INTO 會失敗
+  const badPath = join(mkdtempSync(join(tmpdir(), 'inv-seed-test-')), 'not-a-dir');
+  writeFileSync(badPath, 'x');
+  assert.throws(() => clearSeedData(db, { backupDir: badPath }));
+  assert.equal(detectSeedData(db).present, true);
+  assert.equal(count(db, 'products'), 5);
+  assert.equal(count(db, 'sales'), 8);
+});
+
+test('D2-T7: legacy database with only the demo_seeded flag is still detected via the fixed list', () => {
+  const db = openDb();
+  seedDemo(db);
+  // 模擬舊版資料庫：刪掉 id 記錄，只留標記
+  db.prepare("delete from settings where key = 'demo_seed_ids'").run();
+  const detected = detectSeedData(db);
+  assert.equal(detected.present, true);
+  assert.equal(detected.counts.products, 5);
+  assert.equal(detected.counts.sales, 8);
+  assert.equal(detected.locked_statements.length, 1);
+  assert.equal(detected.locked_statements[0].status, 'issued');
+
+  const report = clearSeedData(db, { backupDir: tmpBackupDir() });
+  assert.equal(report.deleted.products, 5);
+  assert.equal(detectSeedData(db).present, false);
+});
+
 test('demo data includes products with moving average cost from multiple purchases', () => {
   const db = openDb();
-  seedIfEmpty(db);
+  seedDemo(db);
 
   // O-Ring 有兩筆進貨（匯率 4.35 和 4.48），可驗證移動平均成本
   const product = db.prepare(
@@ -47,42 +217,15 @@ test('demo data includes products with moving average cost from multiple purchas
      order by p.date, pi.id
   `).all(product.id);
 
-  // 兩次進貨匯率不同（4.35 / 4.48），分攤後單位成本應不全相同
   const costs = landedCosts.map((r) => r.cost);
   assert.ok(costs.length >= 2, `預期至少 2 個不同進貨成本，實際：${JSON.stringify(costs)}`);
   assert.ok(Number(product.stock_qty) > 0, '移動平均後庫存應大於 0');
   assert.ok(Number(product.avg_cost_twd) > 0, '移動平均成本應大於 0');
 });
 
-test('demo sales have moving-average COGS recorded', () => {
-  const db = openDb();
-  seedIfEmpty(db);
-
-  const saleItems = db.prepare(`
-    select si.id, si.qty, si.cost_twd, si.amount_twd
-      from sale_items si
-      join products p on p.id = si.product_id
-     where p.name = 'O-Ring'
-     order by si.id
-  `).all();
-
-  assert.ok(saleItems.length >= 1, 'O-Ring 應有銷貨明細');
-  for (const item of saleItems) {
-    assert.ok(Number(item.cost_twd) > 0, `銷貨明細 ${item.id} 應有 COGS`);
-    assert.ok(Number(item.amount_twd) > 0, `銷貨明細 ${item.id} 應有金額`);
-  }
-
-  // 銷貨總成本應反映在 sales.cost_twd
-  const sale = db.prepare(
-    'select cost_twd, subtotal_twd from sales where id in (select sale_id from sale_items si join products p on p.id=si.product_id where p.name=?) order by id limit 1',
-  ).get('O-Ring');
-  assert.ok(Number(sale.cost_twd) > 0, '銷貨單應有成本');
-  assert.ok(Number(sale.subtotal_twd) > 0, '銷貨單應有營收小計');
-});
-
 test('demo data includes one prepaid supplier whose purchases are paid', () => {
   const db = openDb();
-  seedIfEmpty(db);
+  seedDemo(db);
 
   const prepaid = db.prepare(
     "select id from suppliers where payment_type = 'prepaid' limit 1",

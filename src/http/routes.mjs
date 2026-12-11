@@ -107,9 +107,15 @@ function csvRows(db, r, type, parsed) {
           if (row.price_unit && !['pcs', 'set', '100pcs'].includes(row.price_unit)) throw new Error('計價單位需為 pcs、set 或 100pcs');
         }
         let duplicate;
-        if (type === 'products') duplicate = db.prepare(`select id from products where name=? and coalesce(spec,'')=? and coalesce(material,'')=?`).get(row.name.trim(), row.spec ?? '', row.material ?? '');
+        if (type === 'products') {
+          // D7：CSV 匯入以 SKU 為主鍵；SKU 缺失時才以正規化鍵 (name, spec, material) 判斷。
+          const sku = typeof row.sku === 'string' && row.sku.trim() ? row.sku.trim().toUpperCase() : '';
+          duplicate = sku
+            ? db.prepare('select id from products where sku = ?').get(sku)
+            : db.prepare('select id from products where norm_key = ?').get(r.normalizeProductKey(row.name.trim(), row.spec ?? '', row.material ?? ''));
+        }
         else duplicate = db.prepare(`select id from ${type} where name=?`).get(row.name.trim());
-        const key = type === 'products' ? `${row.name.trim()}\u0000${row.spec ?? ''}\u0000${row.material ?? ''}` : row.name.trim();
+        const key = type === 'products' ? (row.sku?.trim() ? `sku:${row.sku.trim().toUpperCase()}` : `key:${r.normalizeProductKey(row.name.trim(), row.spec ?? '', row.material ?? '')}`) : row.name.trim();
         const repeatedInFile = seen.has(key);
         seen.add(key);
         out.push({ row: index + 2, status: duplicate || repeatedInFile ? 'skip' : 'ready', reason: duplicate || repeatedInFile ? '自然鍵重複，略過' : '', data: row });
@@ -136,9 +142,13 @@ function csvRows(db, r, type, parsed) {
       if (!party) throw new Error(`找不到${type === 'purchases' ? '供應商' : '客戶'}「${partyName}」`);
       if (Number(db.prepare(`select count(*) c from ${partyTable} where name=?`).get(partyName)?.c) !== 1) throw new Error('往來對象名稱不唯一，請先清理重複主檔');
       for (const row of rows) {
-        const productRows = db.prepare(`select id from products where name=? and coalesce(spec,'')=? and coalesce(material,'')=?`).all(row.product_name, row.product_spec ?? '', row.product_material ?? '');
+        // D7：有 product_sku 欄位時以 SKU 為主鍵；否則以正規化鍵 (name, spec, material) 查找。
+        const rowSku = typeof row.product_sku === 'string' && row.product_sku.trim() ? row.product_sku.trim().toUpperCase() : '';
+        const productRows = rowSku
+          ? db.prepare('select id from products where sku = ?').all(rowSku)
+          : db.prepare('select id from products where norm_key = ?').all(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? ''));
         const product = productRows[0];
-        if (!product) throw new Error(`找不到商品「${row.product_name}」（規格/材質需完全相同）`);
+        if (!product) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」（規格/材質需完全相同）`);
         if (productRows.length !== 1) throw new Error(`商品「${row.product_name}」規格/材質有重複主檔`);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(row.date ?? '')) throw new Error(`第 ${row._row} 列日期格式錯誤`);
         if (type === 'purchases' && !(Number(row.exchange_rate) > 0)) throw new Error('匯率必須大於 0');
@@ -156,6 +166,12 @@ const STATUS_BY_CODE = {
   NOT_FOUND: 404,
   CONFLICT: 409,
   LOCKED: 423,
+  PERIOD_LOCKED: 409,
+  PRODUCT_DUPLICATE: 409,
+  SKU_DUPLICATE: 409,
+  SKU_INVALID: 400,
+  SKU_REQUIRED: 400,
+  SEED_DATA_PRESENT: 409,
 };
 
 /** 讀取請求 body（JSON），回傳解析後的物件；body 為空時回傳 {}. */
@@ -258,8 +274,21 @@ export function createRoutes({ router, repo, db }) {
       price_unit: body.price_unit,
       safety_stock: body.safety_stock,
       note: body.note,
+      sku: body.sku,
+      barcode: body.barcode,
     });
     sendJson(res, 200, { data: { id } });
+  });
+
+  // D7：重複主檔清單（合併前人工確認）與合併端點。須註冊在 :id 路由之前。
+  router.add('GET', '/api/products/duplicates', async (req, res, params) => {
+    sendJson(res, 200, { data: r.findDuplicateGroups(db) });
+  });
+
+  router.add('POST', '/api/products/merge', async (req, res) => {
+    const body = await readJsonBody(req);
+    const report = r.mergeProducts(db, Number(body.master_id), body.duplicate_ids);
+    sendJson(res, 200, { data: report });
   });
 
   router.add('GET', '/api/products/:id', async (req, res, params) => {
@@ -670,7 +699,7 @@ export function createRoutes({ router, repo, db }) {
 
     if (type === 'products') {
       const rows = r.listProducts(db, { includeInactive: true });
-      csv = toCsv(rows, ['id', 'name', 'spec', 'material', 'price_unit', 'safety_stock', 'note', 'is_active']);
+      csv = toCsv(rows, ['id', 'sku', 'barcode', 'name', 'spec', 'material', 'price_unit', 'safety_stock', 'note', 'is_active']);
       filename = '進銷存-商品.csv';
     } else if (type === 'suppliers') {
       const rows = r.listParties(db, 'supplier', { includeInactive: true });
@@ -734,7 +763,7 @@ export function createRoutes({ router, repo, db }) {
           try {
             tx(db, () => {
             if (type === 'products') {
-              const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, price_unit: row.price_unit || 'pcs', safety_stock: Number(row.safety_stock || 0), note: row.note || null });
+              const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, price_unit: row.price_unit || 'pcs', safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null });
               if (row.is_active != null && row.is_active !== '') r.updateProduct(db, id, { is_active: Number(row.is_active) });
             } else {
               const kind = type === 'suppliers' ? 'supplier' : 'customer';
@@ -755,7 +784,14 @@ export function createRoutes({ router, repo, db }) {
             const partyTable = type === 'purchases' ? 'suppliers' : 'customers';
             const partyName = type === 'purchases' ? first.supplier_name : first.customer_name;
             const party = db.prepare(`select id from ${partyTable} where name=?`).get(partyName);
-            const items = rows.map((row) => ({ product_id: db.prepare(`select id from products where name=? and coalesce(spec,'')=? and coalesce(material,'')=?`).get(row.product_name, row.product_spec ?? '', row.product_material ?? '').id, qty: Number(row.qty), price_unit: row.price_unit || 'pcs', unit_price_cny: Number(row.unit_price_cny), unit_price_twd: Number(row.unit_price_twd), note: row.item_note || null }));
+            const items = rows.map((row) => {
+              const rowSku = typeof row.product_sku === 'string' && row.product_sku.trim() ? row.product_sku.trim().toUpperCase() : '';
+              const found = rowSku
+                ? db.prepare('select id from products where sku = ?').get(rowSku)
+                : db.prepare('select id from products where norm_key = ?').get(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? ''));
+              if (!found) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」`);
+              return { product_id: found.id, qty: Number(row.qty), price_unit: row.price_unit || 'pcs', unit_price_cny: Number(row.unit_price_cny), unit_price_twd: Number(row.unit_price_twd), note: row.item_note || null };
+            });
             if (type === 'purchases') {
               const purchase = r.createPurchase(db, { source_doc_no: source, supplier_id: party.id, date: first.date, exchange_rate: Number(first.exchange_rate), tax_rate: Number(first.tax_rate || 0), tax_in_cost: Number(first.tax_in_cost || 0), customs_duty_twd: Number(first.customs_duty_twd || 0), freight_twd: Number(first.freight_twd || 0), note: first.note || null, items });
               if (first.paid === '0' || first.paid === '1') r.updatePurchase(db, purchase.id, { paid: Number(first.paid) });

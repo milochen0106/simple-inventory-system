@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.6.6**
+**目前版本：v1.7.0**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -19,7 +19,33 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Suppliers**: prepaid (pay-on-order) or monthly; customers monthly
 - **Monthly statements**: own period summary, supplier payable statement, customer receivable statement, line-item detail with net/tax/gross totals
 - **Supplier/customer/product detail pages** with history, cumulative amounts, unpaid/receivable, exchange-rate history
-- **UI**: Clean, large fonts, left nav, CRUD + search, demo data included
+- **UI**: Clean, large fonts, left nav, CRUD + search (demo data is opt-in only, see below)
+
+## 示範資料（Sprint 1 D2）
+
+啟動伺服器**不會**自動灌入示範資料；全新資料庫一開始是空的。
+
+- **灌入（唯一 opt-in 形式）**：`SEED_DEMO=1 node scripts/seed-demo.mjs`（可指定資料庫檔案路徑作為參數，預設 `data/inventory.db`）。未帶 `SEED_DEMO=1` 時指令拒絕執行；資料庫已含示範資料時也會拒絕，需先清除。
+- **識別**：灌入時把各表 id 寫入設定 `demo_seed_ids`；舊版只有 `demo_seeded` 標記的資料庫，改以固定識別清單（示範商品／往來名稱與 2026-10-01～2026-11-25 單據）重建。偵測以實際找到的示範列為準。
+- **啟動警示**：資料庫仍含示範資料時，每次啟動都會在 console 印出示範筆數與已開立示範對帳單的往來對象／期間；總覽頁亦顯示同樣警示。
+- **清除**：`node scripts/clear-seed.mjs`（可指定資料庫檔案與 `--backup-dir=`）。流程為先備份（備份失敗即中止，不刪任何資料）→ 混雜保護檢查 → 僅刪除可識別的示範列，並輸出清除報告（每表刪除筆數、受影響期間、清除後庫存差異）。若示範商品已被真實單據引用，或真實單據落在示範往來對象的已開立帳單期間內，清除會回 409 `SEED_DATA_PRESENT` 並列出阻擋原因，不刪除任何資料；此時請改將示範商品停用。
+
+## 商品 SKU 與主檔去重（Sprint 1 D7）
+
+- **SKU**：3–32 字元，僅英文字母、數字與連字號，儲存時轉大寫；格式不符回 400 `SKU_INVALID`，重複回 409 `SKU_DUPLICATE`。建立時留空會自動產生 `SKU-000001` 起的流水號（D7-T4 決策：留空自動產生，而非回 `SKU_REQUIRED`）。
+- **條碼**：唯一，允許多個 NULL；留空即 NULL。
+- **正規化鍵**：`(品名，規格，材質)` 經全半形統一、連續空白合併、大小寫不敏感後比對，原始值原樣儲存。應用層先擋（409 `PRODUCT_DUPLICATE`，回應含既有商品 SKU 與品名），資料庫唯一索引（僅啟用中商品）為最後防線。
+- **SKU 不可變**：已有進貨／銷貨／庫存調整紀錄的商品，SKU 不可變更；無紀錄者可變更（寫入稽核）。
+- **CSV 匯入**：商品以 SKU 為主鍵，SKU 缺失時才以正規化鍵判斷；進銷貨明細可用 `product_sku` 欄位指定商品。匯出商品 CSV 含 `sku`、`barcode` 欄位。
+- **既有重複**：以 `GET /api/products/duplicates` 取得重複群組清單人工確認後，以 `POST /api/products/merge`（`{ master_id, duplicate_ids }`）合併。合併時全部明細改指主檔，被合併商品停用並備註「已合併至 SKU：X」，絕不直接刪除；合併後重播庫存，全庫總數量必須守恆，平均成本差異列入合併報告（亦寫入稽核紀錄）。主檔選擇優先順序：已有 SKU 者優先，其次交易筆數多者，再其次最早建立者。
+- **遷移**：既有資料庫升級至結構版本 5 時自動備份（`backups/`），回填 SKU 與正規化鍵；若仍有重複主檔，唯一索引暫緩建立並以設定 `duplicate_products_pending` 留待人工合併，合併完成後補建。
+
+## 庫存調整期間鎖定（Sprint 1 D5）
+
+- 新增／修改／刪除庫存調整時，一律在交易內、寫入前檢查調整日期的期間；修改時雙向檢查原日期與新日期的期間。
+- 庫存調整沒有往來對象，採嚴格規則（D5-5）：調整日期落在「任一」已開立／已付款對帳單的期間內即視為鎖定，不分客戶／供應商。鎖定判斷只看期間，不看該筆調整是否改變平均成本——負調整亦同。
+- 拒絕時回 409 `PERIOD_LOCKED`，訊息與回應 details 含鎖定起訖期間（每月 26 日至次月 25 日）、鎖定帳單單號與狀態；拒絕嘗試會寫入 `audit_log`（action `reject`，含調整內容、目標期間與鎖定來源）。
+- 合法更正路徑（D5-7）：在目前未鎖定的期間新增一筆原因為 `correction` 的調整，並於備註註明原調整單號；沒有強制解鎖後門。
 
 ## Architecture
 

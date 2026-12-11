@@ -348,6 +348,25 @@ function isoDate(year, month, day) {
  * @param {string} dateStr 'YYYY-MM-DD'
  * @returns {{start:string, end:string, label:string}}
  */
+/**
+ * 商品正規化鍵（D7）：(name, spec, material) 去重用的比較鍵。
+ * 規則：去頭尾空白 → 全形轉半形（全形空白亦轉半形空白）→ 連續空白合併為一格
+ * → 全小寫比對。原始值原樣儲存，不動。
+ * @param {string|null|undefined} name
+ * @param {string|null|undefined} spec
+ * @param {string|null|undefined} material
+ * @returns {string}
+ */
+export function normalizeProductKey(name, spec, material) {
+  const part = (value) => String(value ?? '')
+    .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+    .replace(/\u3000/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  return `${part(name)}\u0000${part(spec)}\u0000${part(material)}`;
+}
+
 export function periodFor(dateStr) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim());
   if (!m) throw new AppError('「日期」格式不正確（需 YYYY-MM-DD）');

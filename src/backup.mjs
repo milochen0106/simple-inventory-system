@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { migrate, tx, writeAudit } from './db.mjs';
+import { SCHEMA_VERSION, migrate, tx, writeAudit } from './db.mjs';
 import { AppError } from './errors.mjs';
 
 const TABLES_PARENT_FIRST = [
@@ -52,12 +52,13 @@ export function restoreDb(db, sourcePath, backupDir = 'backups') {
     const version = Number(source.prepare('PRAGMA user_version').get().user_version);
     source.close();
     source = null;
-    if (version < 4) {
+    if (version < SCHEMA_VERSION) {
       validationDir = mkdtempSync(join(tmpdir(), 'inventory-restore-validate-'));
       restoreSourcePath = join(validationDir, 'migrated.db');
       copyFileSync(sourcePath, restoreSourcePath);
       source = new DatabaseSync(restoreSourcePath);
-      migrate(source);
+      // 驗證用副本本身已是複本，遷移前不需再備份（避免在 backups/ 留下無用檔案）。
+      migrate(source, { skipPreMigrationBackup: true });
     } else {
       source = new DatabaseSync(sourcePath, { readOnly: true });
     }

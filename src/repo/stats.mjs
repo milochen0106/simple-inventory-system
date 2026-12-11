@@ -4,6 +4,7 @@
 // 因此一次 join 取回後在 JS 分組（避免 N+1），其餘統計仍在 SQL 聚合。金額皆為整數分。
 
 import { AppError } from '../errors.mjs';
+import { detectSeedData } from '../seed.mjs';
 import { payableTwd, periodFor, roundHalfUp } from '../../shared/domain.mjs';
 
 function optionalText(value) {
@@ -66,6 +67,8 @@ export function dashboard(db, today) {
     gross_profit: grossProfit,
     margin,
     receivable,
+    // D2：總覽頁警示用。無示範資料時 present 為 false。
+    demo_seed_warning: detectSeedData(db),
   };
 }
 

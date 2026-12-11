@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS products (
   avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
   note         TEXT,
   is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  sku          TEXT,
+  barcode      TEXT,
+  norm_key     TEXT,
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );

@@ -12,13 +12,14 @@ test('HTTP API server', async (t) => {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    await t.test('GET /api/products returns seeded list', async () => {
+    await t.test('GET /api/products returns empty list on fresh start (no auto-seed, D2)', async () => {
       const res = await fetch(`${baseUrl}/api/products`);
       assert.equal(res.status, 200);
       const body = await res.json();
       assert.ok(Array.isArray(body.data));
-      assert.equal(body.data.length, 5);
-      assert.ok(body.data.some((p) => p.name === 'O-Ring' && p.spec === '20*2.4'));
+      assert.equal(body.data.length, 0);
+      const dash = await (await fetch(`${baseUrl}/api/dashboard`)).json();
+      assert.equal(dash.data.demo_seed_warning.present, false);
     });
 
     await t.test('POST /api/products with invalid body returns 400 and Chinese message', async () => {
@@ -106,6 +107,11 @@ test('HTTP API server', async (t) => {
     });
 
     await t.test('purchase CSV groups item rows and skips an already-imported source document', async () => {
+      const productRes = await fetch(`${baseUrl}/api/products`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'O-Ring', spec: '20*2.4', material: 'NBR' }),
+      });
+      assert.equal(productRes.status, 200);
       const supplierRes = await fetch(`${baseUrl}/api/suppliers`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: 'CSV 測試供應商' }),
@@ -190,12 +196,18 @@ test('HTTP API server', async (t) => {
     });
 
     await t.test('POST /api/statements creates statement and allows status transitions including draft void', async () => {
+      const customerRes = await fetch(`${baseUrl}/api/customers`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'API 測試客戶' }),
+      });
+      assert.equal(customerRes.status, 200);
+      const customerId = (await customerRes.json()).data.id;
       const res = await fetch(`${baseUrl}/api/statements`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           type: 'customer',
-          party_id: 1,
+          party_id: customerId,
           period_start: '2026-10-26',
           period_end: '2026-11-25',
           label: '測試帳單',
@@ -221,6 +233,22 @@ test('HTTP API server', async (t) => {
     });
 
     await t.test('GET /api/suppliers and /api/products include aggregated totals and recent prices', async () => {
+      const prodList = await (await fetch(`${baseUrl}/api/products?q=${encodeURIComponent('O-Ring')}`)).json();
+      const oRing = prodList.data.find((item) => item.name === 'O-Ring');
+      assert.ok(oRing);
+      const saleCustomer = await fetch(`${baseUrl}/api/customers`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'API 銷貨測試客戶' }),
+      });
+      assert.equal(saleCustomer.status, 200);
+      const saleRes = await fetch(`${baseUrl}/api/sales`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customer_id: (await saleCustomer.json()).data.id, date: '2026-12-06', tax_rate: 0,
+          items: [{ product_id: oRing.id, qty: 1, price_unit: 'pcs', unit_price_twd: 20000 }],
+        }),
+      });
+      assert.equal(saleRes.status, 200);
       const supRes = await fetch(`${baseUrl}/api/suppliers`);
       assert.equal(supRes.status, 200);
       const supBody = await supRes.json();

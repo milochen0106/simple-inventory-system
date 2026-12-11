@@ -57,6 +57,7 @@ export async function render(element) {
     const form = el('section', { class: 'form-section' },
       el('h2', { class: 'form-section-title' }, '期初庫存與盤點調整'),
       el('p', { class: 'text-muted' }, '此頁用於首次建檔輸入現有庫存，或在實際盤點後修正帳面數量。正數增加庫存並輸入單位成本；負數扣減庫存並沿用調整日的移動平均成本。所有調整會列入商品庫存歷史。'),
+      el('p', { class: 'text-muted' }, '已開立對帳單的期間不可再新增、修改或刪除調整（回 409 PERIOD_LOCKED，含期間與帳單單號）。如需更正已鎖定期間的調整，請在目前未鎖定的期間新增一筆原因為「更正」的調整，並於備註註明原調整單號；沒有強制解鎖。'),
       el('div', { class: 'form-grid' }, field('商品', productSelect), field('日期', date), field('數量變化', qty), field('增加庫存成本（分）', cost), field('原因', reason), field('備註', note)),
       error, save,
     );

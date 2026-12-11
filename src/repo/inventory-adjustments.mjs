@@ -4,6 +4,7 @@ import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { decimalPlaces } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { rebuildInventory } from './inventory.mjs';
+import { assertAdjustmentPeriodUnlocked } from './statements.mjs';
 
 const REASONS = new Set(['opening', 'count', 'correction', 'damage', 'loss', 'other']);
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -54,6 +55,48 @@ function normalize(data) {
   };
 }
 
+/**
+ * 從鎖定錯誤還原鎖定來源（供拒絕稽核用）。
+ * PERIOD_LOCKED 自帶完整 details；舊的 LOCKED（重播改動已鎖定銷貨成本時）
+ * 只有 statement_id，需再查一次帳單補齊期間與狀態。
+ */
+function rejectionLock(db, err) {
+  if (err.code === 'PERIOD_LOCKED') return err.details;
+  if (err.code === 'LOCKED' && err.details?.statement_id) {
+    const row = db.prepare(
+      'select period_start, period_end, doc_no, status from statements where id = ?',
+    ).get(err.details.statement_id);
+    if (row) {
+      return {
+        period_start: row.period_start,
+        period_end: row.period_end,
+        statement_id: err.details.statement_id,
+        doc_no: row.doc_no,
+        statement_status: row.status,
+      };
+    }
+  }
+  return null;
+}
+
+/** 被期間鎖定拒絕的調整嘗試寫入 audit_log（D5-8），寫入失敗不蓋掉原始錯誤。 */
+function logRejectedAdjustment(db, { action, recordId, payload, lock }) {
+  try {
+    tx(db, () => writeAudit(db, {
+      action: 'reject',
+      table: 'inventory_adjustments',
+      recordId: recordId ?? null,
+      before: payload ?? null,
+      after: null,
+      note: lock
+        ? `期間鎖定拒絕${action}：調整日期落在 ${lock.period_start}～${lock.period_end}，帳單 ${lock.doc_no}（${lock.statement_status}）`
+        : `期間鎖定拒絕${action}`,
+    }));
+  } catch (err) {
+    console.error('寫入拒絕稽核失敗：', err);
+  }
+}
+
 export function getInventoryAdjustment(db, id) {
   const row = db.prepare(`
     select a.*, p.name as product_name, p.spec as product_spec, p.material as product_material
@@ -88,50 +131,81 @@ export function listInventoryAdjustments(db, { product_id, from, to, q = '' } = 
 
 export function createInventoryAdjustment(db, payload = {}) {
   const data = normalize(payload ?? {});
-  return tx(db, () => {
-    getProduct(db, data.product_id);
-    const docNo = nextDocNo(db, 'adjustment', data.date);
+  try {
+    return tx(db, () => {
+      getProduct(db, data.product_id);
+      // D5：交易內、寫入前檢查調整日期期間（不論是否改變平均成本，負調整亦同）。
+      assertAdjustmentPeriodUnlocked(db, data.date);
+      const docNo = nextDocNo(db, 'adjustment', data.date);
     const at = nowIso();
     const result = db.prepare(`
       insert into inventory_adjustments
         (doc_no, product_id, date, qty_delta, unit_cost_twd, reason, note, created_at, updated_at)
       values (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(docNo, data.product_id, data.date, data.qty_delta, data.unit_cost_twd, data.reason, data.note, at, at);
-    const id = Number(result.lastInsertRowid);
-    rebuildInventory(db, [data.product_id]);
-    writeAudit(db, { action: 'create', table: 'inventory_adjustments', recordId: id, after: getInventoryAdjustment(db, id) });
-    return { id, doc_no: docNo };
-  });
+      const id = Number(result.lastInsertRowid);
+      rebuildInventory(db, [data.product_id]);
+      writeAudit(db, { action: 'create', table: 'inventory_adjustments', recordId: id, after: getInventoryAdjustment(db, id) });
+      return { id, doc_no: docNo };
+    });
+  } catch (err) {
+    if (err instanceof AppError && (err.code === 'PERIOD_LOCKED' || err.code === 'LOCKED')) {
+      logRejectedAdjustment(db, { action: 'create', recordId: null, payload: data, lock: rejectionLock(db, err) });
+    }
+    throw err;
+  }
 }
 
 export function updateInventoryAdjustment(db, id, payload = {}) {
-  return tx(db, () => {
-    const before = getInventoryAdjustment(db, id);
-    const next = normalize({
-      product_id: payload.product_id ?? before.product_id,
-      date: payload.date ?? before.date,
-      qty_delta: payload.qty_delta ?? Number(before.qty_delta),
-      unit_cost_twd: payload.unit_cost_twd ?? before.unit_cost_twd,
-      reason: payload.reason ?? before.reason,
-      note: Object.hasOwn(payload, 'note') ? payload.note : before.note,
-    });
-    getProduct(db, next.product_id);
+  let before;
+  let next;
+  try {
+    return tx(db, () => {
+      before = getInventoryAdjustment(db, id);
+      next = normalize({
+        product_id: payload.product_id ?? before.product_id,
+        date: payload.date ?? before.date,
+        qty_delta: payload.qty_delta ?? Number(before.qty_delta),
+        unit_cost_twd: payload.unit_cost_twd ?? before.unit_cost_twd,
+        reason: payload.reason ?? before.reason,
+        note: Object.hasOwn(payload, 'note') ? payload.note : before.note,
+      });
+      // D5：雙向檢查原日期與新日期的期間。
+      assertAdjustmentPeriodUnlocked(db, before.date);
+      assertAdjustmentPeriodUnlocked(db, next.date);
+      getProduct(db, next.product_id);
     db.prepare(`
       update inventory_adjustments
          set product_id = ?, date = ?, qty_delta = ?, unit_cost_twd = ?, reason = ?, note = ?, updated_at = ?
        where id = ?
     `).run(next.product_id, next.date, next.qty_delta, next.unit_cost_twd, next.reason, next.note, nowIso(), id);
-    rebuildInventory(db, [before.product_id, next.product_id]);
-    writeAudit(db, { action: 'update', table: 'inventory_adjustments', recordId: id, before, after: getInventoryAdjustment(db, id) });
-    return getInventoryAdjustment(db, id);
-  });
+      rebuildInventory(db, [before.product_id, next.product_id]);
+      writeAudit(db, { action: 'update', table: 'inventory_adjustments', recordId: id, before, after: getInventoryAdjustment(db, id) });
+      return getInventoryAdjustment(db, id);
+    });
+  } catch (err) {
+    if (err instanceof AppError && (err.code === 'PERIOD_LOCKED' || err.code === 'LOCKED')) {
+      logRejectedAdjustment(db, { action: 'update', recordId: id, payload: { before, next }, lock: rejectionLock(db, err) });
+    }
+    throw err;
+  }
 }
 
 export function deleteInventoryAdjustment(db, id) {
-  return tx(db, () => {
-    const before = getInventoryAdjustment(db, id);
-    db.prepare('delete from inventory_adjustments where id = ?').run(id);
-    rebuildInventory(db, [before.product_id]);
-    writeAudit(db, { action: 'delete', table: 'inventory_adjustments', recordId: id, before, after: null });
-  });
+  let before;
+  try {
+    return tx(db, () => {
+      before = getInventoryAdjustment(db, id);
+      // D5：刪除前檢查調整日期期間。
+      assertAdjustmentPeriodUnlocked(db, before.date);
+      db.prepare('delete from inventory_adjustments where id = ?').run(id);
+      rebuildInventory(db, [before.product_id]);
+      writeAudit(db, { action: 'delete', table: 'inventory_adjustments', recordId: id, before, after: null });
+    });
+  } catch (err) {
+    if (err instanceof AppError && (err.code === 'PERIOD_LOCKED' || err.code === 'LOCKED')) {
+      logRejectedAdjustment(db, { action: 'delete', recordId: id, payload: before, lock: rejectionLock(db, err) });
+    }
+    throw err;
+  }
 }

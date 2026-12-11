@@ -109,7 +109,7 @@ test('adjustment edit and delete replay later sale costs and audit before/after'
   assert.equal(JSON.parse(updates.after_json).unit_cost_twd, 30000);
 });
 
-test('adjustment replay cannot modify the cost of an issued customer statement', () => {
+test('adjustment in a locked period is rejected 409 PERIOD_LOCKED with period and statement', () => {
   const { db, productId, supplierId, customerId } = setup();
   purchase(db, supplierId, productId, '2026-12-01', 10, 10000);
   createSale(db, {
@@ -123,7 +123,14 @@ test('adjustment replay cannot modify the cost of an issued customer statement',
     period_start: '2026-12-01', period_end: '2026-12-31',
   });
   setStatementStatus(db, statementId, 'issued');
-  assert.throws(() => adjustment(db, productId, '2026-12-02', 10, 20000), (err) => err.code === 'LOCKED');
+  assert.throws(() => adjustment(db, productId, '2026-12-02', 10, 20000), (err) => {
+    assert.equal(err.code, 'PERIOD_LOCKED');
+    assert.equal(err.details.period_start, '2026-12-01');
+    assert.equal(err.details.period_end, '2026-12-31');
+    assert.equal(err.details.statement_status, 'issued');
+    assert.match(err.details.doc_no, /ST202612-C-001/);
+    return true;
+  });
   assert.equal(db.prepare('select count(*) c from inventory_adjustments').get().c, 0);
   assert.equal(getProduct(db, productId).stock_qty, 8);
 });

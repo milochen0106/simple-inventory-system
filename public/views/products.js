@@ -32,6 +32,8 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
     const isLow = stock > 0 && stock < safety;
     return {
       id: p.id,
+      sku: p.sku ?? '',
+      barcode: p.barcode ?? '',
       name: p.name ?? '',
       spec: p.spec ?? '',
       material: p.material ?? '',
@@ -70,7 +72,7 @@ export async function renderProducts(element, params) {
   const searchInput = el('input', {
     type: 'search',
     class: 'search-input',
-    placeholder: '搜尋品名、規格或材質…',
+    placeholder: '搜尋品名、規格、材質、SKU 或條碼…',
   });
   const materialSelect = el('select', { style: { minWidth: '140px' } });
   const lowCheckbox = el('input', { type: 'checkbox', id: 'low-stock-filter' });
@@ -168,6 +170,7 @@ export async function renderProducts(element, params) {
     const header = el('thead', {},
       el('tr', {},
         el('th', {}, '品名'),
+        el('th', {}, 'SKU'),
         el('th', {}, '規格'),
         el('th', {}, '材質'),
         el('th', { class: 'numeric' }, '庫存'),
@@ -189,6 +192,7 @@ export async function renderProducts(element, params) {
         : el('td', { class: 'numeric', style: row.isLow ? { color: 'var(--danger)', fontWeight: '700' } : {} }, row.stockText);
       return el('tr', { class: rowClass },
         el('td', { style: { fontWeight: '600' } }, row.name),
+        el('td', { class: 'mono', style: { fontSize: '13px' } }, row.sku || '—'),
         el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec || '—'),
         el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
         stockCell,
@@ -228,6 +232,8 @@ export async function renderProducts(element, params) {
       ...['UN','O-Ring','Y-Ring','Dust Seal','Piston Seal','Wiper Seal','Gasket','V-Seal','X-Ring','Back-up Ring','油封','防塵封','活塞封'].map((v) => el('option', { value: v }))
     );
     const materialInput = el('input', { placeholder: '例如：NBR / FKM' });
+    const skuInput = el('input', { placeholder: '留空自動產生；自訂請用 3–32 字元英數與連字號，例如 OR-001' });
+    const barcodeInput = el('input', { placeholder: '可選，例如 471000000001' });
     const priceUnitSelect = el('select', {},
       el('option', { value: 'pcs' }, 'pcs（每個）')
     );
@@ -241,6 +247,8 @@ export async function renderProducts(element, params) {
         el('div', { class: 'modal-body' },
           el('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
             formField('品名 *', nameInput),
+            formField('SKU（留空自動產生）', skuInput),
+            formField('條碼', barcodeInput),
             formField('規格（常用可選，也可自行輸入）', el('div', {}, specInput, specDatalist)),
             formField('材質', materialInput),
             formField('計價單位', priceUnitSelect),
@@ -253,6 +261,8 @@ export async function renderProducts(element, params) {
             try {
               await api.post('/api/products', {
                 name: nameInput.value,
+                sku: skuInput.value,
+                barcode: barcodeInput.value,
                 spec: specInput.value,
                 material: materialInput.value,
                 price_unit: priceUnitSelect.value,
@@ -315,6 +325,8 @@ export async function renderProductDetail(element, params) {
         el('div', { class: 'card card-pad' },
           el('div', { class: 'detail-grid' },
             detailItem('品名', product.name),
+            detailItem('SKU', product.sku, true),
+            detailItem('條碼', product.barcode, true),
             detailItem('規格', product.spec),
             detailItem('材質', product.material),
             detailItem('計價單位', product.price_unit),

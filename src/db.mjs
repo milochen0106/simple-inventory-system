@@ -2,12 +2,13 @@
 //
 // 只用 Node.js 內建模組（node:sqlite），沒有任何 npm 依賴。
 import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
+import { normalizeProductKey } from '../shared/domain.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -56,7 +57,7 @@ export function openDb(file = ':memory:') {
  *
  * @param {DatabaseSync} db
  */
-export function migrate(db) {
+export function migrate(db, { skipPreMigrationBackup = false } = {}) {
   const row = db.prepare('PRAGMA user_version').get();
   const current = Number(row?.user_version ?? 0);
 
@@ -75,6 +76,13 @@ export function migrate(db) {
       'CONFLICT',
       { current, supported: SCHEMA_VERSION },
     );
+  }
+
+  // v5 遷移前自動備份（僅檔案型資料庫；VACUUM 不可在交易內執行）。
+  if (current > 0 && current < 5 && !skipPreMigrationBackup) {
+    const mainFile = db.prepare('PRAGMA database_list').all()
+      .find((row) => row.name === 'main')?.file;
+    if (mainFile) backupBeforeMigration(db);
   }
 
   // v2 → v3 會重建 products 與明細表。SQLite 在 foreign_keys 啟用時
@@ -101,6 +109,8 @@ export function migrate(db) {
       }
 
       if (current < 4) migrateV4(db);
+
+      if (current < 5) migrateV5(db);
 
       if (current < SCHEMA_VERSION) {
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -147,6 +157,78 @@ function migrateV4(db) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_source_doc_no
       ON sales (source_doc_no) WHERE source_doc_no IS NOT NULL;
   `);
+}
+
+/** 遷移前以 VACUUM INTO 備份檔案型資料庫；失敗時直接丟錯，遷移不執行。 */
+function backupBeforeMigration(db) {
+  const dir = 'backups';
+  mkdirSync(dir, { recursive: true });
+  const now = new Date();
+  const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
+  const file = join(dir, `進銷存-${ts}.db`);
+  db.prepare('VACUUM INTO ?').run(file);
+  console.warn(`[遷移] 結構升級前已自動備份至 ${file}`);
+  return file;
+}
+
+/**
+ * v5（D7）：products 新增 sku / barcode / norm_key。
+ * 順序：加欄位 → 補值（SKU 自動產生、norm_key 回填）→ 建約束。
+ * 既有重複主檔不得自動合併：norm_key 唯一索引延後建立，並以設定
+ * `duplicate_products_pending` 留下待合併群組，等人工確認後由合併流程建索引。
+ */
+function migrateV5(db) {
+  if (!hasColumn(db, 'products', 'sku')) {
+    db.exec('ALTER TABLE products ADD COLUMN sku TEXT');
+  }
+  if (!hasColumn(db, 'products', 'barcode')) {
+    db.exec('ALTER TABLE products ADD COLUMN barcode TEXT');
+  }
+  if (!hasColumn(db, 'products', 'norm_key')) {
+    db.exec('ALTER TABLE products ADD COLUMN norm_key TEXT');
+  }
+
+  const rows = db.prepare('select id, name, spec, material, sku from products order by id').all();
+  const taken = new Set(rows.map((r) => r.sku).filter(Boolean));
+  let seq = 1;
+  for (const row of rows) {
+    let sku = row.sku;
+    if (!sku) {
+      do {
+        sku = `SKU-${String(seq).padStart(6, '0')}`;
+        seq++;
+      } while (taken.has(sku));
+      taken.add(sku);
+    }
+    db.prepare('update products set sku = ?, norm_key = ? where id = ?').run(
+      sku,
+      normalizeProductKey(row.name, row.spec, row.material),
+      row.id,
+    );
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_sku ON products (sku) WHERE sku IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_barcode ON products (barcode) WHERE barcode IS NOT NULL;
+  `);
+
+  const duplicates = db.prepare(`
+    select norm_key, count(*) as c from products
+     where norm_key is not null and is_active = 1 group by norm_key having c > 1
+  `).all();
+  if (duplicates.length === 0) {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_products_norm_key ON products (norm_key) WHERE norm_key IS NOT NULL AND is_active = 1;');
+    db.prepare("delete from settings where key = 'duplicate_products_pending'").run();
+  } else {
+    db.prepare(`
+      insert into settings (key, value) values ('duplicate_products_pending', ?)
+      on conflict(key) do update set value = excluded.value
+    `).run(JSON.stringify(duplicates.map((d) => d.norm_key)));
+    console.warn(
+      `[遷移] 發現 ${duplicates.length} 組重複商品主檔，norm_key 唯一索引暫緩建立，`
+      + '請以商品合併流程人工確認後處理（設定 duplicate_products_pending）。',
+    );
+  }
 }
 
 /** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */

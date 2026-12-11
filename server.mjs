@@ -20,7 +20,7 @@ import * as salesRepo from './src/repo/sales.mjs';
 import * as statementsRepo from './src/repo/statements.mjs';
 import * as statsRepo from './src/repo/stats.mjs';
 import * as inventoryAdjustmentsRepo from './src/repo/inventory-adjustments.mjs';
-import { seedIfEmpty } from './src/seed.mjs';
+import { detectSeedData } from './src/seed.mjs';
 
 // 檢查 node:sqlite 是否可用（需要 Node.js v22+）
 try {
@@ -178,7 +178,24 @@ export async function startServer({
   openBrowser = true,
 } = {}) {
   const db = openDb(dbFile);
-  seedIfEmpty(db);
+
+  // D2：啟動時絕不自動灌入示範資料；若庫內仍有示範資料，每次啟動都要在
+  // console 警示示範筆數與已鎖定對帳單的往來對象／期間（總覽頁另有警示）。
+  const seedWarning = detectSeedData(db);
+  if (seedWarning.present) {
+    const c = seedWarning.counts;
+    console.warn(
+      `[警告] 資料庫含有示範資料：商品 ${c.products} 筆、供應商 ${c.suppliers} 筆、客戶 ${c.customers} 筆、`
+      + `進貨 ${c.purchases} 筆、銷貨 ${c.sales} 筆、對帳單 ${c.statements} 筆。`
+      + '請以 node scripts/clear-seed.mjs 清除後再正式使用。',
+    );
+    for (const stmt of seedWarning.locked_statements) {
+      console.warn(
+        `[警告] 示範對帳單 ${stmt.doc_no}（${stmt.type}，對象 id ${stmt.party_id}）已開立，`
+        + `鎖定 ${stmt.period_start}～${stmt.period_end}（狀態：${stmt.status}）。`,
+      );
+    }
+  }
 
   const app = createApp({ db });
   const server = createServer(app);
