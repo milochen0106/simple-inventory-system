@@ -30,12 +30,13 @@ export function buildDashboardCards(d) {
   const label = period.label || `${period.end.slice(0, 7)} 月結`;
 
   // 進貨總額使用 TWD 總成本（total_cost_twd），因為進貨已換算為台幣結算
-  const purchaseNetTwd = purchases.net_twd ?? 0;
+  // D1：唯讀角色的進貨總額、毛利、毛利率為 null（遮蔽），顯示「—」。
+  const purchaseNetTwd = purchases.net_twd;
 
   return [
-    { label: '進貨總額', periodLabel: label, range, value: twdMoney(purchaseNetTwd), subtitle: `${purchases.count} 筆進貨（未稅，台幣總成本）`, tone: '' },
+    { label: '進貨總額', periodLabel: label, range, value: purchaseNetTwd == null ? '—' : twdMoney(purchaseNetTwd), subtitle: `${purchases.count} 筆進貨（未稅，台幣總成本）`, tone: '' },
     { label: '銷貨總額', periodLabel: label, range, value: twdMoney(sales.net), subtitle: `${sales.count} 筆銷貨（未稅）`, tone: 'is-accent' },
-    { label: '毛利', periodLabel: label, range, value: twdMoney(gross_profit), subtitle: `毛利率 ${margin}%`, tone: gross_profit < 0 ? 'is-danger' : '' },
+    { label: '毛利', periodLabel: label, range, value: gross_profit == null ? '—' : twdMoney(gross_profit), subtitle: margin == null ? '毛利率 —' : `毛利率 ${margin}%`, tone: gross_profit != null && gross_profit < 0 ? 'is-danger' : '' },
     { label: '待收款', periodLabel: label, range, value: twdMoney(receivable), subtitle: '本期未收款金額（含稅）', tone: Number(receivable) > 0 ? 'is-warn' : '' },
   ];
 }
@@ -168,7 +169,7 @@ export async function renderDashboard(element, params) {
         date: p.date,
         doc_no: p.doc_no,
         party: p.supplier_name,
-        amount: twdMoney(p.total_cost_twd),
+        amount: p.total_cost_twd == null ? '—' : twdMoney(p.total_cost_twd),
         hash: `#/purchases/${p.id}`,
       })),
       ...recentSales.map((s) => ({

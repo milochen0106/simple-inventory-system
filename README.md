@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.7.0**
+**目前版本：v1.8.1**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -47,6 +47,27 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - 拒絕時回 409 `PERIOD_LOCKED`，訊息與回應 details 含鎖定起訖期間（每月 26 日至次月 25 日）、鎖定帳單單號與狀態；拒絕嘗試會寫入 `audit_log`（action `reject`，含調整內容、目標期間與鎖定來源）。
 - 合法更正路徑（D5-7）：在目前未鎖定的期間新增一筆原因為 `correction` 的調整，並於備註註明原調整單號；沒有強制解鎖後門。
 
+## 身分驗證與角色（Sprint 2 D1）
+
+- **首次設定**：全新（或重建空白後）的資料庫第一次開啟時顯示設定頁，建立第一位管理者帳號（帳號 1–32 字元、不含空白，儲存時轉小寫；密碼至少 8 字元）。設定完成自動登入，之後不再出現設定頁。
+- **登入**：帳號不分大小寫；登入成功發放 HttpOnly 工作階段 Cookie（`SameSite=Lax`）。閒置 **8 小時**或自登入起 **24 小時**後須重新登入（滑動續期：有操作時自動延長閒置期限，但不超過 24 小時絕對上限）。
+- **角色**：
+  - **管理者**：全部功能，含使用者管理、備份匯出／還原、系統設定。
+  - **操作者**：日常進銷貨與查詢；不可管理使用者、不可匯出／還原備份、不可修改系統設定。
+  - **唯讀**：只能查詢，不可寫入；成本欄位遮蔽為「—」：平均成本、進貨單價、關稅、運費、總成本、毛利、利潤率等。單據編號、數量、金額總計不受影響。
+- **密碼規則**：密碼以 scrypt（N=16384、r=8、p=1）加鹽雜湊儲存，零 npm 依賴。自行變更密碼後，該帳號的其他工作階段全部失效，當次登入保留。
+- **重設密碼**：僅管理者可重設（設定頁 → 使用者管理）。重設後發放一組臨時密碼（只顯示一次）；使用臨時密碼登入後，必須先變更密碼才能使用其他功能。
+- **鎖定**：連續 **5 次**登入失敗，帳號鎖定 **15 分鐘**；管理者可在設定頁手動解鎖。唯一管理者被鎖或忘記密碼時，以本機指令碼處理（見下）；失敗次數與鎖定狀態寫入稽核紀錄。
+- **本機解鎖／重設**（只能在裝有資料庫的本機執行，等同實體存取）：
+  ```bash
+  node scripts/unlock-admin.mjs --list                          # 列出帳號與鎖定狀態
+  node scripts/unlock-admin.mjs <帳號>                          # 解鎖
+  node scripts/unlock-admin.mjs <帳號> --reset-password          # 解鎖並印出一次性臨時密碼
+  node scripts/unlock-admin.mjs <帳號> --db <資料庫路徑>         # 指定資料庫（預設 data/inventory.db）
+  ```
+- **稽核**：所有操作紀錄（`audit_log`）記下操作者帳號；D1 之前的舊紀錄 `user_id` 為空，保留原樣。未登入的請求不寫入稽核（避免前端探測灌爆紀錄），權限不足的拒絕會寫入。
+- **備份**：備份檔含使用者帳密雜湊，故備份匯出與還原皆限管理者。重建空白資料庫會一併清除帳號，系統回到首次設定。
+
 ## Architecture
 
 - **Zero npm dependencies**: Node.js built-in `node:sqlite` + `node:http` only
@@ -81,6 +102,8 @@ Then open `http://127.0.0.1:3847/`
 ├── server.mjs            # HTTP server entry point
 ├── src/
 │   ├── db.mjs            # SQLite connection, migration, transactions
+│   ├── auth.mjs          # scrypt password hashing, sessions, user management
+│   ├── auth-context.mjs  # AsyncLocalStorage: current user for audit logging
 │   ├── errors.mjs        # AppError class
 │   ├── schema.sql        # Database schema
 │   ├── backup.mjs        # Database backup (VACUUM INTO) + prune
@@ -95,6 +118,7 @@ Then open `http://127.0.0.1:3847/`
 │   │   └── stats.mjs     # dashboard, product history, party ledger
 │   └── http/
 │       ├── router.mjs    # minimal HTTP router
+│       ├── auth-routes.mjs # auth endpoints + login/setup/session/user APIs
 │       └── routes.mjs    # REST API endpoints
 ├── shared/
 │   └── domain.mjs        # shared money/tax/period calculations (Node + browser)
@@ -121,7 +145,8 @@ Then open `http://127.0.0.1:3847/`
 ├── runtime/              # node.exe (copied by make-runtime.ps1)
 ├── scripts/
 │   ├── make-runtime.ps1  # Copy node.exe to runtime/
-│   └── audit-money.mjs   # Read-only payable audit for backup copies
+│   ├── audit-money.mjs   # Read-only payable audit for backup copies
+│   └── unlock-admin.mjs  # Local unlock / password-reset CLI (D1)
 └── test/                 # Node.js built-in tests (node --test test/)
 ```
 

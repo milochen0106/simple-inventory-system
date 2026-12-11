@@ -196,7 +196,7 @@ export async function renderProducts(element, params) {
         el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec || '—'),
         el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
         stockCell,
-        el('td', { class: 'numeric' }, twdMoney(row.avg_cost_twd ?? 0)),
+        el('td', { class: 'numeric' }, row.avg_cost_twd == null ? '—' : twdMoney(row.avg_cost_twd)),
         el('td', { class: 'numeric' }, row.safety_stock.toString()),
         el('td', { class: 'numeric' }, row.recent_purchase_price != null ? money(row.recent_purchase_price) : '—'),
         el('td', { class: 'numeric' }, row.recent_sale_price != null ? money(row.recent_sale_price) : '—'),
@@ -334,7 +334,7 @@ export async function renderProductDetail(element, params) {
             detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
             detailItem('移動平均成本 (TWD)',
               el('span', { 'data-tooltip': '公式：(當前庫存 × 當前平均成本 + 新進貨數量 × 新進貨單成本) / 新庫存總量', class: 'mono' },
-                twdMoney(product.avg_cost_twd ?? 0)
+                product.avg_cost_twd == null ? '—' : twdMoney(product.avg_cost_twd)
               ),
           )
         ),
@@ -346,7 +346,7 @@ export async function renderProductDetail(element, params) {
             p.date,
             p.supplier_name,
             { text: `${p.qty} (${p.price_unit})`, numeric: true },
-            { text: money(p.unit_price_cny), numeric: true },
+            { text: p.unit_price_cny == null ? '—' : money(p.unit_price_cny), numeric: true },
             { text: p.exchange_rate?.toFixed(2) ?? '—', numeric: true },
           ]),
           '尚無進貨紀錄。'
@@ -359,7 +359,7 @@ export async function renderProductDetail(element, params) {
             s.customer_name,
             { text: `${s.qty} (${s.price_unit})`, numeric: true },
             { text: twdMoney(s.unit_price_twd), numeric: true },
-            { text: twdMoney(s.profit_cents), numeric: true },
+            { text: s.profit_cents == null ? '—' : twdMoney(s.profit_cents), numeric: true },
           ]),
           '尚無銷貨紀錄。'
         ),

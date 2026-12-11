@@ -7,7 +7,7 @@ import { SCHEMA_VERSION, migrate, tx, writeAudit } from './db.mjs';
 import { AppError } from './errors.mjs';
 
 const TABLES_PARENT_FIRST = [
-  'products', 'suppliers', 'customers', 'settings', 'doc_sequences',
+  'users', 'sessions', 'products', 'suppliers', 'customers', 'settings', 'doc_sequences',
   'purchases', 'sales', 'purchase_items', 'sale_items', 'inventory_adjustments',
   'statements', 'audit_log',
 ];

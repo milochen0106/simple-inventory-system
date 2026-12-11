@@ -5,10 +5,11 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
+import { getAuthUserId } from './auth-context.mjs';
 import { normalizeProductKey } from '../shared/domain.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -78,8 +79,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
     );
   }
 
-  // v5 遷移前自動備份（僅檔案型資料庫；VACUUM 不可在交易內執行）。
-  if (current > 0 && current < 5 && !skipPreMigrationBackup) {
+  // v5/v6 遷移前自動備份（僅檔案型資料庫；VACUUM 不可在交易內執行）。
+  if (current > 0 && current < SCHEMA_VERSION && !skipPreMigrationBackup) {
     const mainFile = db.prepare('PRAGMA database_list').all()
       .find((row) => row.name === 'main')?.file;
     if (mainFile) backupBeforeMigration(db);
@@ -111,6 +112,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       if (current < 4) migrateV4(db);
 
       if (current < 5) migrateV5(db);
+
+      if (current < 6) migrateV6(db);
 
       if (current < SCHEMA_VERSION) {
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -228,6 +231,42 @@ function migrateV5(db) {
       `[遷移] 發現 ${duplicates.length} 組重複商品主檔，norm_key 唯一索引暫緩建立，`
       + '請以商品合併流程人工確認後處理（設定 duplicate_products_pending）。',
     );
+  }
+}
+
+/**
+ * v6（D1）：新增 users / sessions 表；audit_log 新增 user_id 欄位。
+ * 全部 IF NOT EXISTS / 欄位存在檢查，冪等可重跑。既有 audit_log 紀錄
+ * 的 user_id 留 NULL；新寫入由 writeAudit 帶入目前使用者。
+ */
+function migrateV6(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+      username             TEXT    NOT NULL UNIQUE,
+      password_hash        TEXT    NOT NULL,
+      salt                 TEXT    NOT NULL,
+      role                 TEXT    NOT NULL DEFAULT 'operator'
+                                   CHECK (role IN ('admin', 'operator', 'reader')),
+      is_active            INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      password_must_change INTEGER NOT NULL DEFAULT 0 CHECK (password_must_change IN (0, 1)),
+      failed_attempts      INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+      locked_until         TEXT,
+      created_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id      INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+      token_hash   TEXT    NOT NULL UNIQUE,
+      created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      last_seen_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      expires_at   TEXT    NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id);
+  `);
+  if (!hasColumn(db, 'audit_log', 'user_id')) {
+    db.exec('ALTER TABLE audit_log ADD COLUMN user_id INTEGER');
   }
 }
 
@@ -404,19 +443,23 @@ export function nextDocNo(db, kind, date) {
 
 /**
  * 寫入稽核紀錄。before / after 以 JSON 字串儲存，null 存 NULL。
+ * user_id 優先取 entry.userId，否則取目前請求的驗證上下文（AsyncLocalStorage），
+ * 再無則為 NULL（例如 CLI 指令碼、遷移、還原流程）。
  *
  * @param {DatabaseSync} db
  * @param {{ action: string, table: string, recordId?: number|null,
- *           before?: unknown, after?: unknown, note?: string|null }} entry
+ *           before?: unknown, after?: unknown, note?: string|null,
+ *           userId?: number|null }} entry
  */
-export function writeAudit(db, { action, table, recordId = null, before = null, after = null, note = null }) {
+export function writeAudit(db, { action, table, recordId = null, before = null, after = null, note = null, userId = undefined }) {
   if (!action || !table) {
     throw new AppError('稽核紀錄缺少 action 或 table。', 'BAD_REQUEST', { action, table });
   }
 
+  const actorId = userId !== undefined ? userId : getAuthUserId();
   db.prepare(
-    `INSERT INTO audit_log (at, action, table_name, record_id, before_json, after_json, note)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO audit_log (at, action, table_name, record_id, before_json, after_json, note, user_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     nowIso(),
     action,
@@ -425,5 +468,6 @@ export function writeAudit(db, { action, table, recordId = null, before = null, 
     before == null ? null : JSON.stringify(before),
     after == null ? null : JSON.stringify(after),
     note ?? null,
+    actorId ?? null,
   );
 }

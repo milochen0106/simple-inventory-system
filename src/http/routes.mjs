@@ -172,6 +172,10 @@ const STATUS_BY_CODE = {
   SKU_INVALID: 400,
   SKU_REQUIRED: 400,
   SEED_DATA_PRESENT: 409,
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  PASSWORD_CHANGE_REQUIRED: 403,
+  SETUP_REQUIRED: 409,
 };
 
 /** 讀取請求 body（JSON），回傳解析後的物件；body 為空時回傳 {}. */
@@ -247,6 +251,36 @@ export function parseQuery(queryString) {
   return params;
 }
 
+/** D1：唯讀角色遮蔽的成本欄位（平均成本、進貨價、毛利相關）。 */
+const COST_FIELDS = new Set([
+  'avg_cost_twd', 'unit_price_cny', 'amount_cny', 'landed_unit_cost_twd',
+  'customs_duty_twd', 'freight_twd', 'total_cost_twd',
+  'subtotal_cny', 'tax_cny', 'total_cny',
+  'cost_twd', 'recent_purchase_price', 'profit_cents',
+]);
+
+/**
+ * D1：遞迴將資料中的成本欄位設為 null（保留鍵名，前端以「—」顯示）。
+ * 只對唯讀角色呼叫；管理者與操作者看到完整資料。
+ */
+function maskCosts(data) {
+  if (Array.isArray(data)) return data.map(maskCosts);
+  if (data && typeof data === 'object') {
+    const out = { ...data };
+    for (const key of Object.keys(out)) {
+      if (COST_FIELDS.has(key)) out[key] = null;
+      else if (out[key] && typeof out[key] === 'object') out[key] = maskCosts(out[key]);
+    }
+    return out;
+  }
+  return data;
+}
+
+/** D1：唯讀角色回傳遮蔽後資料，其他角色原樣回傳。 */
+function maskForReader(req, data) {
+  return req.user?.role === 'reader' ? maskCosts(data) : data;
+}
+
 /** 建立 routes：routerouter.add(...) 的全部呼叫集中在此。repo 物件必須包含所有 repo 函式。 */
 export function createRoutes({ router, repo, db }) {
   const r = repo;
@@ -262,7 +296,7 @@ export function createRoutes({ router, repo, db }) {
       sort: q.sort ?? '',
       dir: q.dir ?? '',
     });
-    sendJson(res, 200, { data: products });
+    sendJson(res, 200, { data: maskForReader(req, products) });
   });
 
   router.add('POST', '/api/products', async (req, res) => {
@@ -282,18 +316,18 @@ export function createRoutes({ router, repo, db }) {
 
   // D7：重複主檔清單（合併前人工確認）與合併端點。須註冊在 :id 路由之前。
   router.add('GET', '/api/products/duplicates', async (req, res, params) => {
-    sendJson(res, 200, { data: r.findDuplicateGroups(db) });
+    sendJson(res, 200, { data: maskForReader(req, r.findDuplicateGroups(db)) });
   });
 
   router.add('POST', '/api/products/merge', async (req, res) => {
     const body = await readJsonBody(req);
     const report = r.mergeProducts(db, Number(body.master_id), body.duplicate_ids);
     sendJson(res, 200, { data: report });
-  });
+  }, { roles: ['admin'] });
 
   router.add('GET', '/api/products/:id', async (req, res, params) => {
     const product = r.getProduct(db, Number(params.id));
-    sendJson(res, 200, { data: product });
+    sendJson(res, 200, { data: maskForReader(req, product) });
   });
 
   router.add('PUT', '/api/products/:id', async (req, res, params) => {
@@ -309,13 +343,13 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/products/:id/history', async (req, res, params) => {
     const history = r.productHistory(db, Number(params.id));
-    sendJson(res, 200, { data: history });
+    sendJson(res, 200, { data: maskForReader(req, history) });
   });
 
   // ---------- 庫存調整 ----------
   router.add('GET', '/api/inventory-adjustments', async (req, res) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    sendJson(res, 200, { data: r.listInventoryAdjustments(db, q) });
+    sendJson(res, 200, { data: maskForReader(req, r.listInventoryAdjustments(db, q)) });
   });
 
   router.add('POST', '/api/inventory-adjustments', async (req, res) => {
@@ -324,7 +358,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('GET', '/api/inventory-adjustments/:id', async (req, res, params) => {
-    sendJson(res, 200, { data: r.getInventoryAdjustment(db, Number(params.id)) });
+    sendJson(res, 200, { data: maskForReader(req, r.getInventoryAdjustment(db, Number(params.id))) });
   });
 
   router.add('PUT', '/api/inventory-adjustments/:id', async (req, res, params) => {
@@ -449,7 +483,7 @@ export function createRoutes({ router, repo, db }) {
       sort: q.sort ?? '',
       dir: q.dir ?? '',
     });
-    sendJson(res, 200, { data: purchases });
+    sendJson(res, 200, { data: maskForReader(req, purchases) });
   });
 
   router.add('POST', '/api/purchases', async (req, res) => {
@@ -472,7 +506,7 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/purchases/:id', async (req, res, params) => {
     const purchase = r.getPurchase(db, Number(params.id));
-    sendJson(res, 200, { data: purchase });
+    sendJson(res, 200, { data: maskForReader(req, purchase) });
   });
 
   router.add('PUT', '/api/purchases/:id', async (req, res, params) => {
@@ -501,7 +535,7 @@ export function createRoutes({ router, repo, db }) {
       sort: q.sort ?? '',
       dir: q.dir ?? '',
     });
-    sendJson(res, 200, { data: sales });
+    sendJson(res, 200, { data: maskForReader(req, sales) });
   });
 
   router.add('POST', '/api/sales', async (req, res) => {
@@ -518,7 +552,7 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/sales/:id', async (req, res, params) => {
     const sale = r.getSale(db, Number(params.id));
-    sendJson(res, 200, { data: sale });
+    sendJson(res, 200, { data: maskForReader(req, sale) });
   });
 
   router.add('PUT', '/api/sales/:id', async (req, res, params) => {
@@ -585,6 +619,12 @@ export function createRoutes({ router, repo, db }) {
     const d = new Date();
     const localToday = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     const dashboard = r.dashboard(db, q.today ?? localToday);
+    // D1：唯讀角色不看進貨成本與毛利（進貨總額、毛利、毛利率設為 null）。
+    if (req.user?.role === 'reader') {
+      dashboard.purchases = { net_cny: null, net_twd: null, count: dashboard.purchases.count };
+      dashboard.gross_profit = null;
+      dashboard.margin = null;
+    }
     sendJson(res, 200, { data: dashboard });
   });
 
@@ -595,6 +635,20 @@ export function createRoutes({ router, repo, db }) {
       from: q.from ?? '',
       to: q.to ?? '',
     });
+    // D1（Sprint 2 補遮蔽，Milo 2026-12-11 定案）：唯讀角色看供應商往來明細時，
+    // 進貨金額（net/tax/gross/twd/paid/balance）遮蔽為 null，否則可繞過進貨單的
+    // 成本遮蔽直接看到各供應商進貨總額；客戶明細為銷貨金額，不遮蔽。
+    // doc_no、date、rate、currency 保留。
+    if (req.user?.role === 'reader' && params.kind === 'supplier') {
+      const maskRow = (row) => ({ ...row, net: null, tax: null, gross: null, twd: null, paid: null });
+      sendJson(res, 200, {
+        data: {
+          rows: ledger.rows.map(maskRow),
+          totals: { ...ledger.totals, net: null, tax: null, gross: null, paid: null, balance: null },
+        },
+      });
+      return;
+    }
     sendJson(res, 200, { data: ledger });
   });
 
@@ -619,20 +673,20 @@ export function createRoutes({ router, repo, db }) {
       if (JSON.stringify(before) !== JSON.stringify(after)) writeAudit(db, { action: 'update', table: 'settings', before, after });
     });
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/backup', async (req, res) => {
     const dir = 'backups';
     const path = backupDb(db, dir);
     pruneBackups(dir, 7);
     sendJson(res, 200, { data: { path } });
-  });
+  }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/reset', async (req, res) => {
     const body = await readJsonBody(req);
     if (body.confirm !== '重建空白資料庫') throw new AppError('確認文字不符，未執行重設。', 'BAD_REQUEST');
     sendJson(res, 200, { data: resetDb(db, 'backups') });
-  });
+  }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/restore', async (req, res) => {
     const chunks = [];
@@ -652,7 +706,7 @@ export function createRoutes({ router, repo, db }) {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, { roles: ['admin'] });
 
   router.add('GET', '/api/settings/backup/download', async (req, res) => {
     const dir = 'backups';
@@ -677,7 +731,7 @@ export function createRoutes({ router, repo, db }) {
       'Content-Disposition': `attachment; filename="${encodeURIComponent(latest)}"`,
     });
     createReadStream(filePath).pipe(res);
-  });
+  }, { roles: ['admin'] });
 
   router.add('GET', '/api/settings/audit', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
@@ -686,7 +740,8 @@ export function createRoutes({ router, repo, db }) {
     const values = [];
     if (q.action) { where.push('action = ?'); values.push(q.action); }
     if (q.q?.trim()) { where.push('(table_name like ? or action like ? or coalesce(note, \'\') like ? or cast(record_id as text) like ?)'); const like = `%${q.q.trim()}%`; values.push(like, like, like, like); }
-    const rows = db.prepare(`select id, at, action, table_name, record_id, before_json, after_json, note from audit_log ${where.length ? `where ${where.join(' and ')}` : ''} order by at desc limit ?`).all(...values, limit);
+    const rows = db.prepare(`select a.id, a.at, a.action, a.table_name, a.record_id, a.before_json, a.after_json, a.note, a.user_id, u.username
+                                 from audit_log a left join users u on u.id = a.user_id ${where.length ? `where ${where.join(' and ')}` : ''} order by a.at desc limit ?`).all(...values, limit);
     sendJson(res, 200, { data: rows });
   });
 
@@ -711,6 +766,8 @@ export function createRoutes({ router, repo, db }) {
       filename = '進銷存-客戶.csv';
     } else if (type === 'purchases') {
       const rows = db.prepare(`select p.doc_no, p.date, s.name supplier_name, p.exchange_rate, p.tax_rate, p.tax_in_cost, p.customs_duty_twd, p.freight_twd, p.paid, p.note, pr.name product_name, pr.spec product_spec, pr.material product_material, pi.qty, pi.price_unit, pi.unit_price_cny, pi.note item_note from purchases p join suppliers s on s.id=p.supplier_id join purchase_items pi on pi.purchase_id=p.id join products pr on pr.id=pi.product_id order by p.date,p.id,pi.id`).all();
+      // D1：唯讀角色匯出進貨 CSV 時，進貨單價欄留空。
+      if (req.user?.role === 'reader') for (const row of rows) row.unit_price_cny = '';
       csv = toCsv(rows, ['doc_no', 'date', 'supplier_name', 'exchange_rate', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'note', 'product_name', 'product_spec', 'product_material', 'qty', 'price_unit', 'unit_price_cny', 'item_note']);
       filename = '進銷存-進貨單.csv';
     } else if (type === 'sales') {

@@ -87,7 +87,7 @@ test('restore migrates a legacy backup copy without modifying the uploaded sourc
   const file = backupDb(source, sourceDir);
   const target = openDb();
   const result = restoreDb(target, file, targetDir);
-  assert.equal(Number(target.prepare('PRAGMA user_version').get().user_version), 5);
+  assert.equal(Number(target.prepare('PRAGMA user_version').get().user_version), 6);
   assert.equal(Number(source.prepare('PRAGMA user_version').get().user_version), 3);
   assert.deepEqual(target.prepare('select name from products').all().map((r) => r.name), ['舊版備份商品']);
   // 還原時在副本上跑遷移：舊商品回填 SKU，來源檔不受影響

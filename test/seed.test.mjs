@@ -11,6 +11,7 @@ import { createProduct } from '../src/repo/products.mjs';
 import { createPurchase } from '../src/repo/purchases.mjs';
 import { createSale } from '../src/repo/sales.mjs';
 import { startServer } from '../server.mjs';
+import { setupAdmin, login } from './auth-helper.mjs';
 
 function count(db, table) {
   return Number(db.prepare(`select count(*) as c from ${table}`).get().c);
@@ -53,8 +54,10 @@ test('D2-T2b: real data survives a server restart; no demo data is added on rest
   const dbFile = join(tmpDir, 'test.db');
   let server = await startServer({ dbFile, port: 0, openBrowser: false });
   const baseUrl = `http://127.0.0.1:${server.port}`;
+  // D1：以管理者身分登入後執行。
+  const { cookie } = await setupAdmin(baseUrl);
   const post = (path, body) => fetch(`${baseUrl}${path}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
   });
   const productId = (await (await post('/api/products', { name: '真實商品', spec: 'R-1' })).json()).data.id;
   const supplierId = (await (await post('/api/suppliers', { name: '真實供應商', payment_type: 'monthly' })).json()).data.id;
@@ -69,12 +72,15 @@ test('D2-T2b: real data survives a server restart; no demo data is added on rest
   server = await startServer({ dbFile, port: 0, openBrowser: false });
   try {
     const baseUrl2 = `http://127.0.0.1:${server.port}`;
-    const products = await (await fetch(`${baseUrl2}/api/products`)).json();
+    // 重啟後帳號仍在，重新登入取得工作階段。
+    const { cookie: cookie2 } = await login(baseUrl2, 'admin', 'Admin1234');
+    const get2 = (path) => fetch(`${baseUrl2}${path}`, { headers: { Cookie: cookie2 } });
+    const products = await (await get2('/api/products')).json();
     assert.equal(products.data.length, 1);
     assert.equal(products.data[0].name, '真實商品');
-    const purchases = await (await fetch(`${baseUrl2}/api/purchases`)).json();
+    const purchases = await (await get2('/api/purchases')).json();
     assert.equal(purchases.data.length, 1);
-    const dash = await (await fetch(`${baseUrl2}/api/dashboard`)).json();
+    const dash = await (await get2('/api/dashboard')).json();
     assert.equal(dash.data.demo_seed_warning.present, false);
   } finally {
     await server.close();

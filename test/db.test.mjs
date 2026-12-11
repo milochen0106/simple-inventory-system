@@ -43,7 +43,7 @@ test('v2 to current migration preserves documents and adds replay features with 
   db.exec('PRAGMA user_version = 2');
 
   assert.doesNotThrow(() => migrate(db));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
   // v5（D7）：既有商品回填 SKU 與正規化鍵，並建立唯一索引
   const migrated = db.prepare('select sku, norm_key from products where id = 1').get();
   assert.equal(migrated.sku, 'SKU-000001');

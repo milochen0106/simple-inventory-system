@@ -1743,3 +1743,77 @@ tr.row-selected:hover td {
   visibility: visible;
   opacity: 1;
 }
+
+/* 登入／首次設定／變更密碼頁（D1，Sprint 2） */
+.auth-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+.auth-card {
+  width: min(420px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 28px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+}
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.auth-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: var(--primary);
+  color: #fff;
+  font-size: 20px;
+  font-weight: 700;
+}
+.auth-brand-name {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.auth-brand-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+.auth-title {
+  font-size: 20px;
+  margin: 0 0 8px 0;
+  color: var(--ink);
+}
+.auth-subtitle {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+  margin: 0 0 20px 0;
+}
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.auth-field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+.auth-field input {
+  width: 100%;
+}

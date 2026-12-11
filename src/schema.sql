@@ -193,8 +193,38 @@ CREATE TABLE IF NOT EXISTS audit_log (
   record_id   INTEGER,
   before_json TEXT,
   after_json  TEXT,
-  note        TEXT
+  note        TEXT,
+  user_id     INTEGER                                               -- D1：執行者（users.id），舊紀錄為 NULL
 );
+
+-- ─────────────────────────────── 身分驗證（D1，SCHEMA v6） ───────────────────────────────
+
+CREATE TABLE IF NOT EXISTS users (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  username             TEXT    NOT NULL UNIQUE,                     -- 一律存小寫，登入時不區分大小寫
+  password_hash        TEXT    NOT NULL,                            -- scrypt 雜湊（hex），絕非明文
+  salt                 TEXT    NOT NULL,                            -- 64 位元組隨機鹽（hex）
+  role                 TEXT    NOT NULL DEFAULT 'operator'
+                               CHECK (role IN ('admin', 'operator', 'reader')),
+  is_active            INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  password_must_change INTEGER NOT NULL DEFAULT 0 CHECK (password_must_change IN (0, 1)),
+  failed_attempts      INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+  locked_until         TEXT,                                        -- ISO 8601 UTC，NULL 表示未鎖定
+  created_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id     INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  token_hash  TEXT    NOT NULL UNIQUE,                              -- 工作階段 token 的 SHA-256（hex），token 本身只出現在 Cookie
+  created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  last_seen_at TEXT   NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  expires_at  TEXT    NOT NULL                                      -- 閒置逾時（滑動續期），但不超過 created_at + 24 小時
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id
+  ON sessions (user_id);
 
 -- ─────────────────────────────── 索引 ───────────────────────────────
 

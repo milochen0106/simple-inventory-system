@@ -3,14 +3,37 @@ import { api } from '../lib/api.mjs';
 import { el, money, mount, confirmDialog, alertDialog } from '../lib/dom.mjs';
 
 export async function render(element, params) {
+  // D1：變更密碼
+  const currentPwInput = el('input', { type: 'password', autocomplete: 'current-password', placeholder: '目前密碼' });
+  const newPwInput = el('input', { type: 'password', autocomplete: 'new-password', placeholder: '新密碼（至少 8 字元）' });
+  const confirmPwInput = el('input', { type: 'password', autocomplete: 'new-password', placeholder: '再輸入一次新密碼' });
+  const pwMsg = el('span', { style: { fontSize: '13px', color: 'var(--primary)', display: 'none' } }, '');
+
+  // D1：使用者管理（限管理者）與工作階段
+  const usersWrap = el('div', { id: 'users-wrap' },
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+  );
+  const sessionsWrap = el('div', { id: 'sessions-wrap' },
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
+  );
+  const newUsernameInput = el('input', { type: 'text', placeholder: '使用者名稱' });
+  const newUserPwInput = el('input', { type: 'password', placeholder: '密碼（至少 8 字元）' });
+  const newUserRoleSelect = el('select', {},
+    el('option', { value: 'operator' }, '操作者'),
+    el('option', { value: 'reader' }, '唯讀'),
+    el('option', { value: 'admin' }, '管理者'),
+  );
+
   element.replaceChildren(
     el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')),
   );
 
-  // 載入設定
+  // 載入設定與目前使用者（D1：決定顯示哪些管理功能）。
   let settings = {};
+  let me = null;
   try {
     settings = (await api.get('/api/settings')) || {};
+    me = (await api.get('/api/auth/me'))?.user ?? null;
   } catch (err) {
     element.replaceChildren(
       el('div', { class: 'empty-state' },
@@ -70,6 +93,7 @@ export async function render(element, params) {
       el('div', { style: { marginTop: '20px', display: 'flex', gap: '10px', alignItems: 'center' } },
         el('button', {
           class: 'btn btn-primary',
+          disabled: me?.role !== 'admin',
           onclick: async () => {
             saveMsg.style.display = 'none';
             try {
@@ -94,6 +118,85 @@ export async function render(element, params) {
     ),
 
     el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '變更密碼'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
+        '變更密碼後，其他裝置上的工作階段會全部失效，只保留這次登入。',
+      ),
+      el('div', { class: 'form-grid', style: { padding: '0', border: 'none', boxShadow: 'none', background: 'transparent' } },
+        field('目前密碼', currentPwInput),
+        field('新密碼', newPwInput),
+        field('確認新密碼', confirmPwInput),
+      ),
+      el('div', { style: { marginTop: '20px', display: 'flex', gap: '10px', alignItems: 'center' } },
+        el('button', {
+          class: 'btn btn-primary',
+          onclick: async () => {
+            pwMsg.style.display = 'none';
+            if (newPwInput.value !== confirmPwInput.value) {
+              await alertDialog({ title: '變更失敗', message: '兩次輸入的新密碼不一致。', tone: 'error' });
+              return;
+            }
+            try {
+              await api.post('/api/auth/change-password', {
+                current_password: currentPwInput.value,
+                new_password: newPwInput.value,
+              });
+              currentPwInput.value = '';
+              newPwInput.value = '';
+              confirmPwInput.value = '';
+              pwMsg.textContent = '密碼已變更。';
+              pwMsg.style.display = 'inline';
+              setTimeout(() => { pwMsg.style.display = 'none'; }, 2500);
+            } catch (err) {
+              await alertDialog({ title: '變更失敗', message: err.message || '變更密碼失敗', tone: 'error' });
+            }
+          },
+        }, '變更密碼'),
+        pwMsg,
+      ),
+    ),
+
+    ...(me?.role === 'admin' ? [el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '使用者管理'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
+        '只有管理者可以建立使用者、重設密碼、解鎖、停用或刪除帳號。重設密碼會產生一次性臨時密碼，對方下次登入時須立即變更。',
+      ),
+      el('div', { class: 'form-grid', style: { padding: '0', border: 'none', boxShadow: 'none', background: 'transparent' } },
+        field('使用者名稱', newUsernameInput),
+        field('密碼', newUserPwInput),
+        field('角色', newUserRoleSelect),
+      ),
+      el('div', { style: { margin: '16px 0', display: 'flex', gap: '10px', alignItems: 'center' } },
+        el('button', {
+          class: 'btn btn-primary',
+          onclick: async () => {
+            try {
+              await api.post('/api/users', {
+                username: newUsernameInput.value,
+                password: newUserPwInput.value,
+                role: newUserRoleSelect.value,
+              });
+              newUsernameInput.value = '';
+              newUserPwInput.value = '';
+              await loadUsers();
+            } catch (err) {
+              await alertDialog({ title: '建立失敗', message: err.message || '建立使用者失敗', tone: 'error' });
+            }
+          },
+        }, '建立使用者'),
+      ),
+      usersWrap,
+    )] : []),
+
+    el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '工作階段'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
+        me?.role === 'admin' ? '全部使用者的登入工作階段；撤銷後該工作階段立即失效。' : '我目前登入的工作階段；撤銷後該工作階段立即失效。',
+      ),
+      sessionsWrap,
+    ),
+
+    el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料庫備份'),
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
         '備份至 backups/ 目錄，檔名含時間戳記。系統會自動保留最近 7 份備份。'
@@ -111,6 +214,7 @@ export async function render(element, params) {
       el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
         el('button', {
           class: 'btn btn-primary',
+          disabled: me?.role !== 'admin',
           onclick: async () => {
             try {
               const data = await api.post('/api/settings/backup', {});
@@ -125,6 +229,7 @@ export async function render(element, params) {
         }, '立即備份'),
         el('button', {
           class: 'btn btn-ghost',
+          disabled: me?.role !== 'admin',
           onclick: async () => {
             try {
               const res = await fetch('/api/settings/backup/download');
@@ -145,6 +250,7 @@ export async function render(element, params) {
         }, '下載備份'),
         el('button', {
           class: 'btn btn-danger',
+          disabled: me?.role !== 'admin',
           onclick: async () => {
             const rebuildConfirm = el('input', { type: 'text', placeholder: '輸入「重建空白資料庫」以確認', style: { width: '100%', marginTop: '8px' } });
             const dlg = el('div', { class: 'modal-overlay', onclick: (ev) => { if (ev.target === dlg) dlg.remove(); } },
@@ -179,7 +285,7 @@ export async function render(element, params) {
           },
         }, '重建空白資料庫'),
         restoreFile,
-        el('button', { class: 'btn btn-ghost', onclick: async () => {
+        el('button', { class: 'btn btn-ghost', disabled: me?.role !== 'admin', onclick: async () => {
           const file = restoreFile.files?.[0];
           if (!file) return await alertDialog({ title: '尚未選擇檔案', message: '請先選擇 SQLite 備份檔。', tone: 'error' });
           const ok = await confirmDialog({
@@ -329,6 +435,7 @@ export async function render(element, params) {
                 el('th', {}, '動作'),
                 el('th', {}, '資料表'),
                 el('th', { class: 'numeric' }, '記錄 ID'),
+                el('th', {}, '使用者'),
                 el('th', {}, '備註'),
                 el('th', {}, '變更內容'),
               )
@@ -339,6 +446,7 @@ export async function render(element, params) {
                 el('td', {}, el('span', { class: 'badge badge-muted' }, row.action)),
                 el('td', { class: 'mono', style: { fontSize: '13px' } }, row.table_name),
                 el('td', { class: 'numeric' }, row.record_id ?? '—'),
+                el('td', {}, row.username ?? '—'),
                 el('td', { style: { color: 'var(--muted)', fontSize: '13px' } }, row.note ?? '—'),
                 el('td', {}, el('details', {}, el('summary', {}, '查看前後值'), el('pre', { class: 'audit-json' },
                   `修改前：\n${prettyJson(row.before_json)}\n\n修改後：\n${prettyJson(row.after_json)}`))),
@@ -354,6 +462,80 @@ export async function render(element, params) {
     );
   }
   }
+  // D1：載入使用者列表（限管理者）
+  async function loadUsers() {
+    if (me?.role !== 'admin') return;
+    try {
+      const users = (await api.get('/api/users')) || [];
+      usersWrap.replaceChildren(
+        el('div', { class: 'table-wrap' },
+          el('table', {},
+            el('thead', {}, el('tr', {}, el('th', {}, '使用者'), el('th', {}, '角色'), el('th', {}, '狀態'), el('th', {}, '失敗次數'), el('th', {}, '鎖定'), el('th', {}, '操作'))),
+            el('tbody', {}, ...users.map((u) => el('tr', {},
+              el('td', { style: { fontWeight: '600' } }, u.username),
+              el('td', {}, { admin: '管理者', operator: '操作者', reader: '唯讀' }[u.role] || u.role),
+              el('td', {}, u.is_active ? '啟用' : '停用'),
+              el('td', { class: 'numeric' }, String(u.failed_attempts)),
+              el('td', {}, u.locked_until && Date.parse(u.locked_until) > Date.now() ? `鎖定至 ${u.locked_until}` : '—'),
+              el('td', {}, el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                el('button', { class: 'btn btn-ghost btn-sm', onclick: async () => {
+                  try {
+                    const r = await api.post(`/api/users/${u.id}/reset-password`, {});
+                    await alertDialog({ title: '臨時密碼', message: `使用者「${u.username}」的臨時密碼（只顯示一次）：${r.temp_password}\n請轉告對方以此登入，登入後須立即變更密碼。` });
+                    await loadUsers();
+                  } catch (err) { await alertDialog({ title: '重設失敗', message: err.message, tone: 'error' }); }
+                } }, '重設密碼'),
+                el('button', { class: 'btn btn-ghost btn-sm', disabled: !(u.locked_until && Date.parse(u.locked_until) > Date.now()) && u.failed_attempts === 0, onclick: async () => {
+                  try { await api.post(`/api/users/${u.id}/unlock`, {}); await loadUsers(); } catch (err) { await alertDialog({ title: '解鎖失敗', message: err.message, tone: 'error' }); }
+                } }, '解鎖'),
+                el('button', { class: 'btn btn-ghost btn-sm', disabled: u.id === me.id, onclick: async () => {
+                  try { await api.put(`/api/users/${u.id}`, { is_active: u.is_active ? 0 : 1 }); await loadUsers(); } catch (err) { await alertDialog({ title: '操作失敗', message: err.message, tone: 'error' }); }
+                } }, u.is_active ? '停用' : '啟用'),
+                el('button', { class: 'btn btn-danger btn-sm', disabled: u.id === me.id, onclick: async () => {
+                  const ok = await confirmDialog({ title: '確認刪除使用者', message: `確定要刪除使用者「${u.username}」嗎？此操作無法復原。`, confirmText: '確認刪除', danger: true });
+                  if (!ok) return;
+                  try { await api.del(`/api/users/${u.id}`); await loadUsers(); } catch (err) { await alertDialog({ title: '刪除失敗', message: err.message, tone: 'error' }); }
+                } }, '刪除'),
+              )),
+            ))),
+          ),
+        ),
+      );
+    } catch (err) {
+      usersWrap.replaceChildren(el('div', { class: 'field-error' }, `載入使用者失敗：${err.message}`));
+    }
+  }
+
+  // D1：載入工作階段列表（管理者看全部，一般使用者只看自己的）
+  async function loadSessions() {
+    try {
+      const sessions = (await api.get('/api/auth/sessions')) || [];
+      if (sessions.length === 0) {
+        sessionsWrap.replaceChildren(el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '目前沒有有效的工作階段。')));
+        return;
+      }
+      sessionsWrap.replaceChildren(
+        el('div', { class: 'table-wrap' },
+          el('table', {},
+            el('thead', {}, el('tr', {}, el('th', {}, '使用者'), el('th', {}, '建立時間'), el('th', {}, '最後活動'), el('th', {}, '到期時間'), el('th', {}, '操作'))),
+            el('tbody', {}, ...sessions.map((s) => el('tr', {},
+              el('td', { style: { fontWeight: '600' } }, s.username),
+              el('td', { style: { fontSize: '13px' } }, s.created_at),
+              el('td', { style: { fontSize: '13px' } }, s.last_seen_at),
+              el('td', { style: { fontSize: '13px' } }, s.expires_at),
+              el('td', {}, el('button', { class: 'btn btn-ghost btn-sm', onclick: async () => {
+                try { await api.del(`/api/auth/sessions/${s.id}`); await loadSessions(); } catch (err) { await alertDialog({ title: '撤銷失敗', message: err.message, tone: 'error' }); }
+              } }, '撤銷')),
+            ))),
+          ),
+        ),
+      );
+    } catch (err) {
+      sessionsWrap.replaceChildren(el('div', { class: 'field-error' }, `載入工作階段失敗：${err.message}`));
+    }
+  }
+  loadUsers();
+  loadSessions();
   loadAudit();
   auditSearch.addEventListener('keydown', (event) => { if (event.key === 'Enter') loadAudit(); });
 

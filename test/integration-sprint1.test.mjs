@@ -14,6 +14,7 @@ import { createSale } from '../src/repo/sales.mjs';
 import { createStatement, setStatementStatus } from '../src/repo/statements.mjs';
 import { createInventoryAdjustment } from '../src/repo/inventory-adjustments.mjs';
 import { startServer } from '../server.mjs';
+import { setupAdmin } from './auth-helper.mjs';
 
 function tmpDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -23,10 +24,12 @@ test('INT-1: fresh deploy — empty start, real product with SKU, purchase, sale
   const dir = tmpDir('inv-int1-');
   const { port, close } = await startServer({ dbFile: join(dir, 'test.db'), port: 0, openBrowser: false });
   const baseUrl = `http://127.0.0.1:${port}`;
+  // D1：以管理者身分登入後執行。
+  const { cookie } = await setupAdmin(baseUrl);
   const post = (path, body) => fetch(`${baseUrl}${path}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
   });
-  const get = (path) => fetch(`${baseUrl}${path}`).then((r) => r.json());
+  const get = (path) => fetch(`${baseUrl}${path}`, { headers: { Cookie: cookie } }).then((r) => r.json());
   try {
     // 全程無示範資料
     const empty = await get('/api/products');
@@ -78,10 +81,12 @@ test('INT-2: after INT-1 — adjustment in the issued period and duplicate produ
   const dir = tmpDir('inv-int2-');
   const { port, close } = await startServer({ dbFile: join(dir, 'test.db'), port: 0, openBrowser: false });
   const baseUrl = `http://127.0.0.1:${port}`;
+  // D1：以管理者身分登入後執行。
+  const { cookie } = await setupAdmin(baseUrl);
   const post = (path, body) => fetch(`${baseUrl}${path}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
   });
-  const get = (path) => fetch(`${baseUrl}${path}`).then((r) => r.json());
+  const get = (path) => fetch(`${baseUrl}${path}`, { headers: { Cookie: cookie } }).then((r) => r.json());
   try {
     const supplierId = (await (await post('/api/suppliers', { name: '真實供應商', payment_type: 'monthly' })).json()).data.id;
     const customerId = (await (await post('/api/customers', { name: '真實客戶' })).json()).data.id;
@@ -159,7 +164,7 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   let db;
   try {
     db = openDb(dbFile);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
     assert.ok(existsSync(join(backupDir, '')) || existsSync(backupDir), '遷移前應自動備份');
     // 示範警示出現
     const detected = detectSeedData(db);
@@ -233,7 +238,7 @@ test('INT-4: backup/restore drill — restore the INT-3 result elsewhere, re-run
   const target = openDb(targetFile);
   const result = restoreDb(target, backupPath, backupDir);
   assert.ok(existsSync(result.backupPath), '還原前應自動備份目標庫');
-  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 5);
+  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 6);
   assert.equal(getProduct(target, productId).stock_qty, 80);
   assert.equal(getProduct(target, productId).sku, 'UN-27355');
   assert.equal(target.prepare('select count(*) c from sales').get().c, 1);

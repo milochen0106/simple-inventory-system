@@ -247,7 +247,7 @@ export async function renderPurchases(element, params) {
       el('td', { class: 'numeric' }, money(p.subtotal_cny)),
       el('td', { class: 'numeric' }, money(p.tax_cny)),
       el('td', { class: 'numeric' }, money(p.total_cny)),
-      el('td', { class: 'numeric' }, twdMoney(p.total_cost_twd)),
+      el('td', { class: 'numeric' }, p.total_cost_twd == null ? '—' : twdMoney(p.total_cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-purchase', style: { marginRight: '6px' } }, '進貨'),
         el('span', { class: p.paid ? 'badge badge-ok' : 'badge badge-warn' }, p.paid ? '已付款' : '未付款'),

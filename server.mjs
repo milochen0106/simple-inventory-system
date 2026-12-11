@@ -12,7 +12,10 @@ import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter } from './src/http/router.mjs';
 import { createRoutes, sendJson, sendError } from './src/http/routes.mjs';
-import { openDb, migrate } from './src/db.mjs';
+import { createAuthRoutes, parseSessionCookie, setSessionCookie } from './src/http/auth-routes.mjs';
+import { openDb, migrate, writeAudit } from './src/db.mjs';
+import { isSetupRequired, validateSession } from './src/auth.mjs';
+import { runAuthContext } from './src/auth-context.mjs';
 import * as productsRepo from './src/repo/products.mjs';
 import * as partiesRepo from './src/repo/parties.mjs';
 import * as purchasesRepo from './src/repo/purchases.mjs';
@@ -66,6 +69,7 @@ export function createApp({ db }) {
   const repo = createRepo(db);
   const router = createRouter();
   createRoutes({ router, repo, db });
+  createAuthRoutes({ router, db });
 
   return async (req, res) => {
     const origin = req.headers.origin;
@@ -77,6 +81,89 @@ export function createApp({ db }) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    const pathname = req.url.split('?')[0];
+
+    // D1：/api/* 驗證守門（唯一分派點）。未登入回 401、權限不足回 403；
+    // 401（無工作階段／逾時）不寫稽核，避免前端探測造成紀錄氾濫，
+    // 403（角色不足）與登入事件則寫入 audit_log。
+    if (pathname.startsWith('/api/')) {
+      const match = router.match(req.method, req.url);
+
+      // 公開端點：健康檢查、狀態查詢、首次設定、登入、登出。
+      if (match?.roles === 'public') {
+        const token = parseSessionCookie(req);
+        const validated = validateSession(db, token);
+        if (validated) {
+          req.user = validated.user;
+          req.session = validated.session;
+        }
+        try {
+          await runAuthContext(req.user ?? null, () => match.handler(req, res, match.params));
+        } catch (err) {
+          sendError(res, err);
+        }
+        return;
+      }
+
+      // D1-6：尚未建立任何使用者時，除登入／設定端點外一律拒絕。
+      if (isSetupRequired(db)) {
+        sendJson(res, 409, { error: '尚未建立管理者帳號，請先完成首次設定。', details: { code: 'SETUP_REQUIRED' } });
+        return;
+      }
+
+      const token = parseSessionCookie(req);
+      const validated = validateSession(db, token);
+      if (!validated) {
+        sendJson(res, 401, { error: '請先登入。' });
+        return;
+      }
+      req.user = validated.user;
+      req.session = validated.session;
+      // 滑動續期：token 不變，重發 Cookie 更新 Max-Age。
+      setSessionCookie(res, token, (Date.parse(validated.session.expires_at) - Date.now()) / 1000);
+
+      // 強制變更密碼期間，只放行變更密碼、查詢自己、登出與狀態查詢。
+      if (validated.user.password_must_change) {
+        const allowed = new Set([
+          'POST /api/auth/change-password',
+          'GET /api/auth/me',
+          'POST /api/auth/logout',
+          'GET /api/auth/status',
+        ]);
+        if (!allowed.has(`${req.method} ${pathname}`)) {
+          sendJson(res, 403, { error: '請先變更密碼再繼續操作。', details: { code: 'PASSWORD_CHANGE_REQUIRED' } });
+          return;
+        }
+      }
+
+      if (!match) {
+        sendJson(res, 404, { error: '找不到此路徑' });
+        return;
+      }
+
+      // 角色檢查：路由有指定 roles 則用之；否則 GET 限登入者、寫入限 operator 以上。
+      const roles = match.roles ?? (req.method === 'GET'
+        ? ['admin', 'operator', 'reader']
+        : ['admin', 'operator']);
+      if (!roles.includes(req.user.role)) {
+        writeAudit(db, {
+          action: 'forbidden',
+          table: 'api',
+          note: `${req.method} ${pathname}：角色 ${req.user.role} 無權限。`,
+          userId: req.user.id,
+        });
+        sendJson(res, 403, { error: '此帳號沒有執行此操作的權限。' });
+        return;
+      }
+
+      try {
+        await runAuthContext(req.user, () => match.handler(req, res, match.params));
+      } catch (err) {
+        sendError(res, err);
+      }
       return;
     }
 

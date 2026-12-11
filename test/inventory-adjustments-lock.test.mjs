@@ -17,6 +17,7 @@ import {
   updateInventoryAdjustment,
 } from '../src/repo/inventory-adjustments.mjs';
 import { startServer } from '../server.mjs';
+import { setupAdmin } from './auth-helper.mjs';
 
 function setup() {
   const db = openDb();
@@ -209,8 +210,10 @@ test('D5-HTTP: locked adjustment create returns HTTP 409 with period and stateme
   const { port, close } = await startServer({ dbFile: join(tmpDir, 'test.db'), port: 0, openBrowser: false });
   const baseUrl = `http://127.0.0.1:${port}`;
   try {
+    // D1：以管理者身分登入後執行。
+    const { cookie } = await setupAdmin(baseUrl);
     const post = (path, body) => fetch(`${baseUrl}${path}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(body),
     });
     const productId = (await (await post('/api/products', { name: 'O-Ring', spec: '10*2' })).json()).data.id;
     const supplierId = (await (await post('/api/suppliers', { name: '供應商', payment_type: 'monthly' })).json()).data.id;

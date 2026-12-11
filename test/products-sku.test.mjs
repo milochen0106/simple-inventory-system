@@ -18,6 +18,7 @@ import { normalizeProductKey } from '../shared/domain.mjs';
 import { createParty } from '../src/repo/parties.mjs';
 import { createPurchase } from '../src/repo/purchases.mjs';
 import { startServer } from '../server.mjs';
+import { setupAdmin, authedFetch } from './auth-helper.mjs';
 
 function purchase(db, supplierId, productId, qty, unitPriceCny) {
   return createPurchase(db, {
@@ -165,7 +166,7 @@ test('D7-T9: migration defers the norm_key unique index while duplicates exist, 
     values ('O-Ring', '20*2.4', 'NBR', 'pcs', 0, 0, 0, null, 1, 'OR-002', null, ?)
   `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR'));
   assert.doesNotThrow(() => migrate(db));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
   assert.equal(db.prepare("select name from sqlite_master where type='index' and name='idx_products_norm_key'").get(), undefined);
   assert.ok(db.prepare("select value from settings where key='duplicate_products_pending'").get());
 
@@ -179,27 +180,30 @@ test('D7-T7: CSV import with an existing SKU skips the row instead of creating a
   const tmpDir = mkdtempSync(join(tmpdir(), 'inv-sku-csv-'));
   const { port, close } = await startServer({ dbFile: join(tmpDir, 'test.db'), port: 0, openBrowser: false });
   const baseUrl = `http://127.0.0.1:${port}`;
+  // D1：以管理者身分登入後執行。
+  const { cookie } = await setupAdmin(baseUrl);
+  const authFetch = authedFetch(cookie);
   try {
-    const create = await fetch(`${baseUrl}/api/products`, {
+    const create = await authFetch(`${baseUrl}/api/products`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'O-Ring', spec: '20*2.4', material: 'NBR', sku: 'OR-001' }),
     });
     assert.equal(create.status, 200);
     // 同一 SKU、不同品名：應以 SKU 命中既有商品而略過，不產生新商品
     const csv = 'sku,name,spec,material\nOR-001,其他品名,20*2.4,NBR\nOR-002,Y-Ring,35*5,FKM\n';
-    const preview = await fetch(`${baseUrl}/api/settings/csv/preview?type=products`, {
+    const preview = await authFetch(`${baseUrl}/api/settings/csv/preview?type=products`, {
       method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: csv,
     });
     assert.equal(preview.status, 200);
     const previewBody = await preview.json();
     assert.equal(previewBody.data.ready, 1);
     assert.equal(previewBody.data.skipped, 1);
-    const importRes = await fetch(`${baseUrl}/api/settings/csv/import?type=products&confirm=1`, {
+    const importRes = await authFetch(`${baseUrl}/api/settings/csv/import?type=products&confirm=1`, {
       method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: csv,
     });
     assert.equal(importRes.status, 200);
     assert.equal((await importRes.json()).data.imported, 1);
-    const list = await (await fetch(`${baseUrl}/api/products?includeInactive=true`)).json();
+    const list = await (await authFetch(`${baseUrl}/api/products?includeInactive=true`)).json();
     assert.equal(list.data.length, 2);
     assert.ok(list.data.some((item) => item.sku === 'OR-001' && item.name === 'O-Ring'));
     assert.ok(list.data.some((item) => item.sku === 'OR-002' && item.name === 'Y-Ring'));
@@ -212,13 +216,16 @@ test('D7-HTTP: duplicate create returns 409 PRODUCT_DUPLICATE; merge endpoint wo
   const tmpDir = mkdtempSync(join(tmpdir(), 'inv-sku-http-'));
   const { port, close } = await startServer({ dbFile: join(tmpDir, 'test.db'), port: 0, openBrowser: false });
   const baseUrl = `http://127.0.0.1:${port}`;
+  // D1：以管理者身分登入後執行。
+  const { cookie } = await setupAdmin(baseUrl);
+  const authFetch = authedFetch(cookie);
   try {
-    const create = await fetch(`${baseUrl}/api/products`, {
+    const create = await authFetch(`${baseUrl}/api/products`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'O-Ring', spec: '20*2.4', material: 'NBR', sku: 'OR-001' }),
     });
     assert.equal(create.status, 200);
-    const dup = await fetch(`${baseUrl}/api/products`, {
+    const dup = await authFetch(`${baseUrl}/api/products`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'o-ring', spec: '20*2.4', material: 'nbr' }),
     });
@@ -226,10 +233,10 @@ test('D7-HTTP: duplicate create returns 409 PRODUCT_DUPLICATE; merge endpoint wo
     const dupBody = await dup.json();
     assert.equal(dupBody.details?.existing_sku, 'OR-001');
 
-    const list = await (await fetch(`${baseUrl}/api/products?q=OR-001`)).json();
+    const list = await (await authFetch(`${baseUrl}/api/products?q=OR-001`)).json();
     assert.equal(list.data.length, 1);
 
-    const dupList = await (await fetch(`${baseUrl}/api/products/duplicates`)).json();
+    const dupList = await (await authFetch(`${baseUrl}/api/products/duplicates`)).json();
     assert.deepEqual(dupList.data, []);
   } finally {
     await close();

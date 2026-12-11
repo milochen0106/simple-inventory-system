@@ -48,7 +48,7 @@ function navIcon(name) {
   return span;
 }
 
-function buildNav() {
+function buildNav(user) {
   const items = NAV_ITEMS.map((item) => {
     const link = el('a', {
       href: item.hash,
@@ -75,7 +75,17 @@ function buildNav() {
     el('div', { class: 'nav-footer' },
       el('span', { class: 'nav-footer-meta' }, '零依賴 · 本機資料'),
       el('div', { class: 'nav-footer-row' },
-        el('span', { class: 'nav-footer-ver' }, 'v1.7.0 離線版'),
+        el('span', { class: 'nav-footer-meta' }, user ? `${user.username}（${{ admin: '管理者', operator: '操作者', reader: '唯讀' }[user.role] || user.role}）` : ''),
+        el('button', {
+          class: 'theme-toggle', type: 'button', 'aria-label': '登出',
+          onclick: async () => {
+            try { await api.post('/api/auth/logout', {}); } catch { /* 已登出時忽略 */ }
+            location.hash = '#/login';
+          },
+        }, '登出'),
+      ),
+      el('div', { class: 'nav-footer-row' },
+        el('span', { class: 'nav-footer-ver' }, 'v1.8.1 離線版'),
         el('button', { class: 'theme-toggle', type: 'button', 'aria-label': '切換深色模式', onclick: () => {
           const dark = document.documentElement.dataset.theme !== 'dark';
           document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -102,15 +112,57 @@ function buildMain() {
   );
 }
 
-function renderApp() {
+async function renderApp() {
   document.documentElement.dataset.theme = localStorage.getItem('inventory-theme') === 'dark' ? 'dark' : 'light';
   const app = document.getElementById('app');
   if (!app) return;
 
+  // D1：先查驗證狀態，再決定顯示設定頁、登入頁或主程式。
+  let status = null;
+  try {
+    status = await api.get('/api/auth/status');
+  } catch (err) {
+    mount(app, el('div', { class: 'empty-state' },
+      el('div', { class: 'empty-state-title' }, '無法連線到本機伺服器'),
+      el('div', { class: 'empty-state-desc' }, err.message),
+    ));
+    return;
+  }
+
   const hash = location.hash || '#/dashboard';
   currentParams = parseHash(hash);
+  const authMod = await import('./views/auth.js');
 
-  const navEl = buildNav();
+  // 尚未建立任何使用者：強制顯示首次設定頁。
+  if (status.setup_required) {
+    mount(app, el('div', { id: 'auth-view' }));
+    await authMod.renderSetup(document.getElementById('auth-view'));
+    return;
+  }
+  // 未登入：顯示登入頁。
+  if (!status.authenticated) {
+    mount(app, el('div', { id: 'auth-view' }));
+    await authMod.renderLogin(document.getElementById('auth-view'));
+    return;
+  }
+  // 臨時密碼登入：強制先變更密碼。
+  if (status.user?.password_must_change && currentParams.view !== 'change-password') {
+    mount(app, el('div', { id: 'auth-view' }));
+    await authMod.renderChangePassword(document.getElementById('auth-view'));
+    return;
+  }
+  if (currentParams.view === 'change-password') {
+    mount(app, el('div', { id: 'auth-view' }));
+    await authMod.renderChangePassword(document.getElementById('auth-view'));
+    return;
+  }
+  // 已登入卻停在登入／設定頁：回到總覽。
+  if (currentParams.view === 'login' || currentParams.view === 'setup') {
+    location.hash = '#/dashboard';
+    return;
+  }
+
+  const navEl = buildNav(status.user);
   const mainEl = buildMain();
 
   app.replaceChildren(navEl, mainEl);
