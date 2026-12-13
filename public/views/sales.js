@@ -220,7 +220,7 @@ export async function renderSales(element, params) {
       el('td', { class: 'numeric' }, twdMoney(sRow.subtotal_twd)),
       el('td', { class: 'numeric' }, twdMoney(sRow.tax_twd)),
       el('td', { class: 'numeric' }, twdMoney(sRow.total_twd)),
-      el('td', { class: 'numeric' }, twdMoney(sRow.cost_twd)),
+      el('td', { class: 'numeric' }, sRow.cost_twd == null ? '—' : twdMoney(sRow.cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-sale', style: { marginRight: '6px' } }, '銷貨'),
         el('span', { class: sRow.paid ? 'badge badge-ok' : 'badge badge-warn' }, sRow.paid ? '已收款' : '未收款'),

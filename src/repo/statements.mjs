@@ -81,6 +81,52 @@ export function assertPeriodUnlocked(db, type, partyId, date) {
   }
 }
 
+/**
+ * 找出鎖定指定日期的對帳單（D5-5，嚴格規則）。
+ * 庫存調整沒有往來對象：只要日期落在「任一」非草稿帳單的期間內即視為鎖定，
+ * 不分客戶／供應商，因為調整會改變全庫庫存與移動平均成本，影響所有往來對象的對帳基礎。
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} date YYYY-MM-DD
+ * @returns {{ id: number, doc_no: string, type: string, party_id: number, status: string, period_start: string, period_end: string } | null}
+ */
+export function findLockingStatement(db, date) {
+  return db.prepare(`
+    select id, doc_no, type, party_id, status, period_start, period_end
+      from statements
+     where status != 'draft' and period_start <= ? and period_end >= ?
+     order by period_start, id
+     limit 1
+  `).get(date, date) ?? null;
+}
+
+/**
+ * 庫存調整專用的期間鎖定檢查（D5）：鎖定時丟 409 PERIOD_LOCKED，
+ * 訊息與 details 含鎖定起訖期間、帳單單號與狀態。
+ * 與進銷貨用的 assertPeriodUnlocked（同類型＋同對象，423 LOCKED）不同，
+ * 調整單無往來對象，採上述嚴格規則。
+ */
+export function assertAdjustmentPeriodUnlocked(db, date) {
+  const stmt = findLockingStatement(db, date);
+  if (stmt) {
+    throw new AppError(
+      `調整日期 ${date} 落在已鎖定期間 ${stmt.period_start}～${stmt.period_end}`
+      + `（帳單 ${stmt.doc_no}，狀態：${stmt.status}），無法調整。`
+      + '如需更正，請在目前未鎖定的期間新增一筆原因為更正（correction）的調整，並於備註註明原調整單號。',
+      'PERIOD_LOCKED',
+      {
+        period_start: stmt.period_start,
+        period_end: stmt.period_end,
+        statement_id: stmt.id,
+        doc_no: stmt.doc_no,
+        statement_status: stmt.status,
+        type: stmt.type,
+        party_id: stmt.party_id,
+      },
+    );
+  }
+}
+
 /** 單號 STYYYYMM-C-NNN / STYYYYMM-S-NNN，依 period_end 的年月與該類型該月已有筆數遞增。 */
 function docNumber(db, type, periodEnd) {
   const ym = String(periodEnd).slice(0, 7); // YYYY-MM

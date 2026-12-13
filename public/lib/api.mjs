@@ -13,6 +13,10 @@ async function request(method, path, body) {
     const err = new Error(data.error || '請求失敗');
     err.status = res.status;
     err.details = data.details;
+    // D1：工作階段失效時回到登入頁（登入本身的 401 是帳密錯誤，留在登入頁顯示）。
+    if (res.status === 401 && path !== '/api/auth/login' && typeof location !== 'undefined') {
+      location.hash = '#/login';
+    }
     throw err;
   }
   return data.data ?? data;
