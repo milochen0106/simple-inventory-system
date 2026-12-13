@@ -27,17 +27,17 @@ function setup() {
   };
 }
 
-/** 建立一筆進貨；單價以「每 100 個」人民幣分表示，overhead 全部放在關稅。 */
+/** 建立一筆進貨；單價以「每 100 個」台幣分表示，overhead 全部放在關稅。 */
 function receiveLot(db, supplierId, productId, {
   date,
   qty,
-  unitPriceCny,
+  unitPriceTwd,
   overhead = 0,
 }) {
   return createPurchase(db, {
     supplier_id: supplierId,
     date,
-    exchange_rate: 4.35,
+    import_mode: 'overseas',
     tax_rate: 0,
     tax_in_cost: 0,
     customs_duty_twd: overhead,
@@ -47,7 +47,7 @@ function receiveLot(db, supplierId, productId, {
         product_id: productId,
         qty,
         price_unit: '100pcs',
-        unit_price_cny: unitPriceCny,
+        unit_price_twd: unitPriceTwd,
       },
     ],
   });
@@ -63,13 +63,13 @@ function seedMovingAverageStock(db, supplierId, productId) {
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08',
     qty: 500,
-    unitPriceCny: 12000,
+    unitPriceTwd: 52200,
     overhead: 45000,
   });
   receiveLot(db, supplierId, productId, {
     date: '2026-11-18',
     qty: 300,
-    unitPriceCny: 15000,
+    unitPriceTwd: 65250,
     overhead: 750,
   });
   const p = getProduct(db, productId);
@@ -106,11 +106,11 @@ function count(db, table) {
 test('sale edits and deletion replay stock after later purchases', () => {
   const { db, supplierId, customerId, productId } = setup();
   receiveLot(db, supplierId, productId, {
-    date: '2026-12-01', qty: 10, unitPriceCny: 10000,
+    date: '2026-12-01', qty: 10, unitPriceTwd: 43500,
   });
   const sale = createSale(db, salePayload(customerId, [line(productId, 2)], { date: '2026-12-02' }));
   receiveLot(db, supplierId, productId, {
-    date: '2026-12-03', qty: 10, unitPriceCny: 20000,
+    date: '2026-12-03', qty: 10, unitPriceTwd: 87000,
   });
 
   updateSale(db, sale.id, { items: [line(productId, 3)] });
@@ -250,12 +250,11 @@ test('editing an earlier purchase recomputes an existing sale cost', () => {
   createPurchase(db, {
     supplier_id: supplierId,
     date: '2026-12-04',
-    exchange_rate: 1,
     tax_rate: 0,
     tax_in_cost: 0,
     customs_duty_twd: 0,
     freight_twd: 0,
-    items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_cny: 100 }],
+    items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_twd: 100 }],
   });
   updateSale(db, created.id, { items: [line(productId, 100)] });
 

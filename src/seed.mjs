@@ -300,70 +300,76 @@ function seedData(db) {
 
   // ═══════════════════════════════════════════════════════════════════════════
   // 進貨（6）：涵蓋海外進口與本土進貨兩種模式
-  //   海外進口：CNY 計價 × 匯率 = TWD 成本，可能有關稅
-  //   本土進貨：無關稅，有稅率
+  //   全台幣計價；海外進口可能有關稅，本土進貨有稅率。
+  //   原幣別僅以備註欄記錄（source_*），不參與計算。
   // ═══════════════════════════════════════════════════════════════════════════
 
   // ── P1：海外進口（有關稅）── 義烏五金，O-Ring
-  //   CNY 80.00/個 × 匯率 4.35 = TWD 348.00/個
+  //   原幣 CNY 80.00/個 × 匯率 4.35，台幣單價 TWD 348.00/個（備註欄記錄）
   //   關稅 100.00 + 運費 50.00 分攤到 500 個 ≈ +0.30/個
   //   總進貨成本 ≈ TWD 348.30/個
   const purchaseIds = [];
   purchaseIds.push(createPurchase(db, {
-    supplier_id: supplierIds[0], date: '2026-10-05', exchange_rate: 4.35,
+    supplier_id: supplierIds[0], date: '2026-10-05', import_mode: 'overseas',
+    source_currency: 'CNY', source_amount: '40000.00', source_exchange_rate: '4.35',
     tax_rate: 0.05, tax_in_cost: 0, customs_duty_twd: 10000, freight_twd: 5000,
-    items: [{ product_id: productIds[0], qty: 500, price_unit: 'pcs', unit_price_cny: 8000 }],
+    items: [{ product_id: productIds[0], qty: 500, price_unit: 'pcs', unit_price_twd: 34800 }],
   }).id);
 
   // ── P2：海外進口（無關稅，有運費）── 寧波橡膠，Y-Ring
-  //   CNY 150.00/個 × 匯率 4.42 = TWD 663.00/個
+  //   原幣 CNY 150.00/個 × 匯率 4.42，台幣單價 TWD 663.00/個（備註欄記錄）
   //   運費 80.00 分攤到 300 個 ≈ +0.27/個
   //   總進貨成本 ≈ TWD 663.27/個
   purchaseIds.push(createPurchase(db, {
-    supplier_id: supplierIds[1], date: '2026-10-15', exchange_rate: 4.42,
+    supplier_id: supplierIds[1], date: '2026-10-15', import_mode: 'overseas',
+    source_currency: 'CNY', source_amount: '45000.00', source_exchange_rate: '4.42',
     tax_rate: 0.05, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 8000,
-    items: [{ product_id: productIds[1], qty: 300, price_unit: 'pcs', unit_price_cny: 15000 }],
+    items: [{ product_id: productIds[1], qty: 300, price_unit: 'pcs', unit_price_twd: 66300 }],
   }).id);
 
   // ── P3：海外進口（有關稅）── 義烏五金，Dust Seal
-  //   CNY 30.00/個 × 匯率 4.40 = TWD 132.00/個
+  //   原幣 CNY 30.00/個 × 匯率 4.40，台幣單價 TWD 132.00/個（備註欄記錄）
   //   關稅 80.00 + 運費 40.00 分攤到 200 個 ≈ +0.60/個
   //   總進貨成本 ≈ TWD 132.60/個
   purchaseIds.push(createPurchase(db, {
-    supplier_id: supplierIds[0], date: '2026-10-20', exchange_rate: 4.40,
+    supplier_id: supplierIds[0], date: '2026-10-20', import_mode: 'overseas',
+    source_currency: 'CNY', source_amount: '6000.00', source_exchange_rate: '4.40',
     tax_rate: 0.05, tax_in_cost: 0, customs_duty_twd: 8000, freight_twd: 4000,
-    items: [{ product_id: productIds[2], qty: 200, price_unit: 'pcs', unit_price_cny: 3000 }],
+    items: [{ product_id: productIds[2], qty: 200, price_unit: 'pcs', unit_price_twd: 13200 }],
   }).id);
 
   // ── P4：本土進貨（無關稅，有稅率）── 廣州密封科技，Piston Seal
-  //   CNY 110.00/個 × 匯率 4.38 = TWD 481.80/個
+  //   原幣 CNY 110.00/個 × 匯率 4.38，台幣單價 TWD 481.80/個（備註欄記錄）
   //   運費 60.00 分攤到 150 個 ≈ +0.40/個
   //   稅率 5%，稅額計入成本：(481.80 × 0.05) ≈ 24.09/個
   //   總進貨成本 ≈ TWD 506.29/個
   purchaseIds.push(createPurchase(db, {
-    supplier_id: supplierIds[2], date: '2026-10-28', exchange_rate: 4.38,
+    supplier_id: supplierIds[2], date: '2026-10-28', import_mode: 'local',
+    source_currency: 'CNY', source_amount: '16500.00', source_exchange_rate: '4.38',
     tax_rate: 0.05, tax_in_cost: 1, customs_duty_twd: 0, freight_twd: 6000,
-    items: [{ product_id: productIds[3], qty: 150, price_unit: 'pcs', unit_price_cny: 11000 }],
+    items: [{ product_id: productIds[3], qty: 150, price_unit: 'pcs', unit_price_twd: 48180 }],
   }).id);
 
   // ── P5：本土進貨（無關稅）── 廣州密封科技，Gasket
-  //   CNY 130.00/個 × 匯率 4.40 = TWD 572.00/個
+  //   原幣 CNY 130.00/個 × 匯率 4.40，台幣單價 TWD 572.00/個（備註欄記錄）
   //   無關稅無運費，稅額不計入成本
   //   總進貨成本 ≈ TWD 572.00/個
   purchaseIds.push(createPurchase(db, {
-    supplier_id: supplierIds[2], date: '2026-11-05', exchange_rate: 4.40,
+    supplier_id: supplierIds[2], date: '2026-11-05', import_mode: 'local',
+    source_currency: 'CNY', source_amount: '32500.00', source_exchange_rate: '4.40',
     tax_rate: 0.05, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: productIds[4], qty: 250, price_unit: 'pcs', unit_price_cny: 13000 }],
+    items: [{ product_id: productIds[4], qty: 250, price_unit: 'pcs', unit_price_twd: 57200 }],
   }).id);
 
   // ── P6：11 月期海外進口── 寧波橡膠，O-Ring 補貨
-  //   CNY 85.00/個 × 匯率 4.48 = TWD 378.80/個
+  //   原幣 CNY 85.00/個 × 匯率 4.48，台幣單價 TWD 380.80/個（備註欄記錄）
   //   運費 30.00 分攤到 50 個 ≈ +0.60/個
-  //   總進貨成本 ≈ TWD 379.40/個
+  //   總進貨成本 ≈ TWD 381.40/個
   purchaseIds.push(createPurchase(db, {
-    supplier_id: supplierIds[1], date: '2026-11-10', exchange_rate: 4.48,
+    supplier_id: supplierIds[1], date: '2026-11-10', import_mode: 'overseas',
+    source_currency: 'CNY', source_amount: '4250.00', source_exchange_rate: '4.48',
     tax_rate: 0.05, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 3000,
-    items: [{ product_id: productIds[0], qty: 50, price_unit: 'pcs', unit_price_cny: 8500 }],
+    items: [{ product_id: productIds[0], qty: 50, price_unit: 'pcs', unit_price_twd: 38080 }],
   }).id);
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -407,7 +413,7 @@ function seedData(db) {
   }).id);
 
   // ── S6：O-Ring 銷售（11 月期）── 高雄機械行
-  //   使用 11 月新進貨的成本 ≈ TWD 379.40/個，銷售 TWD 750.00/個 → 毛利 ≈ TWD 370.60/個
+  //   使用 11 月新進貨的成本 ≈ TWD 381.40/個，銷售 TWD 750.00/個 → 毛利 ≈ TWD 368.60/個
   saleIds.push(createSale(db, {
     customer_id: customerIds[1], date: '2026-11-18', tax_rate: 0.05,
     items: [{ product_id: productIds[0], qty: 80, price_unit: 'pcs', unit_price_twd: 75000 }],

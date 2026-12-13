@@ -3,14 +3,13 @@
 // 核心規則（spec §6.10、§8.7）：
 //  - 草稿明細即時查詢；開立時凍結完整顯示快照，避免日後主檔改名改變歷史帳單。
 //  - 客戶帳單：net/tax/gross 用 TWD 分；稅額按各列未稅金額分攤，保證直欄加總等於單據稅額。
-//  - 供應商帳單：net/tax/gross 用 CNY 分，另附匯率與台幣折算
-//    （逐行 amount_cny × rate 各自 half-up 後加總，稅額整張換算一次；不含關稅運費）。
+//  - 供應商帳單：net/tax/gross 用 TWD 分（全台幣，不含關稅運費）；twd 欄等於 gross。
 //  - issued 與 paid 都鎖定期間；鎖定範圍是「同類型＋同對象」。
 //  - 作廢時只把「沒有被其他已付款帳單涵蓋」的單據退回未付款。
 
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
-import { apportion, payableTwd, periodFor } from '../../shared/domain.mjs';
+import { apportion, periodFor } from '../../shared/domain.mjs';
 import { getParty } from './parties.mjs';
 
 const DOC_TYPES = new Set(['customer', 'supplier']);
@@ -183,9 +182,9 @@ export function previewStatement(db, { type, party_id, start, end }) {
     rawRows = db.prepare(`
       select pi.id as item_id, pch.id as doc_id, pch.doc_no, pch.date,
              pr.name as product_name, pr.spec as product_spec, pr.material as product_material,
-             pi.qty, pi.price_unit, pi.unit_price_cny as unit_price,
-             pi.amount_cny as net,
-             pch.exchange_rate as rate, pch.subtotal_cny, pch.tax_cny, pch.total_cny as gross,
+             pi.qty, pi.price_unit, pi.unit_price_twd as unit_price,
+             pi.amount_twd as net,
+             pch.subtotal_twd, pch.tax_twd, pch.total_twd as gross,
              pch.paid
         from purchase_items pi
         join purchases pch on pch.id = pi.purchase_id
@@ -205,26 +204,17 @@ export function previewStatement(db, { type, party_id, start, end }) {
         date: row.date,
         paid: row.paid === 1,
         lines: [],
-        subtotal: type === 'customer' ? Number(row.subtotal_twd) : Number(row.subtotal_cny),
-        tax: type === 'customer' ? Number(row.tax_twd) : Number(row.tax_cny),
-        // SQL 把 total_twd / total_cny 別名為 gross，所以用 row.gross 取值。
+        subtotal: Number(row.subtotal_twd),
+        tax: Number(row.tax_twd),
         gross: Number(row.gross),
-        currency: type === 'customer' ? 'TWD' : 'CNY',
-        rate: type === 'supplier' ? Number(row.rate) : undefined,
+        currency: 'TWD',
       });
     }
     docs.get(row.doc_id).lines.push(row);
   }
 
-  // 供應商台幣折算：逐行貨款各自換算後加總，稅額整張換算一次。
   if (type === 'supplier') {
-    for (const doc of docs.values()) {
-      doc.twd_total = payableTwd({
-        lineAmountsCny: doc.lines.map((line) => Number(line.net)),
-        taxCny: doc.tax,
-        rate: doc.rate,
-      });
-    }
+    for (const doc of docs.values()) doc.twd_total = doc.gross;
   }
 
   const rows = [];
@@ -233,14 +223,14 @@ export function previewStatement(db, { type, party_id, start, end }) {
   for (const doc of docs.values()) {
     // 稅額依各列未稅金額權重分攤，最後一列吸收尾差。
     const lineTaxes = apportion(
-      doc.lines.map((l) => ({ amountCny: l.net })),
+      doc.lines.map((l) => ({ amountTwd: l.net })),
       doc.tax,
     );
 
     if (type === 'supplier') {
-      // 台幣折算依各列含稅金額權重分攤自 doc.twd_total。
+      // twd 依各列含稅金額權重分攤自 doc.twd_total（= gross）。
       const lineTwds = apportion(
-        doc.lines.map((l, i) => ({ amountCny: l.net + lineTaxes[i] })),
+        doc.lines.map((l, i) => ({ amountTwd: l.net + lineTaxes[i] })),
         doc.twd_total,
       );
       doc.lines.forEach((l, i) => {
@@ -259,7 +249,6 @@ export function previewStatement(db, { type, party_id, start, end }) {
           tax,
           gross,
           currency: doc.currency,
-          rate: doc.rate,
           twd,
         });
       });
@@ -296,7 +285,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
     gross: totGross,
     paid: totPaid,
     balance: totGross - totPaid,
-    currency: type === 'customer' ? 'TWD' : 'CNY',
+    currency: 'TWD',
   };
   if (type === 'supplier') totals.twd = totTwd;
 

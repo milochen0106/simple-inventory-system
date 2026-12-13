@@ -8,8 +8,8 @@ import {
   createPurchase,
   getPurchase,
   listPurchases,
-  lastExchangeRate,
 } from '../src/repo/purchases.mjs';
+import * as purchasesRepo from '../src/repo/purchases.mjs';
 
 function setup({ payment_type = 'monthly' } = {}) {
   const db = openDb();
@@ -25,7 +25,7 @@ function basePayload(supplierId, items, overrides = {}) {
   return {
     supplier_id: supplierId,
     date: '2026-12-03',
-    exchange_rate: 4.35,
+    import_mode: 'overseas',
     tax_rate: 0,
     tax_in_cost: 0,
     customs_duty_twd: 0,
@@ -47,8 +47,8 @@ test('single item moving average: old 0/0 buy 10 @ landed 10000 => stock 10 avg 
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1, customs_duty_twd: 0, freight_twd: 0 },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 }],
+      { customs_duty_twd: 0, freight_twd: 0 },
     ),
   );
 
@@ -64,16 +64,16 @@ test('second purchase updates moving average: 10@10000 + 10@12000 => 20@11000', 
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1 },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 }],
+      {},
     ),
   );
   createPurchase(
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
-      { exchange_rate: 1, date: '2026-12-04' },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 12000 }],
+      { date: '2026-12-04' },
     ),
   );
 
@@ -85,8 +85,8 @@ test('second purchase updates moving average: 10@10000 + 10@12000 => 20@11000', 
 test('backdated purchase recomputes later sale cost and current average', () => {
   const { db, supplierId, productId } = setup();
   createPurchase(db, basePayload(supplierId, [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
-  ], { exchange_rate: 1, date: '2026-12-01' }));
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 },
+  ], { date: '2026-12-01' }));
   const customerId = createParty(db, 'customer', { name: '台中客戶' });
   createSale(db, {
     customer_id: customerId,
@@ -96,8 +96,8 @@ test('backdated purchase recomputes later sale cost and current average', () => 
   });
 
   createPurchase(db, basePayload(supplierId, [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 },
-  ], { exchange_rate: 1, date: '2026-12-02' }));
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 12000 },
+  ], { date: '2026-12-02' }));
   assert.equal(countPurchases(db), 2);
   assert.equal(getProduct(db, productId).stock_qty, 18);
   assert.equal(getProduct(db, productId).avg_cost_twd, 11000);
@@ -112,10 +112,10 @@ test('same purchase multiple lines same product apply in line order', () => {
     basePayload(
       supplierId,
       [
-        { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
-        { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 },
+        { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 },
+        { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 12000 },
       ],
-      { exchange_rate: 1 },
+      {},
     ),
   );
 
@@ -132,8 +132,8 @@ test('same purchase line order matters with intermediate rounding', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 1 }],
-      { exchange_rate: 1, date: '2026-12-01' },
+      [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 1 }],
+      { date: '2026-12-01' },
     ),
   );
   assert.equal(getProduct(db, productId).stock_qty, 1);
@@ -147,10 +147,10 @@ test('same purchase line order matters with intermediate rounding', () => {
     basePayload(
       supplierId,
       [
-        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 2 },
-        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 1 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 2 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 1 },
       ],
-      { exchange_rate: 1, date: '2026-12-02' },
+      { date: '2026-12-02' },
     ),
   );
 
@@ -166,7 +166,7 @@ test('creates purchase, computes totals and updates product stock/avg', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 }],
+      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 }],
       { customs_duty_twd: 30000, freight_twd: 15000 },
     ),
   );
@@ -176,16 +176,17 @@ test('creates purchase, computes totals and updates product stock/avg', () => {
   const { header, items } = getPurchase(db, created.id);
   assert.equal(header.doc_no, 'P20261203-001');
   assert.equal(header.supplier_name, '義烏供應商');
-  assert.equal(header.subtotal_cny, 60000);
-  assert.equal(header.tax_cny, 0);
-  assert.equal(header.total_cny, 60000);
+  assert.equal(header.import_mode, 'overseas');
+  assert.equal(header.subtotal_twd, 261000);
+  assert.equal(header.tax_twd, 0);
+  assert.equal(header.total_twd, 261000);
   assert.equal(header.customs_duty_twd, 30000);
   assert.equal(header.freight_twd, 15000);
   assert.equal(header.total_cost_twd, 306000);
 
   assert.equal(items.length, 1);
   assert.equal(items[0].qty, 500);
-  assert.equal(items[0].amount_cny, 60000);
+  assert.equal(items[0].amount_twd, 261000);
   assert.equal(items[0].landed_unit_cost_twd, 612);
   assert.equal(items[0].lot, undefined);
 
@@ -200,19 +201,20 @@ test('creates purchase, computes totals and updates product stock/avg', () => {
   assert.equal(rows[0].item_count, 1);
   assert.equal(rows[0].total_cost_twd, 306000);
 
-  // 稅額計入成本：60000 × 5% = 3000 CNY；3000 × 4.35 = 13050 TWD。
+  // 本土單稅額計入成本：小計 261000 × 5% = 13050，總成本 261000 + 13050 = 274050。
   const taxed = createPurchase(
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 }],
-      { tax_rate: 0.05, tax_in_cost: 1 },
+      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 }],
+      { import_mode: 'local', tax_rate: 0.05, tax_in_cost: 1 },
     ),
   );
   const taxedDoc = getPurchase(db, taxed.id);
-  assert.equal(taxedDoc.header.subtotal_cny, 60000);
-  assert.equal(taxedDoc.header.tax_cny, 3000);
-  assert.equal(taxedDoc.header.total_cny, 63000);
+  assert.equal(taxedDoc.header.import_mode, 'local');
+  assert.equal(taxedDoc.header.subtotal_twd, 261000);
+  assert.equal(taxedDoc.header.tax_twd, 13050);
+  assert.equal(taxedDoc.header.total_twd, 274050);
   assert.equal(taxedDoc.header.total_cost_twd, 274050);
   assert.equal(taxedDoc.items[0].landed_unit_cost_twd, 548);
   const taxedProduct = getProduct(db, productId);
@@ -230,15 +232,15 @@ test('apportions overhead across two lines and yields correct landed cost', () =
     basePayload(
       supplierId,
       [
-        { product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 },
-        { product_id: productId2, qty: 1000, price_unit: '100pcs', unit_price_cny: 4000 },
+        { product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 },
+        { product_id: productId2, qty: 1000, price_unit: '100pcs', unit_price_twd: 17400 },
       ],
       { customs_duty_twd: 30000, freight_twd: 15000 },
     ),
   );
 
   const { header, items } = getPurchase(db, created.id);
-  assert.equal(header.subtotal_cny, 100000);
+  assert.equal(header.subtotal_twd, 435000);
   assert.equal(header.total_cost_twd, 480000);
   assert.equal(items.length, 2);
 
@@ -258,7 +260,7 @@ test('prepaid supplier purchase is created as paid', () => {
   const created = createPurchase(
     prepaid.db,
     basePayload(prepaid.supplierId, [
-      { product_id: prepaid.productId, qty: 10, price_unit: 'pcs', unit_price_cny: 1000 },
+      { product_id: prepaid.productId, qty: 10, price_unit: 'pcs', unit_price_twd: 1000 },
     ]),
   );
   const { header } = getPurchase(prepaid.db, created.id);
@@ -270,7 +272,7 @@ test('prepaid supplier purchase is created as paid', () => {
   const unpaid = createPurchase(
     monthly.db,
     basePayload(monthly.supplierId, [
-      { product_id: monthly.productId, qty: 10, price_unit: 'pcs', unit_price_cny: 1000 },
+      { product_id: monthly.productId, qty: 10, price_unit: 'pcs', unit_price_twd: 1000 },
     ]),
   );
   const { header: monthlyHeader } = getPurchase(monthly.db, unpaid.id);
@@ -283,21 +285,21 @@ test('rejects zero or negative quantity and price', () => {
 
   assert.throws(
     () => createPurchase(db, basePayload(supplierId, [
-      { product_id: productId, qty: 0, price_unit: 'pcs', unit_price_cny: 100 },
+      { product_id: productId, qty: 0, price_unit: 'pcs', unit_price_twd: 100 },
     ])),
     /數量必須大於 0/,
   );
 
   assert.throws(
     () => createPurchase(db, basePayload(supplierId, [
-      { product_id: productId, qty: -5, price_unit: 'pcs', unit_price_cny: 100 },
+      { product_id: productId, qty: -5, price_unit: 'pcs', unit_price_twd: 100 },
     ])),
     /數量必須大於 0/,
   );
 
   assert.throws(
     () => createPurchase(db, basePayload(supplierId, [
-      { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: -1 },
+      { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: -1 },
     ])),
     /單價不可為負/,
   );
@@ -318,46 +320,40 @@ test('rejects empty item list', () => {
   assert.equal(countPurchases(db), 0);
 });
 
-test('rejects exchange_rate <= 0', () => {
+test('rejects invalid import_mode', () => {
   const { db, supplierId, productId } = setup();
   const items = [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 100 },
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 100 },
   ];
 
   assert.throws(
-    () => createPurchase(db, basePayload(supplierId, items, { exchange_rate: 0 })),
-    /匯率必須大於 0/,
+    () => createPurchase(db, basePayload(supplierId, items, { import_mode: 'cn' })),
+    /進貨模式/,
   );
 
   assert.throws(
-    () => createPurchase(db, basePayload(supplierId, items, { exchange_rate: -4.35 })),
-    /匯率必須大於 0/,
+    () => createPurchase(db, basePayload(supplierId, items, { import_mode: 123 })),
+    /進貨模式/,
   );
 
   assert.equal(countPurchases(db), 0);
 });
 
-test('lastExchangeRate returns the newest purchase rate for that supplier', () => {
+test('purchases module no longer exports lastExchangeRate (all-TWD)', () => {
   const { db, supplierId, productId } = setup();
   const items = [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 100 },
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 100 },
   ];
 
   createPurchase(db, basePayload(supplierId, items, {
     date: '2026-11-20',
-    exchange_rate: 4.2,
   }));
   createPurchase(db, basePayload(supplierId, items, {
     date: '2026-12-03',
-    exchange_rate: 4.35,
   }));
 
-  assert.deepEqual(lastExchangeRate(db, supplierId), {
-    rate: 4.35,
-    date: '2026-12-03',
-  });
-
-  assert.equal(lastExchangeRate(db, 999999), null);
+  assert.equal(purchasesRepo.lastExchangeRate, undefined);
+  assert.equal('lastExchangeRate' in purchasesRepo, false);
 
   const rows = listPurchases(db, {
     from: '2026-12-01',
@@ -371,7 +367,7 @@ test('lastExchangeRate returns the newest purchase rate for that supplier', () =
 
 test('listPurchases filters by exact date (date/on) and combines with range', () => {
   const { db, supplierId, productId } = setup();
-  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
+  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }];
   createPurchase(db, basePayload(supplierId, items, { date: '2026-12-01' }));
   createPurchase(db, basePayload(supplierId, items, { date: '2026-12-03' }));
   createPurchase(db, basePayload(supplierId, items, { date: '2026-12-05' }));
@@ -389,7 +385,7 @@ test('listPurchases filters by exact date (date/on) and combines with range', ()
 
 test('listPurchases filters by paid status', () => {
   const { db, supplierId, productId } = setup();
-  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
+  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }];
   createPurchase(db, basePayload(supplierId, items, { date: '2026-12-01' })); // monthly default unpaid
   createPurchase(db, basePayload(supplierId, items, { date: '2026-12-02' }));
   db.prepare("update purchases set paid = 1, paid_at = '2026-12-02T00:00:00Z' where date = '2026-12-02'").run();
@@ -404,12 +400,12 @@ test('listPurchases filters by paid status', () => {
 
 test('listPurchases sorts by amount and respects dir with whitelist', () => {
   const { db, supplierId, productId } = setup();
-  const items100 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
-  const items300 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 300 }];
-  const items200 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 200 }];
-  createPurchase(db, basePayload(supplierId, items100, { date: '2026-12-01', exchange_rate: 1 }));
-  createPurchase(db, basePayload(supplierId, items300, { date: '2026-12-02', exchange_rate: 1 }));
-  createPurchase(db, basePayload(supplierId, items200, { date: '2026-12-03', exchange_rate: 1 }));
+  const items100 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }];
+  const items300 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 300 }];
+  const items200 = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 200 }];
+  createPurchase(db, basePayload(supplierId, items100, { date: '2026-12-01' }));
+  createPurchase(db, basePayload(supplierId, items300, { date: '2026-12-02' }));
+  createPurchase(db, basePayload(supplierId, items200, { date: '2026-12-03' }));
 
   const asc = listPurchases(db, { sort: 'total_cost_twd', dir: 'asc' });
   assert.deepEqual(asc.map((r) => r.total_cost_twd), [100, 200, 300]);
@@ -424,7 +420,7 @@ test('listPurchases sorts by amount and respects dir with whitelist', () => {
 
 test('listPurchases paid filter: empty paid does not shadow status', () => {
   const { db, supplierId, productId } = setup();
-  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 100 }];
+  const items = [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 }];
   createPurchase(db, basePayload(supplierId, items, { date: '2026-12-01' })); // unpaid
   createPurchase(db, basePayload(supplierId, items, { date: '2026-12-02' }));
   db.prepare("update purchases set paid = 1, paid_at = '2026-12-02T00:00:00Z' where date = '2026-12-02'").run();

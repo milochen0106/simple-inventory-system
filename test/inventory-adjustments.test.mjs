@@ -26,12 +26,12 @@ function purchase(db, supplierId, productId, date, qty, cost) {
   return createPurchase(db, {
     supplier_id: supplierId,
     date,
-    exchange_rate: 1,
+    import_mode: 'overseas',
     tax_rate: 0,
     tax_in_cost: 0,
     customs_duty_twd: 0,
     freight_twd: 0,
-    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_cny: cost }],
+    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_twd: cost }],
   });
 }
 

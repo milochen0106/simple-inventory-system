@@ -20,11 +20,11 @@ import { createPurchase } from '../src/repo/purchases.mjs';
 import { startServer } from '../server.mjs';
 import { setupAdmin, authedFetch } from './auth-helper.mjs';
 
-function purchase(db, supplierId, productId, qty, unitPriceCny) {
+function purchase(db, supplierId, productId, qty, unitPriceTwd) {
   return createPurchase(db, {
-    supplier_id: supplierId, date: '2026-12-03', exchange_rate: 1, tax_rate: 0,
+    supplier_id: supplierId, date: '2026-12-03', import_mode: 'overseas', tax_rate: 0,
     tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_cny: unitPriceCny }],
+    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_twd: unitPriceTwd }],
   });
 }
 
@@ -166,7 +166,7 @@ test('D7-T9: migration defers the norm_key unique index while duplicates exist, 
     values ('O-Ring', '20*2.4', 'NBR', 'pcs', 0, 0, 0, null, 1, 'OR-002', null, ?)
   `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR'));
   assert.doesNotThrow(() => migrate(db));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
   assert.equal(db.prepare("select name from sqlite_master where type='index' and name='idx_products_norm_key'").get(), undefined);
   assert.ok(db.prepare("select value from settings where key='duplicate_products_pending'").get());
 

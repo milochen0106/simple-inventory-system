@@ -28,26 +28,27 @@ function setup() {
   return { db, supplierId, customerId, otherCustomerId, productId };
 }
 
-function receiveLot(db, supplierId, productId, { date, qty, unitPriceCny, overhead = 0 }) {
+function receiveLot(db, supplierId, productId, { date, qty, unitPriceTwd, overhead = 0 }) {
   return createPurchase(db, {
     supplier_id: supplierId,
     date,
-    exchange_rate: 4.35,
+    import_mode: 'overseas',
     tax_rate: 0,
     tax_in_cost: 0,
     customs_duty_twd: overhead,
     freight_twd: 0,
-    items: [{ product_id: productId, qty, price_unit: '100pcs', unit_price_cny: unitPriceCny }],
+    items: [{ product_id: productId, qty, price_unit: '100pcs', unit_price_twd: unitPriceTwd }],
   });
 }
 
 /** 兩批次：A 2026-10-08 500個 @612、B 2026-11-18 300個 @655。 */
 function twoLots(db, supplierId, productId) {
+  // 舊 CNY 單價 × 匯率 4.35 等值換算：12000×4.35=52200、15000×4.35=65250（台幣分/100pcs）。
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-08', qty: 500, unitPriceCny: 12000, overhead: 45000,
+    date: '2026-10-08', qty: 500, unitPriceTwd: 52200, overhead: 45000,
   });
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-18', qty: 300, unitPriceCny: 15000, overhead: 750,
+    date: '2026-11-18', qty: 300, unitPriceTwd: 65250, overhead: 750,
   });
 }
 
@@ -121,14 +122,15 @@ test('totals split into gross, paid and balance', () => {
   assert.equal(totals.balance, 129600);
 });
 
-test('supplier preview carries exchange_rate and twd amount per row', () => {
+test('supplier preview carries TWD amounts per row without exchange rate', () => {
   const { db, supplierId, productId } = setup();
   twoLots(db, supplierId, productId);
 
   const purchase = createPurchase(db, {
-    supplier_id: supplierId, date: '2026-12-03', exchange_rate: 4.35,
+    supplier_id: supplierId, date: '2026-12-03', import_mode: 'overseas',
     tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_cny: 12000 }],
+    // 舊 CNY 12000 分/100pcs × 4.35 = 台幣 52200 分/100pcs。
+    items: [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 }],
   });
 
   const { header, rows, totals } = previewStatement(db, {
@@ -138,15 +140,14 @@ test('supplier preview carries exchange_rate and twd amount per row', () => {
   assert.equal(header.party.id, supplierId);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].doc_no, purchase.doc_no);
-  // net = amount_cny (CNY 分)，tax = 0，gross = net。
-  assert.equal(rows[0].net, 60000);
+  // net = 500 × 52200 ÷ 100 = 261,000（台幣分），tax = 0，gross = net。
+  assert.equal(rows[0].net, 261000);
   assert.equal(rows[0].tax, 0);
-  assert.equal(rows[0].gross, 60000);
-  assert.equal(rows[0].currency, 'CNY');
-  assert.equal(rows[0].rate, 4.35);
-  // twd = ROUND(60,000 × 4.35) = 261,000。
-  assert.equal(rows[0].twd, 261000);
-  assert.equal(totals.currency, 'CNY');
+  assert.equal(rows[0].gross, 261000);
+  assert.equal(rows[0].currency, 'TWD');
+  assert.equal(rows[0].rate, undefined);
+  assert.equal(rows[0].twd, rows[0].gross);
+  assert.equal(totals.currency, 'TWD');
   assert.equal(totals.twd, 261000);
 });
 

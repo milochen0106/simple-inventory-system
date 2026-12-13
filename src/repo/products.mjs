@@ -127,6 +127,33 @@ function normalizePriceUnit(value) {
   return unit;
 }
 
+/**
+ * 每組內含數量（D3）：NULL/空字串回 null；其餘須為正整數。
+ * price_unit='set' 時必填，由呼叫端以 requireUnitsPerSet 檢查。
+ */
+export function normalizeUnitsPerSet(value) {
+  if (value == null || value === '') return null;
+  const n = typeof value === 'string' ? Number(value) : value;
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new AppError(
+      '「每組內含數量」必須是大於 0 的整數（個）',
+      'BAD_REQUEST',
+      { units_per_set: value },
+    );
+  }
+  return n;
+}
+
+function assertUnitsPerSetForUnit(priceUnit, unitsPerSet, name) {
+  if (priceUnit === 'set' && unitsPerSet == null) {
+    throw new AppError(
+      `商品「${name}」以「組」計價，必須填寫每組內含數量（個）`,
+      'BAD_REQUEST',
+      { price_unit: priceUnit, units_per_set: unitsPerSet },
+    );
+  }
+}
+
 function normalizeSafetyStock(value) {
   const stock = value ?? 0;
   if (typeof stock !== 'number' || !Number.isFinite(stock) || stock < 0) {
@@ -157,7 +184,7 @@ function optionalText(value) {
 
 function productSelect() {
   return `select p.*,
-                 (select pi.unit_price_cny
+                 (select pi.unit_price_twd
                     from purchase_items pi
                     join purchases pch on pch.id = pi.purchase_id
                    where pi.product_id = p.id
@@ -259,7 +286,7 @@ export function getProductBySku(db, sku) {
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{ name: string, spec?: string|null, material?: string|null,
- *           price_unit?: 'pcs'|'100pcs', safety_stock?: number, note?: string|null,
+ *           price_unit?: 'pcs'|'set'|'100pcs', units_per_set?: number|null, safety_stock?: number, note?: string|null,
  *           sku?: string|null, barcode?: string|null }} data
  */
 export function createProduct(db, data = {}) {
@@ -267,6 +294,8 @@ export function createProduct(db, data = {}) {
   const spec = optionalText(data.spec);
   const material = optionalText(data.material);
   const priceUnit = normalizePriceUnit(data.price_unit);
+  const unitsPerSet = normalizeUnitsPerSet(data.units_per_set);
+  assertUnitsPerSetForUnit(priceUnit, unitsPerSet, name);
   const safetyStock = normalizeSafetyStock(data.safety_stock);
   const sku = normalizeSku(data.sku);
   const barcode = normalizeBarcode(data.barcode);
@@ -275,13 +304,14 @@ export function createProduct(db, data = {}) {
     const finalSku = sku ?? generateSku(db);
     const normKey = assertNoDuplicate(db, { name, spec, material, sku: finalSku, barcode });
     const result = db.prepare(
-      `insert into products (name, spec, material, price_unit, safety_stock, note, is_active, sku, barcode, norm_key)
-            values (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      `insert into products (name, spec, material, price_unit, units_per_set, safety_stock, note, is_active, sku, barcode, norm_key)
+            values (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
     ).run(
       name,
       spec,
       material,
       priceUnit,
+      unitsPerSet,
       safetyStock,
       optionalText(data.note),
       finalSku,
@@ -357,9 +387,30 @@ export function updateProduct(db, id, data = {}) {
       params.push(nextBarcode);
     }
   }
-  if (Object.hasOwn(data, 'price_unit')) {
-    sets.push('price_unit = ?');
-    params.push(normalizePriceUnit(data.price_unit));
+  // D12：有交易紀錄後 price_unit / units_per_set 不可變更（比照 SKU）。
+  const nextPriceUnit = Object.hasOwn(data, 'price_unit')
+    ? normalizePriceUnit(data.price_unit) : before.price_unit;
+  const nextUnitsPerSet = Object.hasOwn(data, 'units_per_set')
+    ? normalizeUnitsPerSet(data.units_per_set) : (before.units_per_set ?? null);
+  if (nextPriceUnit !== before.price_unit || nextUnitsPerSet !== (before.units_per_set ?? null)) {
+    if (hasTransactionHistory(db, id)) {
+      throw new AppError(
+        `商品「${before.name}」已有交易紀錄，計價單位與每組內含數量不可變更。`,
+        'CONFLICT',
+        { id, price_unit: before.price_unit, units_per_set: before.units_per_set ?? null },
+      );
+    }
+    assertUnitsPerSetForUnit(nextPriceUnit, nextUnitsPerSet, nextName);
+    if (Object.hasOwn(data, 'price_unit')) {
+      sets.push('price_unit = ?');
+      params.push(nextPriceUnit);
+    }
+    if (Object.hasOwn(data, 'units_per_set')) {
+      sets.push('units_per_set = ?');
+      params.push(nextUnitsPerSet);
+    }
+  } else if (Object.hasOwn(data, 'price_unit') || Object.hasOwn(data, 'units_per_set')) {
+    assertUnitsPerSetForUnit(nextPriceUnit, nextUnitsPerSet, nextName);
   }
   if (Object.hasOwn(data, 'safety_stock')) {
     sets.push('safety_stock = ?');

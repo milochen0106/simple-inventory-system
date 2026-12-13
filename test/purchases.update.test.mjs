@@ -27,7 +27,7 @@ function basePayload(supplierId, items, overrides = {}) {
   return {
     supplier_id: supplierId,
     date: '2026-12-03',
-    exchange_rate: 4.35,
+    import_mode: 'overseas',
     tax_rate: 0,
     tax_in_cost: 0,
     customs_duty_twd: 0,
@@ -58,16 +58,16 @@ test('delete purchase with unsold stock restores previous stock/avg', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1, date: '2026-12-01' },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 }],
+      { date: '2026-12-01' },
     ),
   );
   const p2 = createPurchase(
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
-      { exchange_rate: 1, date: '2026-12-02' },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 12000 }],
+      { date: '2026-12-02' },
     ),
   );
 
@@ -104,8 +104,8 @@ test('delete blocked when replay would leave a historical sale without stock', (
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1 },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 }],
+      {},
     ),
   );
   createSale(db, {
@@ -135,11 +135,11 @@ test('delete blocked when replay would leave a historical sale without stock', (
 test('backdated cost edits and deletes recompute downstream sale costs', () => {
   const { db, supplierId, customerId, productId } = setup();
   const original = createPurchase(db, basePayload(supplierId, [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
-  ], { exchange_rate: 1, date: '2026-12-01' }));
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 },
+  ], { date: '2026-12-01' }));
   createPurchase(db, basePayload(supplierId, [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 20000 },
-  ], { exchange_rate: 1, date: '2026-12-02' }));
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 20000 },
+  ], { date: '2026-12-02' }));
   createSale(db, {
     customer_id: customerId,
     date: '2026-12-03',
@@ -148,7 +148,7 @@ test('backdated cost edits and deletes recompute downstream sale costs', () => {
   });
 
   updatePurchase(db, original.id, {
-    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 12000 }],
   });
   assert.equal(getSaleById(db).cost_twd, 80000);
   assert.equal(getProduct(db, productId).avg_cost_twd, 16000);
@@ -164,8 +164,8 @@ test('backdated cost edits and deletes recompute downstream sale costs', () => {
 test('purchase replay cannot change the cost of a sale in a locked statement period', () => {
   const { db, supplierId, customerId, productId } = setup();
   createPurchase(db, basePayload(supplierId, [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 },
-  ], { exchange_rate: 1, date: '2026-12-01' }));
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 },
+  ], { date: '2026-12-01' }));
   createSale(db, {
     customer_id: customerId,
     date: '2026-12-02',
@@ -182,8 +182,8 @@ test('purchase replay cannot change the cost of a sale in a locked statement per
   setStatementStatus(db, statementId, 'issued');
 
   assert.throws(() => createPurchase(db, basePayload(supplierId, [
-    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 20000 },
-  ], { exchange_rate: 1, date: '2026-12-01' })), (err) => err.code === 'LOCKED');
+    { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 20000 },
+  ], { date: '2026-12-01' })), (err) => err.code === 'LOCKED');
   assert.equal(count(db, 'purchases'), 1);
   assert.equal(getProduct(db, productId).stock_qty, 5);
   assert.equal(db.prepare('select cost_twd from sales').get().cost_twd, 50000);
@@ -199,23 +199,23 @@ test('edit cost-affecting fields recalculates avg correctly', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1, date: '2026-12-01' },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 }],
+      { date: '2026-12-01' },
     ),
   );
   const p2 = createPurchase(
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 12000 }],
-      { exchange_rate: 1, date: '2026-12-02' },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 12000 }],
+      { date: '2026-12-02' },
     ),
   );
   assert.equal(getProduct(db, productId).avg_cost_twd, 11000);
 
   // Change second purchase from 10@12000 to 10@14000. New avg should be 12000.
   updatePurchase(db, p2.id, {
-    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 14000 }],
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 14000 }],
   });
 
   const product = getProduct(db, productId);
@@ -233,15 +233,15 @@ test('edit item note allowed even when stock low', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000, note: '舊備註' }],
-      { exchange_rate: 1 },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000, note: '舊備註' }],
+      {},
     ),
   );
 
   db.prepare('update products set stock_qty = 0 where id = ?').run(productId);
 
   updatePurchase(db, created.id, {
-    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000, note: '新備註' }],
+    items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000, note: '新備註' }],
   });
 
   const { header, items } = getPurchase(db, created.id);
@@ -259,8 +259,8 @@ test('edit non-cost fields allowed even when stock low', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
-      { exchange_rate: 1 },
+      [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 }],
+      {},
     ),
   );
 
@@ -296,8 +296,8 @@ test('deleting a multi-line purchase replays the remaining timeline', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 10 }],
-      { exchange_rate: 1, date: '2026-12-01' },
+      [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 10 }],
+      { date: '2026-12-01' },
     ),
   );
   assert.deepEqual(
@@ -313,10 +313,10 @@ test('deleting a multi-line purchase replays the remaining timeline', () => {
     basePayload(
       supplierId,
       [
-        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 20 },
-        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 11 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 20 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 11 },
       ],
-      { exchange_rate: 1, date: '2026-12-02' },
+      { date: '2026-12-02' },
     ),
   );
   assert.deepEqual(
@@ -339,8 +339,8 @@ test('deleting a fractional quantity purchase rebuilds zero stock cleanly', () =
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_cny: 3 }],
-      { exchange_rate: 1, tax_rate: 0, tax_in_cost: false, customs_duty_twd: 0, freight_twd: 0 },
+      [{ product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_twd: 3 }],
+      { tax_rate: 0, tax_in_cost: false, customs_duty_twd: 0, freight_twd: 0 },
     ),
   );
 

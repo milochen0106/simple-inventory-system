@@ -64,26 +64,29 @@ test('buildProductRows preserves product fields', () => {
 
 test('buildPurchaseTotals matches the spec example exactly', () => {
   const t = buildPurchaseTotals({
-    exchange_rate: 4.35, tax_rate: 0, tax_in_cost: false,
+    import_mode: 'overseas', tax_rate: 0, tax_in_cost: false,
     customs_duty_twd: 30000, freight_twd: 15000,
-    items: [{ qty: 500, unit_price_cny: 12000, price_unit: '100pcs' }],
+    items: [{ qty: 500, unit_price_twd: 52200, price_unit: '100pcs' }],
   });
-  assert.equal(t.subtotal_cny, 60000);
+  assert.equal(t.subtotal_twd, 261000);
   assert.equal(t.total_cost_twd, 306000);
 });
 
 test('buildPurchaseTotals adds tax into cost when tax_in_cost is true', () => {
-  const t = buildPurchaseTotals({ exchange_rate: 4.3, tax_rate: 0.05, tax_in_cost: true,
-    customs_duty_twd: 0, freight_twd: 0, items: [{ qty: 100, unit_price_cny: 100, price_unit: 'pcs' }] });
-  // subtotal 10000, tax 500 → overhead 500*4.3 = 2150
-  assert.equal(t.total_cost_twd, 10000 * 4.3 + 2150);
+  const t = buildPurchaseTotals({ import_mode: 'local', tax_rate: 0.05, tax_in_cost: true,
+    customs_duty_twd: 0, freight_twd: 0, items: [{ qty: 100, unit_price_twd: 430, price_unit: 'pcs' }] });
+  // subtotal 43000, tax 2150 入成本
+  assert.equal(t.subtotal_twd, 43000);
+  assert.equal(t.tax_twd, 2150);
+  assert.equal(t.total_cost_twd, 45150);
 });
 
 test('buildPurchaseTotals excludes tax from cost for overseas imports', () => {
-  const t = buildPurchaseTotals({ exchange_rate: 4.3, tax_rate: 0.05, tax_in_cost: true,
+  const t = buildPurchaseTotals({ tax_rate: 0.05, tax_in_cost: true,
     import_mode: 'overseas', customs_duty_twd: 0, freight_twd: 0,
-    items: [{ qty: 100, unit_price_cny: 100, price_unit: 'pcs' }] });
-  assert.equal(t.total_cost_twd, 10000 * 4.3);
+    items: [{ qty: 100, unit_price_twd: 430, price_unit: 'pcs' }] });
+  assert.equal(t.tax_twd, 0);
+  assert.equal(t.total_cost_twd, 43000);
 });
 
 test('form rejects a line with qty 0 before sending', () => {
@@ -92,21 +95,24 @@ test('form rejects a line with qty 0 before sending', () => {
 });
 
 test('form rejects negative unit price', () => {
-  const result = validatePurchaseForm({ items: [{ qty: 10, unit_price_cny: -5 }] });
+  const result = validatePurchaseForm({ items: [{ qty: 10, unit_price_twd: -5 }] });
   assert.equal(result.ok, false);
 });
 
-test('form rejects exchange_rate <= 0', () => {
-  const result = validatePurchaseForm({ exchange_rate: 0, items: [{ qty: 10, unit_price_cny: 100 }] });
-  assert.equal(result.ok, false);
+test('form rejects invalid import_mode and partial source memo', () => {
+  assert.equal(validatePurchaseForm({ import_mode: 'cn', items: [{ qty: 10, unit_price_twd: 100 }] }).ok, false);
+  assert.equal(validatePurchaseForm({
+    supplier_id: 1, date: '2026-12-03', import_mode: 'overseas', source_currency: 'CNY',
+    items: [{ product_id: 1, qty: 10, unit_price_twd: 100, price_unit: 'pcs' }],
+  }).ok, false);
 });
 
 test('form accepts valid purchase', () => {
   const result = validatePurchaseForm({
     supplier_id: 1,
     date: '2026-12-03',
-    exchange_rate: 4.35,
-    items: [{ product_id: 1, qty: 10, unit_price_cny: 1000, price_unit: 'pcs' }],
+    import_mode: 'overseas',
+    items: [{ product_id: 1, qty: 10, unit_price_twd: 1000, price_unit: 'pcs' }],
   });
   assert.equal(result.ok, true);
 });

@@ -1,11 +1,10 @@
 // 查詢與統計：總覽、商品歷史、往來明細。
 //
-// 彙總以 SQL 聚合為主；供應商往來明細需要逐行換算應付台幣（payableTwd），
-// 因此一次 join 取回後在 JS 分組（避免 N+1），其餘統計仍在 SQL 聚合。金額皆為整數分。
+// 彙總以 SQL 聚合為主，金額皆為台幣整數分。
 
 import { AppError } from '../errors.mjs';
 import { detectSeedData } from '../seed.mjs';
-import { payableTwd, periodFor, roundHalfUp } from '../../shared/domain.mjs';
+import { periodFor, roundHalfUp } from '../../shared/domain.mjs';
 
 function optionalText(value) {
   if (value == null || value === '') return null;
@@ -23,13 +22,13 @@ export function dashboard(db, today) {
   const { start, end, label } = periodFor(today);
 
   const purchases = db.prepare(`
-    select coalesce(sum(subtotal_cny), 0) as net_cny,
+    select coalesce(sum(subtotal_twd), 0) as net,
            coalesce(sum(total_cost_twd), 0) as net_twd,
            count(*) as count
       from purchases
      where date >= ? and date <= ?
   `).get(start, end);
-  const p = { net_cny: Number(purchases.net_cny), net_twd: Number(purchases.net_twd), count: Number(purchases.count) };
+  const p = { net: Number(purchases.net), net_twd: Number(purchases.net_twd), count: Number(purchases.count) };
 
   const sales = db.prepare(`
     select coalesce(sum(subtotal_twd), 0) as net,
@@ -87,8 +86,8 @@ export function productHistory(db, id) {
 
   const purchases = db.prepare(`
     select p.date, s.name as supplier_name,
-           pi.qty, pi.unit_price_cny, pi.price_unit,
-           p.exchange_rate, pi.landed_unit_cost_twd as unit_cost_twd
+           pi.qty, pi.unit_price_twd, pi.price_unit, pi.units_per_set,
+           pi.landed_unit_cost_twd as unit_cost_twd
       from purchase_items pi
       join purchases p on p.id = pi.purchase_id
       join suppliers s on s.id = p.supplier_id
@@ -119,9 +118,9 @@ export function productHistory(db, id) {
       date: row.date,
       supplier_name: row.supplier_name,
       qty: Number(row.qty),
-      unit_price_cny: Number(row.unit_price_cny),
+      unit_price_twd: Number(row.unit_price_twd),
       price_unit: row.price_unit,
-      exchange_rate: Number(row.exchange_rate),
+      units_per_set: row.units_per_set ?? null,
       unit_cost_twd: Number(row.unit_cost_twd),
     })),
     sales: sales.map((row) => ({
@@ -205,52 +204,26 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     if (start) { where.push('p.date >= ?'); params.push(start); }
     if (end) { where.push('p.date <= ?'); params.push(end); }
 
-    // 應付台幣 = 逐行 amount_cny × rate 各自換算後加總 + 稅額整張換算一次
-    // （不含關稅運費）。一次 join 取回明細後在 JS 分組，不做 N+1。
     const rawRows = db.prepare(`
-      select p.id as purchase_id, p.doc_no as doc_no, p.date as date,
-             p.subtotal_cny as net, p.tax_cny as tax, p.total_cny as gross,
-             p.exchange_rate as rate,
-             case when p.paid = 1 then p.total_cny else 0 end as paid,
-             pi.amount_cny
+      select p.doc_no as doc_no, p.date as date,
+             p.subtotal_twd as net, p.tax_twd as tax, p.total_twd as gross,
+             case when p.paid = 1 then p.total_twd else 0 end as paid
         from purchases p
-        left join purchase_items pi on pi.purchase_id = p.id
        where p.supplier_id = ?
          ${where.length ? 'and ' + where.join(' and ') : ''}
-       order by p.date desc, p.id desc, pi.id
+       order by p.date desc, p.id desc
     `).all(...params);
 
-    const docs = new Map();
-    for (const row of rawRows) {
-      let doc = docs.get(row.purchase_id);
-      if (!doc) {
-        doc = { header: row, amounts: [] };
-        docs.set(row.purchase_id, doc);
-      }
-      if (row.amount_cny != null) doc.amounts.push(Number(row.amount_cny));
-    }
-
-    const rows = [...docs.values()].map(({ header, amounts }) => {
-      const tax = Number(header.tax);
-      const lineAmountsCny = amounts.length
-        ? amounts
-        : [Number(header.gross) - tax];
-      return {
-        doc_no: header.doc_no,
-        date: header.date,
-        net: Number(header.net),
-        tax,
-        gross: Number(header.gross),
-        rate: Number(header.rate),
-        twd: payableTwd({
-          lineAmountsCny,
-          taxCny: tax,
-          rate: Number(header.rate),
-        }),
-        paid: Number(header.paid),
-        currency: 'CNY',
-      };
-    });
+    const rows = rawRows.map((header) => ({
+      doc_no: header.doc_no,
+      date: header.date,
+      net: Number(header.net),
+      tax: Number(header.tax),
+      gross: Number(header.gross),
+      twd: Number(header.gross),
+      paid: Number(header.paid),
+      currency: 'TWD',
+    }));
 
     const totals = rows.reduce(
       (acc, row) => {
@@ -264,7 +237,7 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     );
     totals.balance = totals.gross - totals.paid;
 
-    return { rows, totals: { ...totals, currency: 'CNY' } };
+    return { rows, totals: { ...totals, currency: 'TWD' } };
   }
 
   throw new AppError(

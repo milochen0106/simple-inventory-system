@@ -29,9 +29,9 @@ function setup() {
 
 function purchase(db, supplierId, productId, date, qty, cost) {
   return createPurchase(db, {
-    supplier_id: supplierId, date, exchange_rate: 1, tax_rate: 0, tax_in_cost: 0,
+    supplier_id: supplierId, date, import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0,
     customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_cny: cost }],
+    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_twd: cost }],
   });
 }
 
@@ -219,9 +219,9 @@ test('D5-HTTP: locked adjustment create returns HTTP 409 with period and stateme
     const supplierId = (await (await post('/api/suppliers', { name: '供應商', payment_type: 'monthly' })).json()).data.id;
     const customerId = (await (await post('/api/customers', { name: '客戶' })).json()).data.id;
     const purchaseRes = await post('/api/purchases', {
-      supplier_id: supplierId, date: '2026-12-01', exchange_rate: 1, tax_rate: 0,
+      supplier_id: supplierId, date: '2026-12-01', import_mode: 'overseas', tax_rate: 0,
       tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-      items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_cny: 10000 }],
+      items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 10000 }],
     });
     assert.equal(purchaseRes.status, 200);
     const statementId = (await (await post('/api/statements', {

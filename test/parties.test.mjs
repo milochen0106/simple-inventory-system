@@ -10,12 +10,12 @@ import {
   deleteParty,
 } from '../src/repo/parties.mjs';
 
-function addPurchase(db, supplierId, { docNo, totalCny, rate, paid, totalCostTwd = 0 }) {
+function addPurchase(db, supplierId, { docNo, totalTwd, paid, totalCostTwd = 0 }) {
   db.prepare(
     `insert into purchases
-       (doc_no, supplier_id, date, exchange_rate, total_cny, total_cost_twd, paid)
-     values (?, ?, '2026-12-03', ?, ?, ?, ?)`,
-  ).run(docNo, supplierId, rate, totalCny, totalCostTwd, paid);
+       (doc_no, supplier_id, date, import_mode, subtotal_twd, tax_twd, total_twd, total_cost_twd, paid)
+     values (?, ?, '2026-12-03', 'overseas', ?, 0, ?, ?, ?)`,
+  ).run(docNo, supplierId, totalTwd, totalTwd, totalCostTwd, paid);
 }
 
 function addSale(db, customerId, { docNo, totalTwd, paid }) {
@@ -49,15 +49,16 @@ test('getParty returns unpaid_cents summing unpaid documents only', () => {
   const db = openDb();
   const supplierId = createParty(db, 'supplier', { name: '東莞宏達' });
 
-  // total_cost_twd 故意填大數字：應付只看 total_cny × exchange_rate。
+  // total_cost_twd 故意填大數字：應付只看 total_twd（台幣分）。
+  // 舊 CNY×匯率等值換算：100000×4.35=435000、200000×4.5=900000、50000×4=200000。
   addPurchase(db, supplierId, {
-    docNo: 'P-1', totalCny: 100000, rate: 4.35, paid: 0, totalCostTwd: 999999,
+    docNo: 'P-1', totalTwd: 435000, paid: 0, totalCostTwd: 999999,
   });
   addPurchase(db, supplierId, {
-    docNo: 'P-2', totalCny: 200000, rate: 4.5, paid: 1, totalCostTwd: 999999,
+    docNo: 'P-2', totalTwd: 900000, paid: 1, totalCostTwd: 999999,
   });
   addPurchase(db, supplierId, {
-    docNo: 'P-3', totalCny: 50000, rate: 4, paid: 0, totalCostTwd: 999999,
+    docNo: 'P-3', totalTwd: 200000, paid: 0, totalCostTwd: 999999,
   });
 
   const supplier = getParty(db, 'supplier', supplierId);
@@ -79,7 +80,7 @@ test('deleteParty refuses when documents reference it', () => {
   const db = openDb();
 
   const supplierId = createParty(db, 'supplier', { name: '供應商' });
-  addPurchase(db, supplierId, { docNo: 'P-1', totalCny: 100, rate: 4.35, paid: 0 });
+  addPurchase(db, supplierId, { docNo: 'P-1', totalTwd: 435, paid: 0 }); // 舊 100 分 × 4.35
   assert.throws(
     () => deleteParty(db, 'supplier', supplierId),
     (err) => err instanceof AppError
@@ -236,8 +237,8 @@ test('listParties filters by payment_type/status and sorts with whitelist', () =
   const a = createParty(db, 'supplier', { name: 'A-現付', payment_type: 'prepaid' });
   const b = createParty(db, 'supplier', { name: 'B-月結', payment_type: 'monthly' });
   const c = createParty(db, 'supplier', { name: 'C-月結', payment_type: 'monthly' });
-  addPurchase(db, b, { docNo: 'P-1', totalCny: 10000, rate: 1, paid: 0, totalCostTwd: 10000 });
-  addPurchase(db, c, { docNo: 'P-2', totalCny: 50000, rate: 1, paid: 0, totalCostTwd: 50000 });
+  addPurchase(db, b, { docNo: 'P-1', totalTwd: 10000, paid: 0, totalCostTwd: 10000 });
+  addPurchase(db, c, { docNo: 'P-2', totalTwd: 50000, paid: 0, totalCostTwd: 50000 });
 
   const prepaid = listParties(db, 'supplier', { payment_type: 'prepaid', includeInactive: true });
   assert.deepEqual(prepaid.map((r) => r.id), [a]);
