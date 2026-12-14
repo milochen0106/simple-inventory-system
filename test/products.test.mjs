@@ -66,6 +66,26 @@ test('createProduct then list finds it by spec or material substring', () => {
   assert.equal(byMaterialFilter[0].name, 'O-Ring');
 });
 
+test('multi-token search matches across name and spec fields (油封 TC)', () => {
+  const db = openDb();
+  newProduct(db, { name: '油封', spec: 'TC 27*35*7', material: 'NBR' });
+  newProduct(db, { name: '油封', spec: 'SC 20*30*4', material: 'NBR' });
+  newProduct(db, { name: 'O-Ring', spec: 'TC 10*15*3', material: 'PU' });
+
+  // 含空格完整品名：分詞後跨欄 AND，只命中品名與規格皆符合者。
+  const both = listProducts(db, { q: '油封 TC' });
+  assert.equal(both.length, 1);
+  assert.equal(both[0].spec, 'TC 27*35*7');
+
+  // 多重空白與前後空白正規化。
+  assert.equal(listProducts(db, { q: '  油封   TC  ' }).length, 1);
+  // 單詞行為不變。
+  assert.equal(listProducts(db, { q: '油封' }).length, 2);
+  assert.equal(listProducts(db, { q: 'TC' }).length, 2);
+  // 任一詞不符合即無結果（AND 語意）。
+  assert.equal(listProducts(db, { q: '油封 PU' }).length, 0);
+});
+
 test('new product defaults stock_qty=0 and avg_cost_twd=0', () => {
   const db = openDb();
   const id = newProduct(db);

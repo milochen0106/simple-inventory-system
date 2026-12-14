@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openDb, migrate } from '../src/db.mjs';
+import { resolveBackupDir } from '../src/backup.mjs';
 import { createProduct, getProduct, updateProduct } from '../src/repo/products.mjs';
 import { createParty } from '../src/repo/parties.mjs';
 import { createPurchase, getPurchase, updatePurchase } from '../src/repo/purchases.mjs';
@@ -320,7 +321,7 @@ test('M-T1: v6 migration converts amounts, aborts on set without units, resumes 
     `);
     legacy.close();
 
-    process.chdir(dir); // 遷移前備份寫入 cwd/backups
+    process.chdir(dir); // 遷移前備份寫入程式根目錄 backups/（統一基準）
     // set 商品未填每組數量 → 中止並列清單，欄位保留供補填
     assert.throws(
       () => openDb(file),
@@ -349,7 +350,7 @@ test('M-T1: v6 migration converts amounts, aborts on set without units, resumes 
     assert.equal(db.prepare("select count(*) c from settings where key = 'default_exchange_rate'").get().c, 0);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     // 遷移前備份已自動產生
-    assert.ok(readdirSync(join(dir, 'backups')).length >= 1);
+    assert.ok(readdirSync(resolveBackupDir('backups')).length >= 1);
     db.close();
   } finally {
     process.chdir(prevCwd);

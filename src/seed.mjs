@@ -20,7 +20,7 @@ import { createPurchase } from './repo/purchases.mjs';
 import { createSale } from './repo/sales.mjs';
 import { createStatement, setStatementStatus } from './repo/statements.mjs';
 import { rebuildInventory } from './repo/inventory.mjs';
-import { backupDb } from './backup.mjs';
+import { backupDb, resolveBackupDir } from './backup.mjs';
 import { tx, writeAudit } from './db.mjs';
 import { AppError } from './errors.mjs';
 
@@ -162,7 +162,7 @@ export function seedDemo(db) {
  */
 export function clearSeedData(db, { backupDir = 'backups' } = {}) {
   // 備份先行：失敗就直接丟錯，後面一律不執行。
-  const backupPath = backupDb(db, backupDir);
+  const backupPath = backupDb(db, resolveBackupDir(backupDir));
   const detected = detectSeedData(db);
   const deleted = { products: 0, suppliers: 0, customers: 0, purchases: 0, sales: 0, statements: 0 };
   if (!detected.present) {

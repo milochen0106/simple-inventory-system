@@ -237,9 +237,13 @@ export function listProducts(db, {
 
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
-    const like = `%${keyword}%`;
-    where.push('(p.name like ? or p.spec like ? or p.material like ? or p.note like ? or p.sku like ? or p.barcode like ?)');
-    params.push(like, like, like, like, like, like);
+    // 空白分詞、跨欄 AND：「油封 TC」應同時命中品名「油封」與規格「TC …」，
+    // 不能把含空格的完整字串當單一 LIKE 子字串（品名/規格分欄時必然查無）。
+    for (const token of keyword.split(/\s+/)) {
+      const like = `%${token.replace(/[%_\\]/g, '\\$&')}%`;
+      where.push("(p.name like ? escape '\\' or p.spec like ? escape '\\' or p.material like ? escape '\\' or p.note like ? escape '\\' or p.sku like ? escape '\\' or p.barcode like ? escape '\\')");
+      params.push(like, like, like, like, like, like);
+    }
   }
 
   if (low) {
