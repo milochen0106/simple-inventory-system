@@ -3,8 +3,22 @@ import { DatabaseSync } from 'node:sqlite';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { SCHEMA_VERSION, migrate, tx, writeAudit } from './db.mjs';
 import { AppError } from './errors.mjs';
+
+/**
+ * 相對備份目錄的統一解析基準：程式根目錄（server.mjs 所在目錄）。
+ * 與既有手動備份／還原前備份的 backups/ 位置一致，且不隨啟動時的工作目錄
+ * 或資料庫所在目錄漂移；絕對路徑設定不受影響。
+ */
+export const BACKUP_BASE_DIR = resolve(fileURLToPath(import.meta.url), '..', '..');
+
+/** 將備份目錄設定解析為絕對路徑：絕對路徑原樣保留，相對路徑以程式根目錄為基準。 */
+export function resolveBackupDir(dir, baseDir = BACKUP_BASE_DIR) {
+  if (!dir) return '';
+  return isAbsolute(dir) ? dir : resolve(baseDir, dir);
+}
 
 const TABLES_PARENT_FIRST = [
   'users', 'sessions', 'products', 'suppliers', 'customers', 'settings', 'doc_sequences',
@@ -37,6 +51,7 @@ export function pruneBackups(dir, keep = 7, { prefix = '進銷存-', excludeAuto
 
 /** 驗證備份後以單一交易替換營運資料；失敗時原資料完整保留。 */
 export function restoreDb(db, sourcePath, backupDir = 'backups') {
+  backupDir = resolveBackupDir(backupDir);
   let source;
   let validationDir;
   let restoreSourcePath = sourcePath;
@@ -110,6 +125,7 @@ export function restoreDb(db, sourcePath, backupDir = 'backups') {
 
 /** 備份後清除營運資料，保留防止啟動時重灌示範資料的設定標記。 */
 export function resetDb(db, backupDir = 'backups') {
+  backupDir = resolveBackupDir(backupDir);
   const backupPath = backupDb(db, backupDir);
   tx(db, () => {
     for (const table of TABLES_CHILD_FIRST) db.exec(`DELETE FROM ${table}`);
@@ -127,6 +143,8 @@ export function getBackupSettings(db) {
     auto_backup_enabled: rows.auto_backup_enabled !== '0',
     backup_dir: rows.backup_dir || 'backups',
     backup_secondary_dir: rows.backup_secondary_dir || '',
+    backup_dir_resolved: resolveBackupDir(rows.backup_dir || 'backups'),
+    backup_secondary_dir_resolved: resolveBackupDir(rows.backup_secondary_dir || ''),
     backup_keep: Math.max(1, Number(rows.backup_keep) || 30),
     last_auto_backup_at: rows.last_auto_backup_at || null,
     last_auto_backup_status: rows.last_auto_backup_status || null,
@@ -151,11 +169,10 @@ export function verifyBackupFile(file) {
  * 執行一次自動備份：主目錄備份＋完整性驗證＋次要目錄複製＋保留政策。
  * 回傳 { path, secondaryPath, error }；失敗記錄於 settings 供設定頁警示，不丟錯（排程用）。
  */
-export function runAutoBackup(db, { now = new Date(), baseDir = process.cwd() } = {}) {
+export function runAutoBackup(db, { now = new Date(), baseDir = BACKUP_BASE_DIR } = {}) {
   const cfg = getBackupSettings(db);
-  const resolveDir = (d) => (isAbsolute(d) ? d : resolve(baseDir, d));
-  cfg.backup_dir = resolveDir(cfg.backup_dir);
-  if (cfg.backup_secondary_dir) cfg.backup_secondary_dir = resolveDir(cfg.backup_secondary_dir);
+  cfg.backup_dir = resolveBackupDir(cfg.backup_dir, baseDir);
+  if (cfg.backup_secondary_dir) cfg.backup_secondary_dir = resolveBackupDir(cfg.backup_secondary_dir, baseDir);
   try {
     const path = backupDb(db, cfg.backup_dir, { prefix: '進銷存-auto-' });
     if (!verifyBackupFile(path)) throw new Error('自動備份檔完整性檢查失敗');
@@ -194,7 +211,7 @@ export function autoBackupDue(db, now = new Date()) {
 }
 
 /** 啟動排程：立即檢查一次，之後每小時檢查；回傳 timer（unref，不擋程序結束）。 */
-export function startAutoBackupScheduler(db, { intervalMs = 60 * 60 * 1000, log = console, baseDir = process.cwd() } = {}) {
+export function startAutoBackupScheduler(db, { intervalMs = 60 * 60 * 1000, log = console, baseDir = BACKUP_BASE_DIR } = {}) {
   const tick = () => {
     try {
       if (autoBackupDue(db)) {

@@ -7,7 +7,7 @@
 
 import { AppError } from '../errors.mjs';
 import { tx, writeAudit } from '../db.mjs';
-import { backupDb, getBackupSettings, pruneBackups, resetDb, restoreDb, runAutoBackup } from '../backup.mjs';
+import { backupDb, getBackupSettings, pruneBackups, resetDb, resolveBackupDir, restoreDb, runAutoBackup } from '../backup.mjs';
 import { normalizeTaxRate } from '../repo/tax-rate.mjs';
 import { isValidTaxId } from '../repo/tax-id.mjs';
 import { normalizeInvoiceNo } from '../repo/invoice.mjs';
@@ -924,6 +924,10 @@ export function createRoutes({ router, repo, db }) {
     const rows = db.prepare('select key, value from settings').all();
     const settings = {};
     for (const row of rows) settings[row.key] = row.value;
+    // 顯示實際解析後的絕對路徑，避免使用者誤判相對目錄的備份位置。
+    const backupCfg = getBackupSettings(db);
+    settings.backup_dir_resolved = backupCfg.backup_dir_resolved;
+    settings.backup_secondary_dir_resolved = backupCfg.backup_secondary_dir_resolved;
     sendJson(res, 200, { data: settings });
   });
 
@@ -952,7 +956,7 @@ export function createRoutes({ router, repo, db }) {
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/backup', async (req, res) => {
-    const dir = getBackupSettings(db).backup_dir;
+    const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
     const path = backupDb(db, dir);
     pruneBackups(dir, 7);
     sendJson(res, 200, { data: { path } });
@@ -966,7 +970,7 @@ export function createRoutes({ router, repo, db }) {
   router.add('POST', '/api/settings/reset', async (req, res) => {
     const body = await readJsonBody(req);
     if (body.confirm !== '重建空白資料庫') throw new AppError('確認文字不符，未執行重設。', 'BAD_REQUEST');
-    sendJson(res, 200, { data: resetDb(db, 'backups') });
+    sendJson(res, 200, { data: resetDb(db, getBackupSettings(db).backup_dir) });
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/restore', async (req, res) => {
@@ -982,7 +986,7 @@ export function createRoutes({ router, repo, db }) {
     const file = join(dir, 'upload.db');
     try {
       writeFileSync(file, Buffer.concat(chunks));
-      const result = restoreDb(db, file, 'backups');
+      const result = restoreDb(db, file, getBackupSettings(db).backup_dir);
       sendJson(res, 200, { data: result });
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -990,7 +994,7 @@ export function createRoutes({ router, repo, db }) {
   }, { roles: ['admin'] });
 
   router.add('GET', '/api/settings/backup/download', async (req, res) => {
-    const dir = 'backups';
+    const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
     if (!existsSync(dir)) {
       sendJson(res, 404, { error: '備份目錄不存在' });
       return;

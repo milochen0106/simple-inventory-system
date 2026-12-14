@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
-import { backupDb, restoreDb } from '../src/backup.mjs';
+import { backupDb, resolveBackupDir, restoreDb } from '../src/backup.mjs';
 import { clearSeedData, detectSeedData, seedDemo } from '../src/seed.mjs';
 import { normalizeProductKey } from '../shared/domain.mjs';
 import { createProduct, findDuplicateGroups, getProduct, mergeProducts } from '../src/repo/products.mjs';
@@ -158,14 +158,14 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   legacy.exec('PRAGMA user_version = 4');
   legacy.close();
 
-  // ── 本期遷移（在 tmp 目錄執行，遷移前備份落在 tmp/backups）──
+  // ── 本期遷移（遷移前備份落在程式根目錄 backups/，統一基準）──
   const cwd = process.cwd();
   process.chdir(dir);
   let db;
   try {
     db = openDb(dbFile);
     assert.equal(db.prepare('PRAGMA user_version').get().user_version, 10);
-    assert.ok(existsSync(join(backupDir, '')) || existsSync(backupDir), '遷移前應自動備份');
+    assert.ok(existsSync(resolveBackupDir('backups')), '遷移前應自動備份');
     // 示範警示出現
     const detected = detectSeedData(db);
     assert.equal(detected.present, true);

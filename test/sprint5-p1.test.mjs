@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openDb } from '../src/db.mjs';
 import { createProduct } from '../src/repo/products.mjs';
@@ -13,7 +13,7 @@ import { createPurchase, getPurchase, updatePurchase } from '../src/repo/purchas
 import { createSale, deleteSale, getSale, updateSale } from '../src/repo/sales.mjs';
 import { addPayment, aging, deletePayment, listPayments } from '../src/repo/payments.mjs';
 import { createStatement, setStatementStatus } from '../src/repo/statements.mjs';
-import { runAutoBackup, verifyBackupFile } from '../src/backup.mjs';
+import { backupDb, getBackupSettings, resolveBackupDir, runAutoBackup, verifyBackupFile } from '../src/backup.mjs';
 import { startServer } from '../server.mjs';
 
 function setup() {
@@ -191,6 +191,41 @@ test('D14-T1 auto backup creates verified copies and prunes to keep', () => {
     assert.equal(mainFiles.filter((f) => f.startsWith('進銷存-auto-')).length, 3);
     assert.ok(mainFiles.includes('進銷存-20260101-000000-000.db'));
     assert.equal(readdirSync(join(dir, 'second')).filter((f) => f.startsWith('進銷存-auto-')).length, 3);
+    db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('D14-T2 relative backup dir resolves to one place for auto and manual backup', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sprint5-backup-rel-'));
+  try {
+    const db = openDb(join(dir, 'app.db'));
+    const set = (k, v) => db.prepare(
+      'insert into settings (key,value) values (?,?) on conflict(key) do update set value=excluded.value',
+    ).run(k, v);
+    set('backup_dir', 'backups');
+    set('backup_secondary_dir', 'backups-second');
+    set('backup_keep', '2');
+    // 解析基準為程式根目錄：相對目錄解析後為絕對路徑，次要目錄同規則。
+    const cfg = getBackupSettings(db);
+    assert.ok(isAbsolute(cfg.backup_dir_resolved));
+    assert.equal(cfg.backup_dir_resolved, resolveBackupDir('backups'));
+    assert.equal(dirname(cfg.backup_secondary_dir_resolved), dirname(cfg.backup_dir_resolved));
+    // 絕對路徑原樣保留。
+    assert.equal(resolveBackupDir(join(dir, 'abs')), join(dir, 'abs'));
+    // 以暫存目錄模擬程式根目錄：自動備份與手動（立即）備份落在同一目錄。
+    const manualPath = backupDb(db, resolveBackupDir('backups', dir));
+    let last;
+    for (let i = 0; i < 4; i++) {
+      last = runAutoBackup(db, { baseDir: dir, now: new Date(Date.now() + i * 1000) });
+      assert.equal(last.error, null);
+    }
+    assert.equal(dirname(last.path), dirname(manualPath));
+    assert.equal(dirname(last.secondaryPath), join(dir, 'backups-second'));
+    // 保留政策只刪該目錄 auto 前綴：手動備份保留、auto 留最近 2 份。
+    const files = readdirSync(join(dir, 'backups'));
+    assert.equal(files.filter((f) => f.startsWith('進銷存-auto-')).length, 2);
+    assert.ok(files.includes(manualPath.split(/[\\/]/).pop()));
+    assert.equal(readdirSync(join(dir, 'backups-second')).filter((f) => f.startsWith('進銷存-auto-')).length, 2);
     db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

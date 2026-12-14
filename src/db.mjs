@@ -2,7 +2,8 @@
 //
 // 只用 Node.js 內建模組（node:sqlite），沒有任何 npm 依賴。
 import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 import { getAuthUserId } from './auth-context.mjs';
@@ -186,7 +187,8 @@ function migrateV4(db) {
 
 /** 遷移前以 VACUUM INTO 備份檔案型資料庫；失敗時直接丟錯，遷移不執行。 */
 function backupBeforeMigration(db) {
-  const dir = 'backups';
+  // 與手動／自動備份同一基準：程式根目錄下的 backups/（見 backup.mjs BACKUP_BASE_DIR）。
+  const dir = resolve(fileURLToPath(import.meta.url), '..', '..', 'backups');
   mkdirSync(dir, { recursive: true });
   const now = new Date();
   const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;

@@ -8,7 +8,7 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter } from './src/http/router.mjs';
 import { createRoutes, sendJson, sendError } from './src/http/routes.mjs';
@@ -296,7 +296,7 @@ export async function startServer({
   }
 
   // D14：自動備份排程（啟動檢查＋每小時檢查，滿 24 小時備份）。
-  const backupTimer = autoBackup ? startAutoBackupScheduler(db, { baseDir: dirname(resolve(dbFile)) }) : null;
+  const backupTimer = autoBackup ? startAutoBackupScheduler(db) : null;
   const app = createApp({ db });
   const server = createServer(app);
 

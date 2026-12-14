@@ -56,7 +56,8 @@ export async function render(element, params) {
   const backupSecondaryInput = el('input', { type: 'text', value: settings.backup_secondary_dir || '', placeholder: '選填：外接硬碟或雲端同步資料夾路徑' });
   const backupKeepInput = el('input', { type: 'number', value: settings.backup_keep || '30', min: '1', max: '365' });
 
-  const backupDirDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, settings.backup_dir || 'backups');
+  const backupDirDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, settings.backup_dir_resolved || settings.backup_dir || 'backups');
+  const backupSecondaryDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, settings.backup_secondary_dir_resolved || '（未設定）');
   const lastBackupDisplay = el('span', { class: 'text-muted', style: { fontSize: '13px' } },
     settings.last_auto_backup_at
       ? `${settings.last_auto_backup_at}（${settings.last_auto_backup_status || ''}${settings.last_auto_backup_error ? '：' + settings.last_auto_backup_error : ''}）`
@@ -115,6 +116,9 @@ export async function render(element, params) {
                 backup_secondary_dir: backupSecondaryInput.value.trim(),
                 backup_keep: backupKeepInput.value,
               });
+              const refreshed = await api.get('/api/settings');
+              backupDirDisplay.textContent = refreshed.backup_dir_resolved || backupDirInput.value.trim() || 'backups';
+              backupSecondaryDisplay.textContent = refreshed.backup_secondary_dir_resolved || '（未設定）';
               saveMsg.textContent = '設定已儲存';
               saveMsg.style.display = 'inline';
               setTimeout(() => { saveMsg.style.display = 'none'; }, 2500);
@@ -221,8 +225,12 @@ export async function render(element, params) {
         '修改備份設定後請按上方「儲存設定」。伺服器未啟動時不會備份。'),
       el('div', { class: 'info-bar', style: { marginBottom: '16px' } },
         el('div', { class: 'info-bar-item' },
-          el('span', { class: 'info-bar-label' }, '備份目錄'),
+          el('span', { class: 'info-bar-label' }, '備份目錄（實際路徑）'),
           backupDirDisplay,
+        ),
+        el('div', { class: 'info-bar-item' },
+          el('span', { class: 'info-bar-label' }, '次要目錄（實際路徑）'),
+          backupSecondaryDisplay,
         ),
         el('div', { class: 'info-bar-item' },
           el('span', { class: 'info-bar-label' }, '最後備份'),
