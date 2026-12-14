@@ -73,6 +73,7 @@ export async function renderDashboard(element, params) {
   let recentPurchases = [];
   let recentSales = [];
   let lowStockProducts = [];
+  let lowStockTotal = 0;
 
   function selectedToday() {
     return representativeDayForPeriodMonth(monthInput.value || ymOfDate(_nowPeriod.end));
@@ -84,16 +85,17 @@ export async function renderDashboard(element, params) {
       const today = selectedToday();
       const [dash, purchases, sales, lowProducts] = await Promise.all([
         api.get(`/api/dashboard?today=${today}`),
-        api.get('/api/purchases'),
-        api.get('/api/sales'),
-        api.get('/api/products?low=true'),
+        api.getPage('/api/purchases?page=1&page_size=5'),
+        api.getPage('/api/sales?page=1&page_size=5'),
+        api.getPage('/api/products?low=true&page=1&page_size=50'),
       ]);
       dashboard = dash;
       monthInput.value = ymOfDate(dashboard.period.end);
       periodLabel.textContent = `${dashboard.period.label}（${dashboard.period.start} ～ ${dashboard.period.end}）`;
-      recentPurchases = (purchases || []).slice(0, 5);
-      recentSales = (sales || []).slice(0, 5);
-      lowStockProducts = lowProducts || [];
+      recentPurchases = purchases.rows;
+      recentSales = sales.rows;
+      lowStockProducts = lowProducts.rows;
+      lowStockTotal = lowProducts.meta?.total ?? lowStockProducts.length;
 
       renderCards();
       renderSeedWarning();
@@ -232,7 +234,7 @@ export async function renderDashboard(element, params) {
     lowStockWrap.replaceChildren(
       el('div', { class: 'section-header' },
         el('h2', { class: 'section-title' }, '庫存提醒'),
-        el('span', { class: 'badge badge-danger' }, `${lowStockProducts.length} 項低於安全庫存`),
+        el('span', { class: 'badge badge-danger' }, `${lowStockTotal} 項低於安全庫存${lowStockTotal > lowStockProducts.length ? `（顯示前 ${lowStockProducts.length} 項，至商品頁查看全部）` : ''}`),
       ),
       el('div', { class: 'table-wrap' },
         el('table', {},

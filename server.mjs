@@ -266,6 +266,9 @@ export async function startServer({
 } = {}) {
   const db = openDb(dbFile);
 
+  // D8：冪等鍵保留至少 7 天，啟動時清除 30 天前紀錄。
+  db.prepare("delete from idempotency_keys where created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')").run();
+
   // D2：啟動時絕不自動灌入示範資料；若庫內仍有示範資料，每次啟動都要在
   // console 警示示範筆數與已鎖定對帳單的往來對象／期間（總覽頁另有警示）。
   const seedWarning = detectSeedData(db);

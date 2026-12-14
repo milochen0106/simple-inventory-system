@@ -3,11 +3,13 @@
 // 不得自行寫一套金額演算法。金額一律台幣整數分；原幣別備註欄不參與計算。
 import { api } from '../lib/api.mjs';
 import {
-  el, twdMoney, createSearchableSelect, lineItemCell, confirmDialog,
+  el, twdMoney, lineItemCell, confirmDialog,
 } from '../lib/dom.mjs';
 import {
   lineAmount, taxOf, apportion, divHalfUp, decimalPlaces, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
+import { createPager } from '../lib/pager.mjs';
+import { createProductPicker } from '../lib/product-picker.mjs';
 
 /** 建立進貨列表 API 查詢字串（純函式）。 */
 export function buildPurchaseListQuery({
@@ -19,6 +21,8 @@ export function buildPurchaseListQuery({
   paid = '',
   sort = '',
   dir = '',
+  page = '',
+  page_size = '',
 } = {}) {
   const qs = new URLSearchParams();
   if (q) qs.set('q', q);
@@ -29,6 +33,8 @@ export function buildPurchaseListQuery({
   if (paid !== '' && paid != null) qs.set('paid', String(paid));
   if (sort) qs.set('sort', sort);
   if (dir) qs.set('dir', dir);
+  if (page !== '' && page != null) qs.set('page', String(page));
+  if (page_size !== '' && page_size != null) qs.set('page_size', String(page_size));
   return qs.toString();
 }
 
@@ -187,7 +193,9 @@ export async function renderPurchases(element, params) {
   );
 
   const tableWrap = el('div', { id: 'purchases-table-wrap' });
-  element.replaceChildren(toolbar, tableWrap);
+  let currentPage = 1;
+  const pager = createPager((page) => { currentPage = page; load(); });
+  element.replaceChildren(toolbar, tableWrap, pager.element);
 
   async function loadSuppliers() {
     try {
@@ -213,9 +221,12 @@ export async function renderPurchases(element, params) {
         paid: statusSelect.value,
         sort,
         dir,
+        page: currentPage,
+        page_size: 50,
       });
-      const purchases = await api.get(`/api/purchases${q ? `?${q}` : ''}`);
-      renderTable(purchases);
+      const pageResult = await api.getPage(`/api/purchases?${q}`);
+      pager.update(pageResult.meta);
+      renderTable(pageResult.rows);
     } catch (err) {
       tableWrap.replaceChildren(
         el('div', { class: 'empty-state' },
@@ -278,13 +289,14 @@ export async function renderPurchases(element, params) {
   }
 
   let searchTimer = null;
-  searchInput.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(load, 150); });
-  fromInput.addEventListener('change', load);
-  toInput.addEventListener('change', load);
-  exactDateInput.addEventListener('change', load);
-  supplierSelect.addEventListener('change', load);
-  statusSelect.addEventListener('change', load);
-  sortSelect.addEventListener('change', load);
+  const reloadFromFirstPage = () => { currentPage = 1; load(); };
+  searchInput.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(reloadFromFirstPage, 150); });
+  fromInput.addEventListener('change', reloadFromFirstPage);
+  toInput.addEventListener('change', reloadFromFirstPage);
+  exactDateInput.addEventListener('change', reloadFromFirstPage);
+  supplierSelect.addEventListener('change', reloadFromFirstPage);
+  statusSelect.addEventListener('change', reloadFromFirstPage);
+  sortSelect.addEventListener('change', reloadFromFirstPage);
   clearBtn.addEventListener('click', () => {
     searchInput.value = '';
     fromInput.value = '';
@@ -293,7 +305,7 @@ export async function renderPurchases(element, params) {
     supplierSelect.value = '';
     statusSelect.value = '';
     sortSelect.value = 'date:desc';
-    load();
+    reloadFromFirstPage();
   });
 
   await loadSuppliers();
@@ -307,14 +319,12 @@ export async function renderPurchaseForm(element, params) {
     el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…'))
   );
 
-  // 載入供應商、商品與預設設定
+  // 載入供應商與預設設定（商品改搜尋選取，不全載入，D6）
   let suppliers = [];
-  let products = [];
   let settings = {};
   try {
-    [suppliers, products, settings] = await Promise.all([
+    [suppliers, settings] = await Promise.all([
       api.get('/api/suppliers'),
-      api.get('/api/products'),
       api.get('/api/settings').catch(() => ({})),
     ]);
   } catch (err) {
@@ -418,14 +428,17 @@ export async function renderPurchaseForm(element, params) {
   const itemsRows = [];
 
   function addItemRow(item = {}) {
-    const { container: productContainer, select: productSelect, setValue: setProductValue } = createSearchableSelect(
-      '搜尋並選擇商品…',
-      ...products.map((p) => el('option', {
-        value: p.id,
-        'data-unit': p.price_unit || 'pcs',
-        'data-units-per-set': p.units_per_set ?? '',
-      }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`))
-    );
+    const picker = createProductPicker({
+      onSelect: (product) => {
+        rowData.product_id = product?.id ?? '';
+        if (product?.price_unit) {
+          unitSelect.value = product.price_unit;
+          rowData.price_unit = unitSelect.value;
+        }
+        updateAmount();
+      },
+    });
+    const productContainer = picker.container;
     const qtyInput = el('input', { type: 'text', placeholder: '數量（個）' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
     const setHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', lineHeight: '1.5' } }, '');
@@ -466,7 +479,7 @@ export async function renderPurchaseForm(element, params) {
     };
 
     function selectedProduct() {
-      return products.find((p) => String(p.id) === String(productSelect.value)) || null;
+      return picker.getProduct();
     }
 
     // 每組數量取自所選商品主檔；編輯既有單且商品已不在清單時退回明細快照。
@@ -484,12 +497,16 @@ export async function renderPurchaseForm(element, params) {
     }
 
     if (item.product_id) {
-      setProductValue(item.product_id);
+      picker.setProduct({
+        id: item.product_id,
+        name: item.product_name || `商品 #${item.product_id}`,
+        spec: item.product_spec ?? null,
+        sku: item.product_sku ?? null,
+        price_unit: item.product_price_unit || item.price_unit || 'pcs',
+        units_per_set: item.product_units_per_set ?? item.units_per_set ?? null,
+        stock_qty: item.product_stock_qty ?? null,
+      });
       rowData.product_id = item.product_id;
-    } else if (products.length > 0) {
-      setProductValue(products[0].id);
-      rowData.product_id = productSelect.value;
-      rowData.price_unit = products[0].price_unit || 'pcs';
     }
     if (item.qty != null) qtyInput.value = item.qty;
     if (rowData.unit_price_twd !== '') priceInput.value = rowData.unit_price_twd;
@@ -518,15 +535,6 @@ export async function renderPurchaseForm(element, params) {
     }
     rowData.updateAmount = updateAmount;
 
-    productSelect.addEventListener('change', () => {
-      rowData.product_id = productSelect.value;
-      const opt = productSelect.options[productSelect.selectedIndex];
-      if (opt?.dataset?.unit) {
-        unitSelect.value = opt.dataset.unit;
-        rowData.price_unit = unitSelect.value;
-      }
-      updateAmount();
-    });
     qtyInput.addEventListener('input', (e) => { rowData.qty = e.target.value; updateAmount(); });
     blockEnterSubmit(qtyInput, () => { updateAmount(); updateTotals(); });
     priceInput.addEventListener('input', (e) => { rowData.unit_price_twd = e.target.value; updateAmount(); });
@@ -626,9 +634,15 @@ export async function renderPurchaseForm(element, params) {
     },
   }, '刪除') : null;
 
+  // D8：每次開啟表單一把冪等鍵，失敗重試沿用，防連點／重送建重複單。
+  const idempotencyKey = crypto.randomUUID();
+  let submitting = false;
+  const submitBtn = el('button', { class: 'btn btn-primary', type: 'submit' },
+    isNew ? '新增進貨單' : '儲存變更');
   const formEl = el('form', {
     onsubmit: async (e) => {
       e.preventDefault();
+      if (submitting) return;
       errorBox.style.display = 'none';
       let formData;
       try {
@@ -675,9 +689,11 @@ export async function renderPurchaseForm(element, params) {
         return;
       }
 
+      submitting = true;
+      submitBtn.disabled = true;
       try {
         if (isNew) {
-          await api.post('/api/purchases', formData);
+          await api.post('/api/purchases', formData, { 'Idempotency-Key': idempotencyKey });
         } else {
           await api.put(`/api/purchases/${params.id}`, formData);
         }
@@ -685,6 +701,8 @@ export async function renderPurchaseForm(element, params) {
       } catch (err) {
         errorBox.textContent = err.message || '儲存失敗';
         errorBox.style.display = 'block';
+        submitting = false;
+        submitBtn.disabled = false;
       }
     },
   },
@@ -752,7 +770,7 @@ export async function renderPurchaseForm(element, params) {
     el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px' } },
       deleteBtn,
       el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { location.hash = '#/purchases'; } }, '取消'),
-      el('button', { class: 'btn btn-primary', type: 'submit' }, isNew ? '新增進貨單' : '儲存變更'),
+      submitBtn,
     ),
   );
 

@@ -240,3 +240,31 @@ CREATE INDEX IF NOT EXISTS idx_purchases_date
 
 CREATE INDEX IF NOT EXISTS idx_sales_date
   ON sales (date);
+
+-- D6（SCHEMA v8）：關鍵查詢索引
+CREATE INDEX IF NOT EXISTS idx_purchase_items_product_id
+  ON purchase_items (product_id);
+
+CREATE INDEX IF NOT EXISTS idx_sale_items_product_id
+  ON sale_items (product_id);
+
+CREATE INDEX IF NOT EXISTS idx_purchases_supplier_date
+  ON purchases (supplier_id, date);
+
+CREATE INDEX IF NOT EXISTS idx_sales_customer_date
+  ON sales (customer_id, date);
+
+CREATE INDEX IF NOT EXISTS idx_products_name
+  ON products (name);
+
+-- D8（SCHEMA v8）：進銷貨建立冪等鍵（防連點／重送建重複單）
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key             TEXT    NOT NULL,
+  endpoint        TEXT    NOT NULL,
+  user_id         INTEGER NOT NULL,
+  request_hash    TEXT    NOT NULL,
+  response_status INTEGER NOT NULL,
+  response_json   TEXT    NOT NULL,
+  created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  PRIMARY KEY (key, endpoint, user_id)
+);

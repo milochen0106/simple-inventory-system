@@ -3,6 +3,23 @@
 本專案採用 [語意化版本](https://semver.org/lang/zh-TW/)：`MAJOR.MINOR.PATCH`。
 每次更新都必須升版並在此新增條目（規則見 `AGENTS.md`）。
 
+## [1.10.0] - 2026-12-14
+
+Sprint 4（P0 D6 分頁／索引＋D8 請求上限／防重複）。P0 八項（D1–D8）全數修復；完成後仍為單機單人試行，不可作為可商業運作或唯一帳務來源，正式上線仍缺 P1、T1–T7、備份還原演練與雙軌試行。
+
+### Added
+
+- 伺服器端分頁（D6）：商品、進貨、銷貨列表支援 `page`／`page_size`（預設 50、上限 200），回應附 `meta`（total／page／page_size／total_pages）；前端三列表分頁載入並顯示總筆數與頁碼，篩選變更回第 1 頁；總覽頁只取最新 5 筆與低庫存第一頁。
+- 商品搜尋選取（D6）：進貨、銷貨、庫存調整表單改輸入關鍵字即時查詢（候選上限 20 筆），不再全載入商品；編輯既有單正確還原明細商品、計價單位與每組數量。
+- 關鍵索引（D6）：`purchase_items(product_id)`、`sale_items(product_id)`、`purchases(supplier_id, date)`、`sales(customer_id, date)`、`products(name)`。10,000 商品效能實測（`BENCH_PERF=1 node scripts/bench-perf.mjs`，暫存 DB）：六種查詢中位數皆 < 20 ms，庫存重播量測約 215 ms。
+- JSON 請求上限（D8）：全部 JSON 端點上限 1 MiB，超限回 413 且不寫入；500 明細單據在上限內可正常建立。
+- 進銷貨建立冪等鍵（D8）：`Idempotency-Key` 同鍵同內容回原單據不重建、同鍵不同內容回 409；前端送出期間停用儲存按鈕，失敗重試沿用同鍵。冪等鍵保留至少 7 天，啟動清除 30 天前紀錄。
+- 新增測試：D6-T1–T3、D8-T1–T4 與 v8 遷移（`test/sprint4-d6-d8.test.mjs`）；效能實測獨立腳本 `scripts/bench-perf.mjs`（opt-in、暫存 DB）。
+
+### Changed
+
+- 資料庫結構版本升至 8（新增索引與 `idempotency_keys` 表，無資料轉換，遷移前自動備份）。
+
 ## [1.9.0] - 2026-12-14
 
 Sprint 3（P0 D3 set 換算＋進貨全台幣化含 D4）。完成後仍為單機單人試行，不可作為可商業運作或唯一帳務來源。

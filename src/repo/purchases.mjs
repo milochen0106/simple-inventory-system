@@ -19,6 +19,7 @@ import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
+import { pagedQuery } from './pagination.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
@@ -643,6 +644,8 @@ export function listPurchases(db, {
   status,
   sort = '',
   dir = '',
+  page,
+  page_size,
 } = {}) {
   const where = [];
   const params = [];
@@ -688,14 +691,16 @@ export function listPurchases(db, {
   }
 
   const orderBy = normalizeSort(sort, dir, PURCHASE_SORT, 'p.date desc, p.id desc');
+  const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
   const sql = `select p.*, s.name as supplier_name,
       (select count(*) from purchase_items pi where pi.purchase_id = p.id) as item_count
     from purchases p
-    join suppliers s on s.id = p.supplier_id
-    ${where.length ? `where ${where.join(' and ')}` : ''}
+    join suppliers s on s.id = p.supplier_id${whereSql}
     order by ${orderBy}`;
-
-  return db.prepare(sql).all(...params);
+  return pagedQuery(db, {
+    countSql: `select count(*) as c from purchases p join suppliers s on s.id = p.supplier_id${whereSql}`,
+    sql, params, page, pageSize: page_size,
+  });
 }
 
 /**
@@ -718,7 +723,7 @@ export function getPurchase(db, id) {
   }
 
   const items = db.prepare(
-    `select pi.*, pr.name as product_name, pr.spec as product_spec
+    `select pi.*, pr.name as product_name, pr.spec as product_spec, pr.sku as product_sku, pr.price_unit as product_price_unit, pr.units_per_set as product_units_per_set, pr.stock_qty as product_stock_qty
        from purchase_items pi
        join products pr on pr.id = pi.product_id
       where pi.purchase_id = ?

@@ -1,9 +1,11 @@
 // 銷貨紀錄頁與銷貨單表單（spec §8.5）。
 import { api } from '../lib/api.mjs';
-import { el, money, twdMoney, createSearchableSelect, lineItemCell, confirmDialog } from '../lib/dom.mjs';
+import { el, money, twdMoney, lineItemCell, confirmDialog } from '../lib/dom.mjs';
 import {
   lineAmount, taxOf, netFromGross, parseAmountOrThrow, qtyToMilli,
 } from '../../shared/domain.mjs';
+import { createPager } from '../lib/pager.mjs';
+import { createProductPicker } from '../lib/product-picker.mjs';
 
 /** 建立銷貨列表 API 查詢字串（純函式）。 */
 export function buildSaleListQuery({
@@ -15,6 +17,8 @@ export function buildSaleListQuery({
   paid = '',
   sort = '',
   dir = '',
+  page = '',
+  page_size = '',
 } = {}) {
   const qs = new URLSearchParams();
   if (q) qs.set('q', q);
@@ -25,6 +29,8 @@ export function buildSaleListQuery({
   if (paid !== '' && paid != null) qs.set('paid', String(paid));
   if (sort) qs.set('sort', sort);
   if (dir) qs.set('dir', dir);
+  if (page !== '' && page != null) qs.set('page', String(page));
+  if (page_size !== '' && page_size != null) qs.set('page_size', String(page_size));
   return qs.toString();
 }
 
@@ -155,7 +161,9 @@ export async function renderSales(element, params) {
   );
 
   const tableWrap = el('div', { id: 'sales-table-wrap' });
-  element.replaceChildren(toolbar, tableWrap);
+  let currentPage = 1;
+  const pager = createPager((page) => { currentPage = page; load(); });
+  element.replaceChildren(toolbar, tableWrap, pager.element);
 
   async function loadCustomers() {
     try {
@@ -181,9 +189,12 @@ export async function renderSales(element, params) {
         paid: statusSelect.value,
         sort,
         dir,
+        page: currentPage,
+        page_size: 50,
       });
-      const sales = await api.get(`/api/sales${q ? `?${q}` : ''}`);
-      renderTable(sales);
+      const pageResult = await api.getPage(`/api/sales?${q}`);
+      pager.update(pageResult.meta);
+      renderTable(pageResult.rows);
     } catch (err) {
       tableWrap.replaceChildren(
         el('div', { class: 'empty-state' },
@@ -244,13 +255,14 @@ export async function renderSales(element, params) {
   }
 
   let searchTimer = null;
-  searchInput.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(load, 150); });
-  fromInput.addEventListener('change', load);
-  toInput.addEventListener('change', load);
-  exactDateInput.addEventListener('change', load);
-  customerSelect.addEventListener('change', load);
-  statusSelect.addEventListener('change', load);
-  sortSelect.addEventListener('change', load);
+  const reloadFromFirstPage = () => { currentPage = 1; load(); };
+  searchInput.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(reloadFromFirstPage, 150); });
+  fromInput.addEventListener('change', reloadFromFirstPage);
+  toInput.addEventListener('change', reloadFromFirstPage);
+  exactDateInput.addEventListener('change', reloadFromFirstPage);
+  customerSelect.addEventListener('change', reloadFromFirstPage);
+  statusSelect.addEventListener('change', reloadFromFirstPage);
+  sortSelect.addEventListener('change', reloadFromFirstPage);
   clearBtn.addEventListener('click', () => {
     searchInput.value = '';
     fromInput.value = '';
@@ -259,7 +271,7 @@ export async function renderSales(element, params) {
     customerSelect.value = '';
     statusSelect.value = '';
     sortSelect.value = 'date:desc';
-    load();
+    reloadFromFirstPage();
   });
 
   await loadCustomers();
@@ -274,12 +286,10 @@ export async function renderSaleForm(element, params) {
   );
 
   let customers = [];
-  let products = [];
   let settings = {};
   try {
-    [customers, products, settings] = await Promise.all([
+    [customers, settings] = await Promise.all([
       api.get('/api/customers'),
-      api.get('/api/products'),
       api.get('/api/settings').catch(() => ({})),
     ]);
   } catch (err) {
@@ -329,15 +339,19 @@ export async function renderSaleForm(element, params) {
   }
 
   function addItemRow(item = {}) {
-    const { container: productContainer, select: productSelect, setValue: setProductValue } = createSearchableSelect(
-      '搜尋並選擇商品…',
-      ...products.map((p) => el('option', {
-        value: p.id,
-        'data-stock': Number(p.stock_qty ?? 0),
-        'data-unit': p.price_unit || 'pcs',
-        'data-units-per-set': p.units_per_set ?? '',
-      }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`))
-    );
+    const picker = createProductPicker({
+      onSelect: (product) => {
+        rowData.product_id = product?.id ?? '';
+        rowData.stock_qty = product?.stock_qty ?? null;
+        if (product?.price_unit) {
+          unitSelect.value = product.price_unit;
+          rowData.price_unit = unitSelect.value;
+        }
+        updateStockHint();
+        updateAmount();
+      },
+    });
+    const productContainer = picker.container;
     const stockHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
@@ -374,12 +388,12 @@ export async function renderSaleForm(element, params) {
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
       units_per_set: item.units_per_set ?? null,
+      stock_qty: item.product_stock_qty ?? null,
     };
 
     function updateStockHint() {
-      const pid = Number(productSelect.value);
-      const opt = productSelect.options[productSelect.selectedIndex];
-      const baseMilli = qtyToMilli(Number(opt?.dataset?.stock ?? 0), '庫存');
+      const pid = Number(rowData.product_id);
+      const baseMilli = qtyToMilli(Number(rowData.stock_qty ?? 0), '庫存');
       const originalMilli = Number(originalQtyByProduct.get(pid) ?? 0);
       const stock = (baseMilli + originalMilli) / 1000;
       stockHint.textContent = stock > 0 ? `可出貨 ${stock} 個` : '無庫存';
@@ -388,7 +402,7 @@ export async function renderSaleForm(element, params) {
 
     // 每組數量取自所選商品主檔；編輯既有單且商品已不在清單時退回明細快照。
     function refreshUnitsPerSet() {
-      const product = products.find((p) => String(p.id) === String(productSelect.value));
+      const product = picker.getProduct();
       if (product) rowData.units_per_set = product.units_per_set ?? null;
       if (unitSelect.value === 'set') {
         setHint.textContent = rowData.units_per_set
@@ -417,32 +431,21 @@ export async function renderSaleForm(element, params) {
     }
     rowData.updateAmount = updateAmount;
 
-    productSelect.addEventListener('change', () => {
-      rowData.product_id = productSelect.value;
-      const opt = productSelect.options[productSelect.selectedIndex];
-      if (opt?.dataset?.unit) {
-        unitSelect.value = opt.dataset.unit;
-        rowData.price_unit = unitSelect.value;
-      }
-      updateStockHint();
-      updateAmount();
-    });
     qtyInput.addEventListener('input', (e) => { rowData.qty = e.target.value; updateAmount(); });
     priceInput.addEventListener('input', (e) => { rowData.unit_price_twd = e.target.value; updateAmount(); });
     unitSelect.addEventListener('change', (e) => { rowData.price_unit = e.target.value; updateAmount(); });
 
     if (item.product_id) {
-      setProductValue(item.product_id);
+      picker.setProduct({
+        id: item.product_id,
+        name: item.product_name || `商品 #${item.product_id}`,
+        spec: item.product_spec ?? null,
+        sku: item.product_sku ?? null,
+        price_unit: item.product_price_unit || item.price_unit || 'pcs',
+        units_per_set: item.product_units_per_set ?? item.units_per_set ?? null,
+        stock_qty: item.product_stock_qty ?? null,
+      });
       rowData.product_id = item.product_id;
-      const opt = productSelect.options[productSelect.selectedIndex];
-      if (opt?.dataset?.unit) {
-        unitSelect.value = opt.dataset.unit;
-        rowData.price_unit = unitSelect.value;
-      }
-    } else if (products.length > 0) {
-      setProductValue(productSelect.value);
-      rowData.product_id = productSelect.value;
-      rowData.price_unit = products[0].price_unit || 'pcs';
     }
     if (item.qty != null) qtyInput.value = item.qty;
     if (rowData.unit_price_twd !== '') priceInput.value = rowData.unit_price_twd;
@@ -517,16 +520,23 @@ export async function renderSaleForm(element, params) {
     },
   }, '刪除') : null;
 
+  // D8：每次開啟表單一把冪等鍵，失敗重試沿用，防連點／重送建重複單。
+  const idempotencyKey = crypto.randomUUID();
+  let submitting = false;
+  const submitBtn = el('button', { class: 'btn btn-primary', type: 'submit' },
+    isNew ? '新增銷貨單' : '儲存變更');
   const formEl = el('form', {
     onsubmit: async (e) => {
       e.preventDefault();
+      if (submitting) return;
       errorBox.style.display = 'none';
 
       const stockMap = {};
-      for (const p of products) {
-        stockMap[p.id] = (
-          qtyToMilli(Number(p.stock_qty ?? 0), '庫存')
-          + Number(originalQtyByProduct.get(p.id) ?? 0)
+      for (const it of itemsRows) {
+        if (!it.product_id) continue;
+        stockMap[it.product_id] = (
+          qtyToMilli(Number(it.stock_qty ?? 0), '庫存')
+          + Number(originalQtyByProduct.get(Number(it.product_id)) ?? 0)
         ) / 1000;
       }
 
@@ -561,9 +571,11 @@ export async function renderSaleForm(element, params) {
         return;
       }
 
+      submitting = true;
+      submitBtn.disabled = true;
       try {
         if (isNew) {
-          await api.post('/api/sales', formData);
+          await api.post('/api/sales', formData, { 'Idempotency-Key': idempotencyKey });
         } else {
           await api.put(`/api/sales/${params.id}`, formData);
         }
@@ -571,6 +583,8 @@ export async function renderSaleForm(element, params) {
       } catch (err) {
         errorBox.textContent = err.message || '儲存失敗';
         errorBox.style.display = 'block';
+        submitting = false;
+        submitBtn.disabled = false;
       }
     },
   },
@@ -621,7 +635,7 @@ export async function renderSaleForm(element, params) {
     el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px' } },
       deleteBtn,
       el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { location.hash = '#/sales'; } }, '取消'),
-      el('button', { class: 'btn btn-primary', type: 'submit' }, isNew ? '新增銷貨單' : '儲存變更'),
+      submitBtn,
     ),
   );
 
