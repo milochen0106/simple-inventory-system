@@ -20,6 +20,8 @@ import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
 import { pagedQuery } from './pagination.mjs';
+import { addPayment, assertNoPayments, assertTotalCoversPaid, hasPayments, syncDocPayment } from './payments.mjs';
+import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
@@ -202,16 +204,10 @@ function applyImportModeRules(importMode, taxRate, taxInCost) {
   return { taxRate, taxInCost };
 }
 
-function normalizeTaxRate(value) {
-  const rate = value ?? 0;
-  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0) {
-    throw new AppError(
-      '稅率必須是大於或等於 0 的數字',
-      'BAD_REQUEST',
-      { tax_rate: value },
-    );
-  }
-  return rate;
+function normalizeTaxRate(value, existingRate = undefined, importMode = 'local') {
+  // D4/D16：海外模式稅率由後端強制歸零，不對傳入值做白名單檢查。
+  if (importMode === 'overseas') return 0;
+  return normalizeTaxRateWhitelist(value, { defaultRate: 0, existingRate });
 }
 
 function normalizeTaxInCost(value) {
@@ -307,7 +303,7 @@ export function createPurchase(db, payload = {}) {
     const importMode = normalizeImportMode(data.import_mode);
     const { taxRate, taxInCost } = applyImportModeRules(
       importMode,
-      normalizeTaxRate(data.tax_rate),
+      normalizeTaxRate(data.tax_rate, undefined, importMode),
       normalizeTaxInCost(data.tax_in_cost),
     );
     const memo = normalizeSourceMemo(data);
@@ -327,8 +323,8 @@ export function createPurchase(db, payload = {}) {
       freight_twd: freight,
     });
 
-    const paid = supplier.payment_type === 'prepaid' ? 1 : 0;
-    const paidAt = paid ? nowIso() : null;
+    const paid = 0;
+    const paidAt = null;
     const docNo = nextDocNo(db, 'purchase', date);
     const at = nowIso();
 
@@ -365,6 +361,13 @@ export function createPurchase(db, payload = {}) {
 
     const id = Number(result.lastInsertRowid);
     insertItemsAndApplyStock(db, id, items, totals.shares);
+    // D10：預付供應商或建立時標記已付款 → 建立全額付款紀錄。
+    if ((supplier.payment_type === 'prepaid' || data.paid === 1 || data.paid === true) && totals.total_twd > 0) {
+      addPayment(db, 'purchase', id, {
+        amount_twd: totals.total_twd, paid_date: date,
+        note: data.payment_note ?? (supplier.payment_type === 'prepaid' ? '預付供應商自動付款' : '建立時已付款'),
+      });
+    }
     rebuildInventory(db, items.map((item) => item.product_id));
     writeAudit(db, { action: 'create', table: 'purchases', recordId: id, after: getPurchase(db, id) });
 
@@ -462,7 +465,7 @@ export function updatePurchase(db, id, payload = {}) {
     const importMode = normalizeImportMode(merged.import_mode);
     const { taxRate, taxInCost } = applyImportModeRules(
       importMode,
-      normalizeTaxRate(merged.tax_rate),
+      normalizeTaxRate(merged.tax_rate, header.tax_rate, importMode),
       normalizeTaxInCost(merged.tax_in_cost),
     );
     const memo = normalizeSourceMemo(merged);
@@ -510,14 +513,11 @@ export function updatePurchase(db, id, payload = {}) {
       freight_twd: freight,
     });
 
-    let paidAt;
-    if (data.paid_at !== undefined) {
-      paidAt = optionalText(data.paid_at);
-    } else if (paid !== Number(header.paid)) {
-      paidAt = paid ? nowIso() : null;
-    } else {
-      paidAt = header.paid_at;
+    assertTotalCoversPaid(db, 'purchase', id, totals.total_twd);
+    if (data.paid !== undefined && paid === 0 && hasPayments(db, 'purchase', id)) {
+      throw new AppError('此單據已有付款紀錄，請先由管理者刪除付款紀錄，不能直接標記未付款。', 'CONFLICT', { id });
     }
+    let paidAt = header.paid_at;
 
     db.prepare(
       `update purchases
@@ -542,7 +542,7 @@ export function updatePurchase(db, id, payload = {}) {
       memo.source_currency,
       memo.source_amount,
       memo.source_exchange_rate,
-      paid,
+      header.paid,
       paidAt,
       optionalText(merged.note),
       nowIso(),
@@ -566,6 +566,14 @@ export function updatePurchase(db, id, payload = {}) {
     }
 
     if (costChanged || dateChanged) rebuildInventory(db, inventoryProductIds);
+    // D10：paid=1 相容路徑 → 補足未付餘額付款紀錄；其餘情況同步快取。
+    if (data.paid !== undefined && paid === 1) {
+      const balance = totals.total_twd - Number(header.paid_amount_twd ?? 0);
+      if (balance > 0) {
+        const payDate = data.paid_at ? String(data.paid_at).slice(0, 10) : date;
+        addPayment(db, 'purchase', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, note: data.payment_note ?? '標記已付款' });
+      } else syncDocPayment(db, 'purchase', id);
+    } else syncDocPayment(db, 'purchase', id);
     writeAudit(db, { action: 'update', table: 'purchases', recordId: id, before, after: getPurchase(db, id) });
   });
 }
@@ -583,6 +591,7 @@ export function deletePurchase(db, id) {
   return tx(db, () => {
     const before = getPurchase(db, id);
 
+    assertNoPayments(db, 'purchase', id);
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'supplier', before.header.supplier_id, before.header.date);
 

@@ -96,14 +96,16 @@ export async function renderStatements(element, params) {
   let lastPreview = null;
 
   const STATUS_LABEL = {
-    draft: '草稿／已作廢',
+    draft: '草稿',
     issued: '已開立（鎖定期間）',
     paid: '已結清（鎖定期間）',
+    void: '已作廢',
   };
   const STATUS_BADGE = {
     draft: 'badge badge-muted',
     issued: 'badge badge-warn',
     paid: 'badge badge-ok',
+    void: 'badge badge-muted',
   };
 
   function clearError() {
@@ -269,10 +271,10 @@ export async function renderStatements(element, params) {
     } else if (s.status === 'issued') {
       actions.push(
         el('button', { class: 'btn btn-primary btn-sm', onclick: () => changeStatus(s.id, 'paid') }, s.type === 'customer' ? '標記已收款' : '標記已付款'),
-        el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'draft') }, '作廢'),
+        el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'void') }, '作廢'),
       );
     } else if (s.status === 'paid') {
-      actions.push(el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'draft') }, '作廢'));
+      actions.push(el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'void') }, '作廢'));
     }
     return actions;
   }
@@ -326,7 +328,7 @@ export async function renderStatements(element, params) {
       el('button', { class: 'btn btn-primary btn-sm', onclick: () => createDraft() }, '產生對帳單'),
       el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'issued'), disabled: !selectedStatement || selectedStatement.status !== 'draft' }, '開立'),
       el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'paid'), disabled: !selectedStatement || selectedStatement.status !== 'issued' }, kind === 'customer' ? '標記已收款' : '標記已付款'),
-      el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'draft'), disabled: !selectedStatement || selectedStatement.status === 'draft' }, '作廢'),
+      el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'void'), disabled: !selectedStatement || selectedStatement.status === 'void' }, '作廢'),
       el('button', { class: 'btn btn-ghost btn-sm', onclick: () => window.print() }, '列印'),
       el('span', { style: { marginLeft: 'auto', fontSize: '13px', color: 'var(--muted)' } }, selectedStatement ? `目前帳單：${selectedStatement.doc_no}` : '目前為期間預覽'),
     );

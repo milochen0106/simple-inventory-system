@@ -199,7 +199,7 @@ test('HTTP API server', async (t) => {
       assert.equal(res.status, 400);
     });
 
-    await t.test('POST /api/statements creates statement and allows status transitions including draft void', async () => {
+    await t.test('POST /api/statements creates statement and allows status transitions including void', async () => {
       const customerRes = await authFetch(`${baseUrl}/api/customers`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: 'API 測試客戶' }),
@@ -231,7 +231,7 @@ test('HTTP API server', async (t) => {
       const voidRes = await authFetch(`${baseUrl}/api/statements/${body.data.id}/status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'draft' }),
+        body: JSON.stringify({ status: 'void' }),
       });
       assert.equal(voidRes.status, 200);
     });

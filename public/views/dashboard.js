@@ -67,7 +67,8 @@ export async function renderDashboard(element, params) {
   const lowStockWrap = el('section', { class: 'section' });
   const seedWarningWrap = el('div', {});
 
-  element.replaceChildren(toolbar, seedWarningWrap, cardsWrap, recentWrap, lowStockWrap);
+  const agingWrap = el('section', { class: 'section' });
+  element.replaceChildren(toolbar, seedWarningWrap, cardsWrap, recentWrap, agingWrap, lowStockWrap);
 
   let dashboard = null;
   let recentPurchases = [];
@@ -101,6 +102,7 @@ export async function renderDashboard(element, params) {
       renderSeedWarning();
       renderRecent();
       renderLowStock();
+      renderAging();
     } catch (err) {
       element.replaceChildren(
         toolbar,
@@ -263,6 +265,34 @@ export async function renderDashboard(element, params) {
         )
       )
     );
+  }
+
+  async function renderAging() {
+    try {
+      const [cust, supp] = await Promise.all([
+        api.get('/api/aging?type=customer'),
+        api.get('/api/aging?type=supplier'),
+      ]);
+      const fmt = (v) => (v == null ? '—' : twdMoney(v));
+      const table = (title, data) => el('div', {},
+        el('h3', { style: { fontSize: '14px', margin: '12px 0 8px' } }, title),
+        data.parties.length
+          ? el('div', { class: 'table-wrap' }, el('table', {},
+            el('thead', {}, el('tr', {}, el('th', {}, '往來對象'), el('th', { class: 'numeric' }, '0–30 天'), el('th', { class: 'numeric' }, '31–60 天'), el('th', { class: 'numeric' }, '61–90 天'), el('th', { class: 'numeric' }, '91 天以上'), el('th', { class: 'numeric' }, '總計'))),
+            el('tbody', {}, ...data.parties.map((r) => el('tr', {},
+              el('td', {}, r.party_name),
+              el('td', { class: 'numeric' }, fmt(r.d0_30)),
+              el('td', { class: 'numeric' }, fmt(r.d31_60)),
+              el('td', { class: 'numeric' }, fmt(r.d61_90)),
+              el('td', { class: 'numeric' }, fmt(r.d91_plus)),
+              el('td', { class: 'numeric' }, fmt(r.total)))))))
+          : el('div', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無未付餘額'));
+      agingWrap.replaceChildren(
+        el('div', { class: 'section-header' }, el('h2', { class: 'section-title' }, '帳齡（未付餘額）')),
+        table('應收帳款（客戶）', cust),
+        table('應付帳款（供應商）', supp),
+      );
+    } catch { agingWrap.replaceChildren(); }
   }
 
   monthInput.addEventListener('change', load);

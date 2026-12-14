@@ -7,7 +7,8 @@
 
 import { AppError } from '../errors.mjs';
 import { tx, writeAudit } from '../db.mjs';
-import { backupDb, pruneBackups, resetDb, restoreDb } from '../backup.mjs';
+import { backupDb, getBackupSettings, pruneBackups, resetDb, restoreDb, runAutoBackup } from '../backup.mjs';
+import { normalizeTaxRate } from '../repo/tax-rate.mjs';
 import { createReadStream, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -380,7 +381,7 @@ function maskForReader(req, data) {
 }
 
 /** 進貨單頭金額欄（與銷貨同名，僅進貨遮蔽）：唯讀角色設 null。 */
-const PURCHASE_AMOUNT_FIELDS = ['subtotal_twd', 'tax_twd', 'total_twd'];
+const PURCHASE_AMOUNT_FIELDS = ['subtotal_twd', 'tax_twd', 'total_twd', 'paid_amount_twd', 'total_cost_twd'];
 function maskPurchaseForReader(req, data) {
   if (req.user?.role !== 'reader') return data;
   const masked = maskCosts(data);
@@ -645,6 +646,34 @@ export function createRoutes({ router, repo, db }) {
     sendJson(res, 200, { data: { ok: true } });
   });
 
+  router.add('GET', '/api/purchases/:id/payments', async (req, res, params) => {
+    sendJson(res, 200, { data: maskPurchaseForReader(req, r.listPayments(db, 'purchase', Number(params.id))) });
+  });
+  router.add('POST', '/api/purchases/:id/payments', async (req, res, params) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 201, { data: r.addPayment(db, 'purchase', Number(params.id), body) });
+  });
+  router.add('GET', '/api/sales/:id/payments', async (req, res, params) => {
+    sendJson(res, 200, { data: r.listPayments(db, 'sale', Number(params.id)) });
+  });
+  router.add('POST', '/api/sales/:id/payments', async (req, res, params) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 201, { data: r.addPayment(db, 'sale', Number(params.id), body) });
+  });
+  router.add('DELETE', '/api/payments/:id', async (req, res, params) => {
+    sendJson(res, 200, { data: r.deletePayment(db, Number(params.id)) });
+  }, { roles: ['admin'] });
+  router.add('GET', '/api/aging', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const result = r.aging(db, q.type ?? 'customer', q.today);
+    if (req.user?.role === 'reader' && result.type === 'supplier') {
+      const mask = (o) => ({ ...o, d0_30: null, d31_60: null, d61_90: null, d91_plus: null, total: null });
+      sendJson(res, 200, { data: { ...result, parties: result.parties.map(mask), totals: mask(result.totals) } });
+      return;
+    }
+    sendJson(res, 200, { data: result });
+  });
+
   // ---------- 銷貨 ----------
   router.add('GET', '/api/sales', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
@@ -673,6 +702,7 @@ export function createRoutes({ router, repo, db }) {
       customer_id: body.customer_id,
       date: body.date,
       tax_rate: body.tax_rate,
+      paid: body.paid,
       note: body.note,
       items: body.items,
     }));
@@ -792,12 +822,21 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('PUT', '/api/settings', async (req, res) => {
     const body = await readJsonBody(req);
-    const allowed = new Set(['company_name', 'company_tax_id', 'company_phone', 'company_address', 'default_tax_rate']);
+    const allowed = new Set(['company_name', 'company_tax_id', 'company_phone', 'company_address', 'default_tax_rate', 'auto_backup_enabled', 'backup_dir', 'backup_secondary_dir', 'backup_keep']);
     const entries = Object.entries(body).filter(([key]) => allowed.has(key));
+    for (const [key, value] of entries) {
+      if (key === 'default_tax_rate') normalizeTaxRate(Number(value), { defaultRate: 0.05 });
+      if (key === 'backup_keep' && (!Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 365)) {
+        throw new AppError('備份保留份數須為 1–365 的整數。', 'BAD_REQUEST', { backup_keep: value });
+      }
+      if (key === 'auto_backup_enabled' && !['0', '1', 0, 1, true, false].includes(value)) {
+        throw new AppError('自動備份開關須為 0 或 1。', 'BAD_REQUEST', { auto_backup_enabled: value });
+      }
+    }
     const before = Object.fromEntries(db.prepare('select key, value from settings').all().filter((row) => allowed.has(row.key)).map((row) => [row.key, row.value]));
     tx(db, () => {
       for (const [key, value] of entries) {
-        db.prepare('insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value').run(key, String(value));
+        db.prepare('insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value').run(key, key === 'auto_backup_enabled' ? (value === true || value === 1 || value === '1' ? '1' : '0') : String(value));
       }
       const after = Object.fromEntries(db.prepare('select key, value from settings').all().filter((row) => allowed.has(row.key)).map((row) => [row.key, row.value]));
       if (JSON.stringify(before) !== JSON.stringify(after)) writeAudit(db, { action: 'update', table: 'settings', before, after });
@@ -806,10 +845,15 @@ export function createRoutes({ router, repo, db }) {
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/backup', async (req, res) => {
-    const dir = 'backups';
+    const dir = getBackupSettings(db).backup_dir;
     const path = backupDb(db, dir);
     pruneBackups(dir, 7);
     sendJson(res, 200, { data: { path } });
+  }, { roles: ['admin'] });
+
+  router.add('POST', '/api/settings/backup/auto-now', async (req, res) => {
+    const result = runAutoBackup(db);
+    sendJson(res, result.path ? 200 : 500, { data: result });
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/reset', async (req, res) => {
@@ -895,14 +939,14 @@ export function createRoutes({ router, repo, db }) {
       csv = toCsv(rows, ['id', 'name', 'contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'note', 'is_active']);
       filename = '進銷存-客戶.csv';
     } else if (type === 'purchases') {
-      const rows = db.prepare(`select p.doc_no, p.date, s.name supplier_name, p.import_mode, p.tax_rate, p.tax_in_cost, p.customs_duty_twd, p.freight_twd, p.paid, p.note, p.source_currency, p.source_amount, p.source_exchange_rate, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, pi.qty, pi.price_unit, pi.unit_price_twd, pi.note item_note from purchases p join suppliers s on s.id=p.supplier_id join purchase_items pi on pi.purchase_id=p.id join products pr on pr.id=pi.product_id order by p.date,p.id,pi.id`).all();
+      const rows = db.prepare(`select p.doc_no, p.date, s.name supplier_name, p.import_mode, p.tax_rate, p.tax_in_cost, p.customs_duty_twd, p.freight_twd, p.paid, p.paid_amount_twd, p.note, p.source_currency, p.source_amount, p.source_exchange_rate, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, pi.qty, pi.price_unit, pi.unit_price_twd, pi.note item_note from purchases p join suppliers s on s.id=p.supplier_id join purchase_items pi on pi.purchase_id=p.id join products pr on pr.id=pi.product_id order by p.date,p.id,pi.id`).all();
       // D1：唯讀角色匯出進貨 CSV 時，進貨單價欄留空。
-      if (req.user?.role === 'reader') for (const row of rows) row.unit_price_twd = '';
-      csv = toCsv(rows, ['doc_no', 'date', 'supplier_name', 'import_mode', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'note', 'source_currency', 'source_amount', 'source_exchange_rate', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
+      if (req.user?.role === 'reader') for (const row of rows) { row.unit_price_twd = ''; row.paid_amount_twd = ''; }
+      csv = toCsv(rows, ['doc_no', 'date', 'supplier_name', 'import_mode', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'paid_amount_twd', 'note', 'source_currency', 'source_amount', 'source_exchange_rate', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
       filename = '進銷存-進貨單.csv';
     } else if (type === 'sales') {
-      const rows = db.prepare(`select s.doc_no, s.date, c.name customer_name, s.tax_rate, s.paid, s.note, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, si.qty, si.price_unit, si.unit_price_twd, si.note item_note from sales s join customers c on c.id=s.customer_id join sale_items si on si.sale_id=s.id join products pr on pr.id=si.product_id order by s.date,s.id,si.id`).all();
-      csv = toCsv(rows, ['doc_no', 'date', 'customer_name', 'tax_rate', 'paid', 'note', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
+      const rows = db.prepare(`select s.doc_no, s.date, c.name customer_name, s.tax_rate, s.paid, s.paid_amount_twd, s.note, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, si.qty, si.price_unit, si.unit_price_twd, si.note item_note from sales s join customers c on c.id=s.customer_id join sale_items si on si.sale_id=s.id join products pr on pr.id=si.product_id order by s.date,s.id,si.id`).all();
+      csv = toCsv(rows, ['doc_no', 'date', 'customer_name', 'tax_rate', 'paid', 'paid_amount_twd', 'note', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
       filename = '進銷存-銷貨單.csv';
     } else {
       sendJson(res, 400, { error: '不支援的資料類型' });
@@ -981,11 +1025,13 @@ export function createRoutes({ router, repo, db }) {
             });
             if (type === 'purchases') {
               const purchase = r.createPurchase(db, { source_doc_no: source, supplier_id: party.id, date: first.date, import_mode: first.import_mode || 'overseas', tax_rate: Number(first.tax_rate || 0), tax_in_cost: Number(first.tax_in_cost || 0), customs_duty_twd: Number(first.customs_duty_twd || 0), freight_twd: Number(first.freight_twd || 0), source_currency: first.source_currency || null, source_amount: first.source_amount || null, source_exchange_rate: first.source_exchange_rate || null, note: first.note || null, items });
-              if (first.paid === '0' || first.paid === '1') r.updatePurchase(db, purchase.id, { paid: Number(first.paid) });
+              if (Number(first.paid_amount_twd) > 0) r.addPayment(db, 'purchase', purchase.id, { amount_twd: Number(first.paid_amount_twd), paid_date: first.date, note: 'CSV 匯入' });
+              else if (first.paid === '1') r.updatePurchase(db, purchase.id, { paid: 1, payment_note: 'CSV 匯入' });
             }
             else {
               const sale = r.createSale(db, { source_doc_no: source, customer_id: party.id, date: first.date, tax_rate: Number(first.tax_rate || 0.05), note: first.note || null, items });
-              if (first.paid === '1') r.updateSale(db, sale.id, { paid: 1 });
+              if (Number(first.paid_amount_twd) > 0) r.addPayment(db, 'sale', sale.id, { amount_twd: Number(first.paid_amount_twd), paid_date: first.date, note: 'CSV 匯入' });
+              else if (first.paid === '1') r.updateSale(db, sale.id, { paid: 1, payment_note: 'CSV 匯入' });
             }
             });
             imported.push(source);

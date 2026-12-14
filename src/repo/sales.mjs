@@ -20,6 +20,8 @@ import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
 import { pagedQuery } from './pagination.mjs';
+import { addPayment, assertNoPayments, assertTotalCoversPaid, hasPayments, syncDocPayment } from './payments.mjs';
+import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
@@ -123,17 +125,8 @@ function normalizePriceUnit(value, index) {
   return unit;
 }
 
-function normalizeTaxRate(value) {
-  // 銷貨預設 5%（schema 預設值）；呼叫端仍可指定 0 或其他稅率。
-  const rate = value ?? 0.05;
-  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0) {
-    throw new AppError(
-      '稅率必須是大於或等於 0 的數字',
-      'BAD_REQUEST',
-      { tax_rate: value },
-    );
-  }
-  return rate;
+function normalizeTaxRate(value, existingRate = undefined) {
+  return normalizeTaxRateWhitelist(value, { defaultRate: 0.05, existingRate });
 }
 
 function normalizePaid(value) {
@@ -278,6 +271,9 @@ export function createSale(db, payload = {}) {
 
     const id = Number(result.lastInsertRowid);
     issueItems(db, id, items);
+    if ((data.paid === 1 || data.paid === true) && total > 0) {
+      addPayment(db, 'sale', id, { amount_twd: total, paid_date: date, note: data.payment_note ?? '建立時已收款' });
+    }
     rebuildInventory(db, items.map((item) => item.product_id));
     writeAudit(db, { action: 'create', table: 'sales', recordId: id, after: getSale(db, id) });
 
@@ -310,7 +306,7 @@ export function updateSale(db, id, payload = {}) {
     const { header } = current;
 
     const date = normalizeDate(pickValue(data, 'date', header.date));
-    const taxRate = normalizeTaxRate(pickValue(data, 'tax_rate', header.tax_rate));
+    const taxRate = normalizeTaxRate(pickValue(data, 'tax_rate', header.tax_rate), header.tax_rate);
     const customer = getParty(
       db,
       'customer',
@@ -326,14 +322,10 @@ export function updateSale(db, id, payload = {}) {
     const paid = normalizePaid(pickValue(data, 'paid', header.paid));
     const note = optionalText(pickValue(data, 'note', header.note));
 
-    let paidAt;
-    if (data.paid_at !== undefined) {
-      paidAt = optionalText(data.paid_at);
-    } else if (paid !== Number(header.paid)) {
-      paidAt = paid ? nowIso() : null;
-    } else {
-      paidAt = header.paid_at;
+    if (data.paid !== undefined && paid === 0 && hasPayments(db, 'sale', id)) {
+      throw new AppError('此單據已有付款紀錄，請先由管理者刪除付款紀錄，不能直接標記未收款。', 'CONFLICT', { id });
     }
+    let paidAt = header.paid_at;
 
     const itemsProvided = data.items !== undefined;
     const replacement = itemsProvided ? normalizeItems(db, data.items) : null;
@@ -361,6 +353,7 @@ export function updateSale(db, id, payload = {}) {
       total = subtotal + tax;
     }
 
+    assertTotalCoversPaid(db, 'sale', id, total);
     db.prepare(
       `update sales
           set customer_id = ?, date = ?, tax_rate = ?, subtotal_twd = ?,
@@ -375,13 +368,20 @@ export function updateSale(db, id, payload = {}) {
       tax,
       total,
       cost,
-      paid,
+      header.paid,
       paidAt,
       note,
       nowIso(),
       id,
     );
 
+    if (data.paid !== undefined && paid === 1) {
+      const balance = total - Number(header.paid_amount_twd ?? 0);
+      if (balance > 0) {
+        const payDate = data.paid_at ? String(data.paid_at).slice(0, 10) : date;
+        addPayment(db, 'sale', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, note: data.payment_note ?? '標記已收款' });
+      } else syncDocPayment(db, 'sale', id);
+    } else syncDocPayment(db, 'sale', id);
     if (itemsProvided || date !== header.date) {
       rebuildInventory(db, [
         ...current.items.map((item) => item.product_id),
@@ -402,6 +402,7 @@ export function deleteSale(db, id) {
   return tx(db, () => {
     const before = getSale(db, id);
 
+    assertNoPayments(db, 'sale', id);
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'customer', before.header.customer_id, before.header.date);
 

@@ -92,7 +92,7 @@ function supplierStatsByParty(db, partyIds, {
 
   const placeholders = partyIds.map(() => '?').join(', ');
   const rows = db.prepare(`
-    select p.supplier_id, p.date, p.paid, p.total_twd
+    select p.supplier_id, p.date, p.paid, p.total_twd, p.paid_amount_twd
       from purchases p
      where p.supplier_id in (${placeholders})
      order by p.id
@@ -110,13 +110,13 @@ function supplierStatsByParty(db, partyIds, {
     if (agg.last_doc_date == null || header.date > agg.last_doc_date) {
       agg.last_doc_date = header.date;
     }
-    if (Number(header.paid) === 0) agg.unpaid_cents += payable;
+    agg.unpaid_cents += payable - Number(header.paid_amount_twd ?? 0);
     if (header.date >= curStart && header.date <= curEnd) {
       agg.this_month_total += payable;
-      if (Number(header.paid) === 1) agg.this_month_received += payable;
+      agg.this_month_received += Number(header.paid_amount_twd ?? 0);
     }
-    if (header.date >= lastStart && header.date <= lastEnd && Number(header.paid) === 0) {
-      agg.last_month_unreceived += payable;
+    if (header.date >= lastStart && header.date <= lastEnd) {
+      agg.last_month_unreceived += payable - Number(header.paid_amount_twd ?? 0);
     }
   }
 
@@ -304,15 +304,15 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
   const sql = `
     select p.*,
            coalesce(sum(${docs.totalExpr}), 0) as total_cents,
-           coalesce(sum(case when d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
+           coalesce(sum(${docs.totalExpr} - coalesce(d.paid_amount_twd,0)), 0) as unpaid_cents,
            count(d.id) as doc_count,
            max(d.date) as last_doc_date,
            -- 本月收入/成本
            coalesce(sum(case when d.date >= ? and d.date <= ? then ${docs.totalExpr} else 0 end), 0) as this_month_total,
            -- 上月未收/未付（未結清）
-           coalesce(sum(case when d.date >= ? and d.date <= ? and d.paid = 0 then ${docs.totalExpr} else 0 end), 0) as last_month_unreceived,
+           coalesce(sum(case when d.date >= ? and d.date <= ? then ${docs.totalExpr} - coalesce(d.paid_amount_twd,0) else 0 end), 0) as last_month_unreceived,
            -- 本月已收/已付
-           coalesce(sum(case when d.date >= ? and d.date <= ? and d.paid = 1 then ${docs.totalExpr} else 0 end), 0) as this_month_received
+           coalesce(sum(case when d.date >= ? and d.date <= ? then coalesce(d.paid_amount_twd,0) else 0 end), 0) as this_month_received
       from ${table} p
       left join ${docs.table} d on d.${docs.column} = p.id
      ${where.length ? `where ${where.join(' and ')}` : ''}
@@ -373,14 +373,14 @@ export function getParty(db, kind, id) {
   const totals = db.prepare(
     `select
        coalesce(sum(${docs.totalExpr}), 0) as total_cents,
-       coalesce(sum(case when paid = 0 then ${docs.totalExpr} else 0 end), 0) as unpaid_cents,
+       coalesce(sum(${docs.totalExpr} - coalesce(paid_amount_twd,0)), 0) as unpaid_cents,
        count(*) as doc_count,
        -- 本月收入/成本
        coalesce(sum(case when date >= ? and date <= ? then ${docs.totalExpr} else 0 end), 0) as this_month_total,
        -- 上月未收/未付（未結清）
-       coalesce(sum(case when date >= ? and date <= ? and paid = 0 then ${docs.totalExpr} else 0 end), 0) as last_month_unreceived,
+       coalesce(sum(case when date >= ? and date <= ? then ${docs.totalExpr} - coalesce(paid_amount_twd,0) else 0 end), 0) as last_month_unreceived,
        -- 本月已收/已付
-       coalesce(sum(case when date >= ? and date <= ? and paid = 1 then ${docs.totalExpr} else 0 end), 0) as this_month_received
+       coalesce(sum(case when date >= ? and date <= ? then coalesce(paid_amount_twd,0) else 0 end), 0) as this_month_received
       from ${docs.table}
      where ${docs.column} = ?
     `,

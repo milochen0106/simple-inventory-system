@@ -9,7 +9,7 @@ import { getAuthUserId } from './auth-context.mjs';
 import { mulHalfUp, normalizeProductKey } from '../shared/domain.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -91,6 +91,7 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
   // 並於 COMMIT 前執行 foreign_key_check 驗證所有關聯仍完整。
   // v7 前置檢查（交易外）：既有 set 資料須先補填每組數量，否則中止並列清單。
   if (current >= 3 && current < 7) assertSetUnitsReady(db);
+  if (current >= 2 && current < 9) assertStatementDocNoUnique(db);
 
   const rebuildingSetUnit = current === 2;
   const rebuildingV7 = current >= 2 && current < 7;
@@ -122,6 +123,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       if (current < 7) migrateV7(db);
 
       if (current < 8) migrateV8(db);
+
+      if (current < 9) migrateV9(db);
 
       if (rebuildingV7) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
@@ -525,6 +528,101 @@ function migrateV8(db) {
       PRIMARY KEY (key, endpoint, user_id)
     );
   `);
+}
+
+function assertStatementDocNoUnique(db) {
+  const has = db.prepare("select name from sqlite_master where type='table' and name='statements'").get();
+  if (!has) return;
+  const dups = db.prepare(
+    'select doc_no, count(*) as c from statements where doc_no is not null group by doc_no having c > 1',
+  ).all();
+  if (dups.length) {
+    throw new AppError(
+      `對帳單單號重複，遷移中止，請先處理：${dups.map((d) => `${d.doc_no}（${d.c} 張）`).join('、')}`,
+      'CONFLICT', { duplicates: dups },
+    );
+  }
+}
+
+/** v8 → v9：D10 付款紀錄＋已付金額回填、D11 statements void 狀態與單號唯一、D14 備份設定預設。 */
+function migrateV9(db) {
+  const cols = (t) => db.prepare(`PRAGMA table_info(${t})`).all().map((r) => r.name);
+  for (const table of ['purchases', 'sales']) {
+    if (!cols(table).includes('paid_amount_twd')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN paid_amount_twd INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount_twd >= 0)`);
+    }
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS payments (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      doc_type    TEXT    NOT NULL CHECK (doc_type IN ('purchase', 'sale')),
+      doc_id      INTEGER NOT NULL,
+      amount_twd  INTEGER NOT NULL CHECK (amount_twd > 0),
+      paid_date   TEXT    NOT NULL,
+      method      TEXT,
+      note        TEXT,
+      created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      created_by  INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_payments_doc ON payments (doc_type, doc_id);
+  `);
+  // 回填：paid=1 且尚無付款紀錄者建全額付款（冪等）。
+  for (const [table, docType] of [['purchases', 'purchase'], ['sales', 'sale']]) {
+    const rows = db.prepare(
+      `select d.id, d.total_twd, d.date, d.paid_at from ${table} d
+        where d.paid = 1 and d.total_twd > 0
+          and not exists (select 1 from payments p where p.doc_type = ? and p.doc_id = d.id)`,
+    ).all(docType);
+    const insert = db.prepare(
+      `insert into payments (doc_type, doc_id, amount_twd, paid_date, method, note, created_at, created_by)
+       values (?, ?, ?, ?, null, '遷移回填', ?, null)`,
+    );
+    for (const row of rows) {
+      const paidDate = row.paid_at && /^\d{4}-\d{2}-\d{2}/.test(row.paid_at) ? row.paid_at.slice(0, 10) : row.date;
+      insert.run(docType, row.id, row.total_twd, paidDate >= row.date ? paidDate : row.date, nowIso());
+    }
+    db.exec(
+      `update ${table} set paid_amount_twd = coalesce(
+         (select sum(amount_twd) from payments where doc_type = '${docType}' and doc_id = ${table}.id), 0)`,
+    );
+  }
+  // statements 重建支援 void（CHECK 無法 ALTER）。
+  const stmtSql = db.prepare("select sql from sqlite_master where type='table' and name='statements'").get()?.sql ?? '';
+  if (!stmtSql.includes("'void'")) {
+    db.exec(`
+      CREATE TABLE statements_new (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        type         TEXT    NOT NULL CHECK (type IN ('customer', 'supplier')),
+        party_id     INTEGER NOT NULL,
+        period_start TEXT    NOT NULL,
+        period_end   TEXT    NOT NULL,
+        label        TEXT    NOT NULL,
+        doc_no       TEXT,
+        status       TEXT    NOT NULL DEFAULT 'draft'
+                             CHECK (status IN ('draft', 'issued', 'paid', 'void')),
+        issued_at    TEXT,
+        paid_at      TEXT,
+        note         TEXT,
+        snapshot_json TEXT,
+        created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at   TEXT,
+        CHECK (period_end >= period_start)
+      );
+      INSERT INTO statements_new (id, type, party_id, period_start, period_end, label, doc_no, status,
+        issued_at, paid_at, note, snapshot_json, created_at, updated_at)
+        SELECT id, type, party_id, period_start, period_end, label, doc_no, status,
+        issued_at, paid_at, note, snapshot_json, created_at, updated_at FROM statements;
+      DROP TABLE statements;
+      ALTER TABLE statements_new RENAME TO statements;
+    `);
+  }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_statements_doc_no
+    ON statements (doc_no) WHERE doc_no IS NOT NULL;`);
+  const defaults = {
+    auto_backup_enabled: '1', backup_dir: 'backups', backup_secondary_dir: '', backup_keep: '30',
+  };
+  const insertSetting = db.prepare('insert into settings (key, value) values (?, ?) on conflict(key) do nothing');
+  for (const [k, v] of Object.entries(defaults)) insertSetting.run(k, v);
 }
 
 /** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */

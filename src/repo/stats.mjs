@@ -53,9 +53,9 @@ export function dashboard(db, today) {
 
   // 應收：期間內尚未收款的銷貨含稅總額。
   const receivableRow = db.prepare(`
-    select coalesce(sum(total_twd), 0) as receivable
+    select coalesce(sum(total_twd - paid_amount_twd), 0) as receivable
       from sales
-     where date >= ? and date <= ? and paid = 0
+     where date >= ? and date <= ? and total_twd - paid_amount_twd > 0
   `).get(start, end);
   const receivable = Number(receivableRow.receivable);
 
@@ -165,7 +165,7 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     const rows = db.prepare(`
       select s.doc_no as doc_no, s.date as date,
              s.subtotal_twd as net, s.tax_twd as tax, s.total_twd as gross,
-             case when s.paid = 1 then s.total_twd else 0 end as paid
+             s.paid_amount_twd as paid
         from sales s
        where s.customer_id = ?
          ${where.length ? 'and ' + where.join(' and ') : ''}
@@ -207,7 +207,7 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     const rawRows = db.prepare(`
       select p.doc_no as doc_no, p.date as date,
              p.subtotal_twd as net, p.tax_twd as tax, p.total_twd as gross,
-             case when p.paid = 1 then p.total_twd else 0 end as paid
+             p.paid_amount_twd as paid
         from purchases p
        where p.supplier_id = ?
          ${where.length ? 'and ' + where.join(' and ') : ''}

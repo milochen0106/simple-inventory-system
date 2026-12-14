@@ -58,7 +58,7 @@ test('D6-T1: pagination correctness for products/purchases/sales', () => {
   db.close();
 });
 
-test('D6: v8 indexes exist and v7 database migrates to v8', () => {
+test('D6: v8 indexes exist and v7 database migrates to current', () => {
   const db = openDb();
   const indexNames = db.prepare(
     "select name from sqlite_master where type = 'index'",
@@ -85,7 +85,7 @@ test('D6: v8 indexes exist and v7 database migrates to v8', () => {
     PRAGMA user_version = 7;
   `);
   migrate(db);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 9);
   assert.ok(db.prepare(
     "select name from sqlite_master where type = 'table' and name = 'idempotency_keys'",
   ).get());

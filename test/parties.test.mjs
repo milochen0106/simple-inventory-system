@@ -13,16 +13,16 @@ import {
 function addPurchase(db, supplierId, { docNo, totalTwd, paid, totalCostTwd = 0 }) {
   db.prepare(
     `insert into purchases
-       (doc_no, supplier_id, date, import_mode, subtotal_twd, tax_twd, total_twd, total_cost_twd, paid)
-     values (?, ?, '2026-12-03', 'overseas', ?, 0, ?, ?, ?)`,
-  ).run(docNo, supplierId, totalTwd, totalTwd, totalCostTwd, paid);
+       (doc_no, supplier_id, date, import_mode, subtotal_twd, tax_twd, total_twd, total_cost_twd, paid, paid_amount_twd)
+     values (?, ?, '2026-12-03', 'overseas', ?, 0, ?, ?, ?, ?)`,
+  ).run(docNo, supplierId, totalTwd, totalTwd, totalCostTwd, paid, paid ? totalTwd : 0);
 }
 
 function addSale(db, customerId, { docNo, totalTwd, paid }) {
   db.prepare(
-    `insert into sales (doc_no, customer_id, date, total_twd, paid)
-     values (?, ?, '2026-12-03', ?, ?)`,
-  ).run(docNo, customerId, totalTwd, paid);
+    `insert into sales (doc_no, customer_id, date, total_twd, paid, paid_amount_twd)
+     values (?, ?, '2026-12-03', ?, ?, ?)`,
+  ).run(docNo, customerId, totalTwd, paid, paid ? totalTwd : 0);
 }
 
 test('supplier payment_type accepts custom values', () => {
