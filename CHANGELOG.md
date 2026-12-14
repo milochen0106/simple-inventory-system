@@ -3,6 +3,13 @@
 本專案採用 [語意化版本](https://semver.org/lang/zh-TW/)：`MAJOR.MINOR.PATCH`。
 每次更新都必須升版並在此新增條目（規則見 `AGENTS.md`）。
 
+## [1.12.3] - 2026-12-14
+
+### Fixed
+
+- Windows 測試相容：C-T2 改以 `fileURLToPath` 取路徑（原 `URL.pathname` 在 Windows 組出錯誤路徑）；`openDb` 初始化／遷移失敗時關閉資料庫控制代碼，避免 Windows 檔案鎖定導致清理 EPERM。
+- 測試備份隔離：備份基準目錄可用環境變數 `INVENTORY_BACKUP_BASE_DIR` 覆寫；`node --test` 執行時備份預設寫入暫存目錄，不再污染正式 `backups/` 或占用保留份數。正式環境行為不變（程式根目錄）。
+
 ## [1.12.2] - 2026-12-14
 
 商用差距嚴格審查上線前必修（F1/F2/M1/F3）。

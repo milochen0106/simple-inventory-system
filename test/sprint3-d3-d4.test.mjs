@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { openDb, migrate } from '../src/db.mjs';
 import { resolveBackupDir } from '../src/backup.mjs';
@@ -243,7 +244,7 @@ test('C-T2: no CNY pricing residue in source (memo and migration code excluded)'
       else if (/\.(mjs|js|sql)$/.test(entry.name)) {
         const text = readFileSync(path, 'utf8');
         text.split('\n').forEach((line, i) => {
-          if (path.endsWith('src/db.mjs')) return; // 遷移程式豁免
+          if (path.endsWith(`src${sep}db.mjs`)) return; // 遷移程式豁免
           if (/_cny\b/.test(line)) offenders.push(`${path}:${i + 1} ${line.trim()}`);
           if (/(?<!source_)exchange_rate/.test(line)) offenders.push(`${path}:${i + 1} ${line.trim()}`);
           if (/\bCNY\b/.test(line) && !/source_|備註|範例|例：|placeholder/.test(line)) {
@@ -253,7 +254,7 @@ test('C-T2: no CNY pricing residue in source (memo and migration code excluded)'
       }
     }
   };
-  for (const root of roots) walk(new URL(`../${root}`, import.meta.url).pathname);
+  for (const root of roots) walk(fileURLToPath(new URL(`../${root}`, import.meta.url)));
   assert.deepEqual(offenders, []);
 });
 
