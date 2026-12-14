@@ -18,6 +18,7 @@ import { normalizeProductKey } from '../../shared/domain.mjs';
 // 供 HTTP 層（CSV 匯入）經 repo 物件取用。
 export { normalizeProductKey };
 import { rebuildInventory } from './inventory.mjs';
+import { pagedQuery } from './pagination.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 const SKU_PATTERN = /^[A-Z0-9-]{3,32}$/;
@@ -221,6 +222,8 @@ export function listProducts(db, {
   includeInactive = false,
   sort = '',
   dir = '',
+  page,
+  page_size,
 } = {}) {
   const where = [];
   const params = [];
@@ -252,8 +255,12 @@ export function listProducts(db, {
   const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
   const orderBy = sortCol ? `${sortCol} ${direction}, p.id asc` : 'p.id asc';
 
-  const sql = `${productSelect()}${where.length ? ` where ${where.join(' and ')}` : ''} order by ${orderBy}`;
-  return db.prepare(sql).all(...params);
+  const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
+  const sql = `${productSelect()}${whereSql} order by ${orderBy}`;
+  return pagedQuery(db, {
+    countSql: `select count(*) as c from products p${whereSql}`,
+    sql, params, page, pageSize: page_size,
+  });
 }
 
 /**

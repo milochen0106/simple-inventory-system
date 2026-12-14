@@ -19,6 +19,7 @@ import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
+import { pagedQuery } from './pagination.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
@@ -462,6 +463,8 @@ export function listSales(db, {
   status,
   sort = '',
   dir = '',
+  page,
+  page_size,
 } = {}) {
   const where = [];
   const params = [];
@@ -507,14 +510,16 @@ export function listSales(db, {
   }
 
   const orderBy = normalizeSort(sort, dir, SALE_SORT, 's.date desc, s.id desc');
+  const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
   const sql = `select s.*, c.name as customer_name,
       (select count(*) from sale_items si where si.sale_id = s.id) as item_count
     from sales s
-    join customers c on c.id = s.customer_id
-    ${where.length ? `where ${where.join(' and ')}` : ''}
+    join customers c on c.id = s.customer_id${whereSql}
     order by ${orderBy}`;
-
-  return db.prepare(sql).all(...params);
+  return pagedQuery(db, {
+    countSql: `select count(*) as c from sales s join customers c on c.id = s.customer_id${whereSql}`,
+    sql, params, page, pageSize: page_size,
+  });
 }
 
 /**
@@ -537,7 +542,7 @@ export function getSale(db, id) {
   }
 
   const items = db.prepare(
-    `select si.*, p.name as product_name, p.spec as product_spec
+    `select si.*, p.name as product_name, p.spec as product_spec, p.sku as product_sku, p.price_unit as product_price_unit, p.units_per_set as product_units_per_set, p.stock_qty as product_stock_qty
        from sale_items si
        join products p on p.id = si.product_id
       where si.sale_id = ?

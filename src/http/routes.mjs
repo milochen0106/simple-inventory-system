@@ -12,6 +12,7 @@ import { createReadStream, readdirSync, mkdtempSync, rmSync, writeFileSync } fro
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
 function csvField(value) {
@@ -182,15 +183,40 @@ const STATUS_BY_CODE = {
   FORBIDDEN: 403,
   PASSWORD_CHANGE_REQUIRED: 403,
   SETUP_REQUIRED: 409,
+  PAYLOAD_TOO_LARGE: 413,
+  IDEMPOTENCY_CONFLICT: 409,
 };
 
 /** 讀取請求 body（JSON），回傳解析後的物件；body 為空時回傳 {}. */
+export const MAX_JSON_BODY_BYTES = 1024 * 1024; // D8：1 MiB
+
 export function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
+    const tooLarge = () => new AppError(
+      '請求內容不可超過 1 MiB（1,048,576 bytes）。', 'PAYLOAD_TOO_LARGE',
+    );
+    const declared = Number(req.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_JSON_BODY_BYTES) {
+      req.resume?.();
+      reject(tooLarge());
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let overflow = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_JSON_BODY_BYTES) {
+        overflow = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!overflow) chunks.push(chunk);
+    });
     req.on('end', () => {
-      if (!body || !body.trim()) return resolve({});
+      if (overflow) return reject(tooLarge());
+      const body = Buffer.concat(chunks).toString('utf8');
+      if (!body.trim()) return resolve({});
       try { resolve(JSON.parse(body)); } catch (err) { reject(err); }
     });
     req.on('error', reject);
@@ -224,13 +250,80 @@ function readTextBody(req, maxBytes = 5 * 1024 * 1024) {
 }
 
 /** 回傳 JSON。 */
-export function sendJson(res, status, payload) {
+export function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+/** D6：解析 page/page_size 查詢參數（預設 1/50，上限 200，非法回 400）。 */
+export function parsePagination(q) {
+  const parse = (raw, fallback, label) => {
+    if (raw == null || raw === '') return fallback;
+    if (!/^\d+$/.test(String(raw))) {
+      throw new AppError(`「${label}」必須是正整數。`, 'BAD_REQUEST', { [label]: raw });
+    }
+    return Number(raw);
+  };
+  const page = parse(q.page, 1, 'page');
+  const pageSize = parse(q.page_size, 50, 'page_size');
+  if (page < 1) throw new AppError('「page」必須是正整數。', 'BAD_REQUEST', { page: q.page });
+  if (pageSize < 1 || pageSize > 200) {
+    throw new AppError('「page_size」必須是 1–200 的整數。', 'BAD_REQUEST', { page_size: q.page_size });
+  }
+  return { page, page_size: pageSize };
+}
+
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort()
+      .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/**
+ * D8：冪等建立。帶 Idempotency-Key 時，同鍵同內容回原回應（replay），
+ * 同鍵不同內容 409；冪等紀錄與建立在同一交易內寫入。
+ * createFn 回傳要放在 { data } 的結果。
+ */
+export function idempotentCreate(db, req, endpoint, body, createFn) {
+  const rawKey = req.headers?.['idempotency-key'];
+  if (rawKey == null || rawKey === '') return { status: 200, payload: { data: createFn() }, replay: false };
+  const key = String(rawKey).trim();
+  if (!key || key.length > 128) {
+    throw new AppError('「Idempotency-Key」長度須為 1–128 字元。', 'BAD_REQUEST');
+  }
+  const userId = req.user?.id ?? 0;
+  const hash = createHash('sha256').update(stableStringify(body)).digest('hex');
+  return tx(db, () => {
+    const existing = db.prepare(
+      'select * from idempotency_keys where key = ? and endpoint = ? and user_id = ?',
+    ).get(key, endpoint, userId);
+    if (existing) {
+      if (existing.request_hash !== hash) {
+        throw new AppError(
+          '同一冪等鍵已用於不同內容的請求，請重新整理後再送出。', 'IDEMPOTENCY_CONFLICT',
+        );
+      }
+      return {
+        status: Number(existing.response_status),
+        payload: JSON.parse(existing.response_json),
+        replay: true,
+      };
+    }
+    const payload = { data: createFn() };
+    db.prepare(
+      `insert into idempotency_keys (key, endpoint, user_id, request_hash, response_status, response_json)
+       values (?, ?, ?, ?, ?, ?)`,
+    ).run(key, endpoint, userId, hash, 200, JSON.stringify(payload));
+    return { status: 200, payload, replay: false };
+  });
 }
 
 /** 回傳錯誤 JSON（AppError → 對應 status；其餘 → 500 + 通用訊息）。 */
@@ -313,15 +406,19 @@ export function createRoutes({ router, repo, db }) {
   // ---------- 商品 ----------
   router.add('GET', '/api/products', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    const products = r.listProducts(db, {
+    const result = r.listProducts(db, {
       q: q.q ?? '',
       material: q.material ?? '',
       low: q.low === 'true',
       includeInactive: q.includeInactive === 'true',
       sort: q.sort ?? '',
       dir: q.dir ?? '',
+      ...parsePagination(q),
     });
-    sendJson(res, 200, { data: maskForReader(req, products) });
+    sendJson(res, 200, {
+      data: maskForReader(req, result.rows),
+      meta: { total: result.total, page: result.page, page_size: result.page_size, total_pages: result.total_pages },
+    });
   });
 
   router.add('POST', '/api/products', async (req, res) => {
@@ -491,7 +588,7 @@ export function createRoutes({ router, repo, db }) {
   // ---------- 進貨 ----------
   router.add('GET', '/api/purchases', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    const purchases = r.listPurchases(db, {
+    const result = r.listPurchases(db, {
       from: q.from ?? '',
       to: q.to ?? '',
       date: q.date ?? '',
@@ -502,13 +599,17 @@ export function createRoutes({ router, repo, db }) {
       status: q.status,
       sort: q.sort ?? '',
       dir: q.dir ?? '',
+      ...parsePagination(q),
     });
-    sendJson(res, 200, { data: maskPurchaseForReader(req, purchases) });
+    sendJson(res, 200, {
+      data: maskPurchaseForReader(req, result.rows),
+      meta: { total: result.total, page: result.page, page_size: result.page_size, total_pages: result.total_pages },
+    });
   });
 
   router.add('POST', '/api/purchases', async (req, res) => {
     const body = await readJsonBody(req);
-    const result = r.createPurchase(db, {
+    const outcome = idempotentCreate(db, req, 'POST /api/purchases', body, () => r.createPurchase(db, {
       supplier_id: body.supplier_id,
       date: body.date,
       import_mode: body.import_mode,
@@ -523,8 +624,9 @@ export function createRoutes({ router, repo, db }) {
       paid_at: body.paid_at,
       note: body.note,
       items: body.items,
-    });
-    sendJson(res, 200, { data: result });
+    }));
+    sendJson(res, outcome.status, outcome.payload,
+      outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
 
   router.add('GET', '/api/purchases/:id', async (req, res, params) => {
@@ -546,7 +648,7 @@ export function createRoutes({ router, repo, db }) {
   // ---------- 銷貨 ----------
   router.add('GET', '/api/sales', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    const sales = r.listSales(db, {
+    const result = r.listSales(db, {
       from: q.from ?? '',
       to: q.to ?? '',
       date: q.date ?? '',
@@ -557,20 +659,25 @@ export function createRoutes({ router, repo, db }) {
       status: q.status,
       sort: q.sort ?? '',
       dir: q.dir ?? '',
+      ...parsePagination(q),
     });
-    sendJson(res, 200, { data: maskForReader(req, sales) });
+    sendJson(res, 200, {
+      data: maskForReader(req, result.rows),
+      meta: { total: result.total, page: result.page, page_size: result.page_size, total_pages: result.total_pages },
+    });
   });
 
   router.add('POST', '/api/sales', async (req, res) => {
     const body = await readJsonBody(req);
-    const result = r.createSale(db, {
+    const outcome = idempotentCreate(db, req, 'POST /api/sales', body, () => r.createSale(db, {
       customer_id: body.customer_id,
       date: body.date,
       tax_rate: body.tax_rate,
       note: body.note,
       items: body.items,
-    });
-    sendJson(res, 200, { data: result });
+    }));
+    sendJson(res, outcome.status, outcome.payload,
+      outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
 
   router.add('GET', '/api/sales/:id', async (req, res, params) => {

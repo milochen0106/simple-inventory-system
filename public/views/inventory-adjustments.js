@@ -1,5 +1,6 @@
 import { api } from '../lib/api.mjs';
 import { el, money, twdMoney, confirmDialog, alertDialog } from '../lib/dom.mjs';
+import { createProductPicker } from '../lib/product-picker.mjs';
 
 const LABELS = { opening: '期初入庫', count: '盤點差異', correction: '更正', damage: '損壞', loss: '遺失', other: '其他' };
 const todayLocal = () => {
@@ -10,14 +11,9 @@ const todayLocal = () => {
 export async function render(element) {
   element.replaceChildren(el('p', { role: 'status' }, '載入庫存調整資料…'));
   try {
-    const [products, adjustments] = await Promise.all([
-      api.get('/api/products?includeInactive=true'),
-      api.get('/api/inventory-adjustments'),
-    ]);
-    const productSelect = el('select', { 'aria-label': '選擇商品' },
-      el('option', { value: '' }, '請選擇商品'),
-      ...products.map((p) => el('option', { value: p.id }, `${p.name}${p.spec ? `｜${p.spec}` : ''}${p.material ? `｜${p.material}` : ''}`)),
-    );
+    const adjustments = await api.get('/api/inventory-adjustments');
+    // D6：商品搜尋選取（含停用商品），不全載入。
+    const picker = createProductPicker({ includeInactive: true });
     const qty = el('input', { type: 'number', step: 'any', required: true, 'aria-label': '數量變化' });
     const cost = el('input', { type: 'number', min: '0', step: '1', 'aria-label': '增加庫存單位成本（分）' });
     const date = el('input', { type: 'text', required: true, inputmode: 'numeric', pattern: '\\d{4}-\\d{2}-\\d{2}', placeholder: 'YYYY-MM-DD', value: todayLocal(), 'aria-label': '調整日期（YYYY-MM-DD）' });
@@ -49,7 +45,7 @@ export async function render(element) {
     const save = el('button', { class: 'btn btn-primary', onclick: async () => {
       error.hidden = true;
       const delta = Number(qty.value);
-      const payload = { product_id: Number(productSelect.value), date: date.value, qty_delta: delta, reason: reason.value, note: note.value };
+      const payload = { product_id: Number(picker.getProduct()?.id ?? 0), date: date.value, qty_delta: delta, reason: reason.value, note: note.value };
       if (delta > 0) payload.unit_cost_twd = Number(cost.value);
       try { await api.post('/api/inventory-adjustments', payload); render(element); }
       catch (err) { error.textContent = err.message || '新增調整失敗'; error.hidden = false; }
@@ -58,7 +54,7 @@ export async function render(element) {
       el('h2', { class: 'form-section-title' }, '期初庫存與盤點調整'),
       el('p', { class: 'text-muted' }, '此頁用於首次建檔輸入現有庫存，或在實際盤點後修正帳面數量。正數增加庫存並輸入單位成本；負數扣減庫存並沿用調整日的移動平均成本。所有調整會列入商品庫存歷史。'),
       el('p', { class: 'text-muted' }, '已開立對帳單的期間不可再新增、修改或刪除調整（回 409 PERIOD_LOCKED，含期間與帳單單號）。如需更正已鎖定期間的調整，請在目前未鎖定的期間新增一筆原因為「更正」的調整，並於備註註明原調整單號；沒有強制解鎖。'),
-      el('div', { class: 'form-grid' }, field('商品', productSelect), field('日期', date), field('數量變化', qty), field('增加庫存成本（分）', cost), field('原因', reason), field('備註', note)),
+      el('div', { class: 'form-grid' }, field('商品', picker.container), field('日期', date), field('數量變化', qty), field('增加庫存成本（分）', cost), field('原因', reason), field('備註', note)),
       error, save,
     );
     element.replaceChildren(form, el('section', { class: 'section' }, el('h2', { class: 'section-title' }, '調整紀錄'), adjustments.length ? list : el('div', { class: 'empty-state' }, '尚無庫存調整紀錄。')));

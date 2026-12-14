@@ -2,8 +2,11 @@
 
 const BASE = '';
 
-async function request(method, path, body) {
-  const opts = { method, headers: { 'Content-Type': 'application/json; charset=utf-8' } };
+async function requestRaw(method, path, body, extraHeaders = {}) {
+  const opts = {
+    method,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders },
+  };
   if (body !== undefined) opts.body = JSON.stringify(body);
   const res = await fetch(`${BASE}${path}`, opts);
   const text = await res.text();
@@ -19,12 +22,22 @@ async function request(method, path, body) {
     }
     throw err;
   }
+  return data;
+}
+
+async function request(method, path, body, extraHeaders) {
+  const data = await requestRaw(method, path, body, extraHeaders);
   return data.data ?? data;
 }
 
 export const api = {
   get: (path) => request('GET', path),
-  post: (path, body) => request('POST', path, body),
+  // D6：分頁列表，回傳 { rows, meta }。
+  getPage: async (path) => {
+    const data = await requestRaw('GET', path);
+    return { rows: data.data ?? [], meta: data.meta ?? null };
+  },
+  post: (path, body, extraHeaders) => request('POST', path, body, extraHeaders),
   put: (path, body) => request('PUT', path, body),
   del: (path) => request('DELETE', path),
 };

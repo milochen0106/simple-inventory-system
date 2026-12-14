@@ -2,6 +2,7 @@
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
 import { el, twdMoney, alertDialog } from '../lib/dom.mjs';
+import { createPager } from '../lib/pager.mjs';
 
 /** 建立商品列表 API 查詢字串（純函式）。 */
 export function buildProductListQuery({
@@ -11,6 +12,8 @@ export function buildProductListQuery({
   includeInactive = false,
   sort = '',
   dir = '',
+  page = '',
+  page_size = '',
 } = {}) {
   const qs = new URLSearchParams();
   if (q) qs.set('q', q);
@@ -19,6 +22,8 @@ export function buildProductListQuery({
   if (includeInactive) qs.set('includeInactive', 'true');
   if (sort) qs.set('sort', sort);
   if (dir) qs.set('dir', dir);
+  if (page !== '' && page != null) qs.set('page', String(page));
+  if (page_size !== '' && page_size != null) qs.set('page_size', String(page_size));
   return qs.toString();
 }
 
@@ -120,7 +125,9 @@ export async function renderProducts(element, params) {
   searchInput.id = 'product-search';
 
   const tableWrap = el('div', { id: 'products-table-wrap' });
-  element.replaceChildren(toolbar, tableWrap);
+  let currentPage = 1;
+  const pager = createPager((page) => { currentPage = page; load(); });
+  element.replaceChildren(toolbar, tableWrap, pager.element);
 
   let products = [];
   const materials = new Set();
@@ -136,8 +143,12 @@ export async function renderProducts(element, params) {
         includeInactive: inactiveCheckbox.checked,
         sort,
         dir,
+        page: currentPage,
+        page_size: 50,
       });
-      products = await api.get(`/api/products${q ? `?${q}` : ''}`);
+      const pageResult = await api.getPage(`/api/products?${q}`);
+      products = pageResult.rows;
+      pager.update(pageResult.meta);
       for (const p of products) {
         if (p.material) materials.add(p.material);
       }
@@ -315,14 +326,15 @@ export async function renderProducts(element, params) {
   }
 
   let searchTimer = null;
+  const reloadFromFirstPage = () => { currentPage = 1; load(); };
   searchInput.addEventListener('input', () => {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(load, 150);
+    searchTimer = setTimeout(reloadFromFirstPage, 150);
   });
-  materialSelect.addEventListener('change', load);
-  sortSelect.addEventListener('change', load);
-  lowCheckbox.addEventListener('change', load);
-  inactiveCheckbox.addEventListener('change', load);
+  materialSelect.addEventListener('change', reloadFromFirstPage);
+  sortSelect.addEventListener('change', reloadFromFirstPage);
+  lowCheckbox.addEventListener('change', reloadFromFirstPage);
+  inactiveCheckbox.addEventListener('change', reloadFromFirstPage);
 
   await load();
 }

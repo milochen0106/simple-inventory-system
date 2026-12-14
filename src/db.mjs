@@ -9,7 +9,7 @@ import { getAuthUserId } from './auth-context.mjs';
 import { mulHalfUp, normalizeProductKey } from '../shared/domain.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -120,6 +120,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       if (current < 6) migrateV6(db);
 
       if (current < 7) migrateV7(db);
+
+      if (current < 8) migrateV8(db);
 
       if (rebuildingV7) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
@@ -502,6 +504,27 @@ function migrateV7(db) {
   if (duplicates.length === 0) {
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_products_norm_key ON products (norm_key) WHERE norm_key IS NOT NULL AND is_active = 1;');
   }
+}
+
+/** v7 → v8：D6 關鍵索引＋D8 冪等鍵表（無資料轉換）。 */
+function migrateV8(db) {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_purchase_items_product_id ON purchase_items (product_id);
+    CREATE INDEX IF NOT EXISTS idx_sale_items_product_id ON sale_items (product_id);
+    CREATE INDEX IF NOT EXISTS idx_purchases_supplier_date ON purchases (supplier_id, date);
+    CREATE INDEX IF NOT EXISTS idx_sales_customer_date ON sales (customer_id, date);
+    CREATE INDEX IF NOT EXISTS idx_products_name ON products (name);
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      key             TEXT    NOT NULL,
+      endpoint        TEXT    NOT NULL,
+      user_id         INTEGER NOT NULL,
+      request_hash    TEXT    NOT NULL,
+      response_status INTEGER NOT NULL,
+      response_json   TEXT    NOT NULL,
+      created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      PRIMARY KEY (key, endpoint, user_id)
+    );
+  `);
 }
 
 /** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */
