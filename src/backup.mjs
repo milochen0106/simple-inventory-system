@@ -20,12 +20,45 @@ export function resolveBackupDir(dir, baseDir = BACKUP_BASE_DIR) {
   return isAbsolute(dir) ? dir : resolve(baseDir, dir);
 }
 
-const TABLES_PARENT_FIRST = [
+// 還原／重設的表清單由 schema 動態列舉（F1）：新增資料表時自動涵蓋，
+// 不再靠手寫清單（曾漏 returns／return_items 造成還原後幽靈庫存）。
+// 排序：已知表依下列偏好序，未知表接在後面，再以 FK 依賴拓撲排序確保父表先寫入。
+const TABLE_ORDER_HINT = [
   'users', 'sessions', 'products', 'suppliers', 'customers', 'settings', 'doc_sequences',
   'purchases', 'sales', 'purchase_items', 'sale_items', 'payments', 'inventory_adjustments',
-  'statements', 'audit_log',
+  'statements', 'returns', 'return_items', 'idempotency_keys', 'audit_log',
 ];
-const TABLES_CHILD_FIRST = [...TABLES_PARENT_FIRST].reverse();
+
+export function backupTables(db) {
+  const names = db.prepare(
+    "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'",
+  ).all().map((r) => r.name);
+  const rank = (name) => {
+    const i = TABLE_ORDER_HINT.indexOf(name);
+    return i === -1 ? TABLE_ORDER_HINT.length : i;
+  };
+  names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  const present = new Set(names);
+  const deps = new Map(names.map((name) => [
+    name,
+    db.prepare(`PRAGMA foreign_key_list("${name}")`).all()
+      .map((r) => r.table)
+      .filter((parent) => parent !== name && present.has(parent)),
+  ]));
+  const ordered = [];
+  const done = new Set();
+  const visiting = new Set();
+  const visit = (name) => {
+    if (done.has(name) || visiting.has(name)) return;
+    visiting.add(name);
+    for (const parent of deps.get(name) ?? []) visit(parent);
+    visiting.delete(name);
+    done.add(name);
+    ordered.push(name);
+  };
+  for (const name of names) visit(name);
+  return ordered;
+}
 const BASE_TABLES = ['products', 'suppliers', 'customers', 'purchases', 'purchase_items', 'sales', 'sale_items', 'statements', 'settings', 'doc_sequences', 'audit_log'];
 
 export function backupDb(db, dir, { prefix = '進銷存-' } = {}) {
@@ -56,6 +89,7 @@ export function restoreDb(db, sourcePath, backupDir = 'backups') {
   let validationDir;
   let restoreSourcePath = sourcePath;
   let validated = false;
+  let tables = [];
   try {
     source = new DatabaseSync(sourcePath, { readOnly: true });
     const integrity = source.prepare('PRAGMA integrity_check').all();
@@ -79,7 +113,8 @@ export function restoreDb(db, sourcePath, backupDir = 'backups') {
       source = new DatabaseSync(sourcePath, { readOnly: true });
     }
     const migratedPresent = new Set(source.prepare("select name from sqlite_master where type='table'").all().map((r) => r.name));
-    const migratedMissing = TABLES_PARENT_FIRST.filter((name) => !migratedPresent.has(name));
+    tables = backupTables(db);
+    const migratedMissing = tables.filter((name) => !migratedPresent.has(name));
     if (migratedMissing.length) throw new AppError(`備份檔缺少必要資料表：${migratedMissing.join(', ')}`, 'BAD_REQUEST');
     if (source.prepare('PRAGMA foreign_key_check').all().length) {
       throw new AppError('備份檔外鍵檢查失敗，無法還原。', 'BAD_REQUEST');
@@ -105,11 +140,11 @@ export function restoreDb(db, sourcePath, backupDir = 'backups') {
     attached = true;
     tx(db, () => {
       db.exec('PRAGMA defer_foreign_keys = ON');
-      for (const table of TABLES_CHILD_FIRST) db.exec(`DELETE FROM main.${table}`);
-      for (const table of TABLES_PARENT_FIRST) {
-        const cols = db.prepare(`PRAGMA main.table_info(${table})`).all().map((row) => row.name);
+      for (const table of [...tables].reverse()) db.exec(`DELETE FROM main."${table}"`);
+      for (const table of tables) {
+        const cols = db.prepare(`PRAGMA main.table_info("${table}")`).all().map((row) => row.name);
         const columns = cols.map((name) => `"${name}"`).join(', ');
-        db.exec(`INSERT INTO main.${table} (${columns}) SELECT ${columns} FROM restore_source.${table}`);
+        db.exec(`INSERT INTO main."${table}" (${columns}) SELECT ${columns} FROM restore_source."${table}"`);
       }
       const violations = db.prepare('PRAGMA foreign_key_check').all();
       if (violations.length) throw new AppError('還原後外鍵檢查失敗。', 'CONFLICT');
@@ -128,7 +163,7 @@ export function resetDb(db, backupDir = 'backups') {
   backupDir = resolveBackupDir(backupDir);
   const backupPath = backupDb(db, backupDir);
   tx(db, () => {
-    for (const table of TABLES_CHILD_FIRST) db.exec(`DELETE FROM ${table}`);
+    for (const table of [...backupTables(db)].reverse()) db.exec(`DELETE FROM "${table}"`);
     db.prepare("INSERT INTO settings (key, value) VALUES ('demo_seeded', '1')").run();
   });
   writeAudit(db, { action: 'reset', table: 'database', recordId: null, note: '已建立重設前備份並清空營運資料。' });

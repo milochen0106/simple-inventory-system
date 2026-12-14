@@ -305,11 +305,13 @@ export async function renderSaleForm(element, params) {
 
   let customers = [];
   let settings = {};
+  let isAdmin = false;
   try {
     [customers, settings] = await Promise.all([
       api.get('/api/customers'),
       api.get('/api/settings').catch(() => ({})),
     ]);
+    isAdmin = (await api.get('/api/auth/me').catch(() => null))?.user?.role === 'admin';
   } catch (err) {
     element.replaceChildren(
       el('div', { class: 'empty-state' },
@@ -521,7 +523,7 @@ export async function renderSaleForm(element, params) {
     updateTotals();
   });
 
-  const deleteBtn = !isNew ? el('button', {
+  const deleteBtn = !isNew && isAdmin ? el('button', {
     type: 'button',
     class: 'btn btn-danger',
     onclick: async () => {

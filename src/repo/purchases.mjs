@@ -527,6 +527,20 @@ export function updatePurchase(db, id, payload = {}) {
       freight_twd: freight,
     });
 
+    // F2：供應商發票已登錄後鎖定金額相關欄位，僅允許備註、付款與發票欄位更正。
+    if (header.supplier_invoice_no) {
+      const shapeChanged = costChanged || dateChanged
+        || supplier.id !== header.supplier_id
+        || totals.total_twd !== Number(header.total_twd)
+        || totals.subtotal_twd !== Number(header.subtotal_twd);
+      if (shapeChanged) {
+        throw new AppError(
+          `進貨單 ${header.doc_no} 已登錄供應商發票 ${header.supplier_invoice_no}，不可修改供應商、日期、稅率、明細或金額；如需更正請先清空供應商發票號碼，或以退貨折讓處理。`,
+          'CONFLICT',
+          { id, supplier_invoice_no: header.supplier_invoice_no },
+        );
+      }
+    }
     assertTotalCoversPaid(db, 'purchase', id, totals.total_twd);
     if (data.paid !== undefined && paid === 0 && hasPayments(db, 'purchase', id)) {
       throw new AppError('此單據已有付款紀錄，請先由管理者刪除付款紀錄，不能直接標記未付款。', 'CONFLICT', { id });
@@ -608,6 +622,13 @@ export function deletePurchase(db, id) {
   return tx(db, () => {
     const before = getPurchase(db, id);
 
+    if (before.header.supplier_invoice_no) {
+      throw new AppError(
+        `進貨單 ${before.header.doc_no} 已登錄供應商發票 ${before.header.supplier_invoice_no}，不可刪除；如需刪除請先清空供應商發票號碼，或以退貨折讓處理。`,
+        'CONFLICT',
+        { id, supplier_invoice_no: before.header.supplier_invoice_no },
+      );
+    }
     assertNoPayments(db, 'purchase', id);
     assertNoLinkedReturns(db, 'purchase_return', id);
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。

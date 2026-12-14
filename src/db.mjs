@@ -44,9 +44,13 @@ export function openDb(file = ':memory:') {
 
   // 外鍵必須每個連線各自開啟（SQLite 預設關閉）。
   db.exec('PRAGMA foreign_keys = ON');
+  // 並行寫入（備份指令與伺服器）等待而非直接 SQLITE_BUSY（F3）。
+  db.exec('PRAGMA busy_timeout = 5000');
   // WAL 只對檔案型資料庫有意義；:memory: 不支援。
   if (!memory) {
     db.exec('PRAGMA journal_mode = WAL');
+    // FULL：斷電不遺失已確認交易（F3）；此規模效能代價可忽略。
+    db.exec('PRAGMA synchronous = FULL');
   }
 
   migrate(db);

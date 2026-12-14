@@ -288,6 +288,31 @@ export function createSale(db, payload = {}) {
   });
 }
 
+
+/** F2：發票已開立（issued）後鎖定金額相關欄位，僅允許備註與發票作廢標記。 */
+function assertIssuedInvoiceEditable(header, { customerId, date, taxRate, invoice, replacement, currentItems }) {
+  if (header.invoice_status !== 'issued') return;
+  const itemsChanged = replacement != null && JSON.stringify(replacement.map((i) => [
+    i.product_id, i.qty, i.price_unit, i.units_per_set ?? null, i.unit_price_twd, i.note ?? null,
+  ])) !== JSON.stringify(currentItems.map((i) => [
+    i.product_id, i.qty, i.price_unit, i.units_per_set ?? null, i.unit_price_twd, i.note ?? null,
+  ]));
+  const changed = customerId !== header.customer_id
+    || date !== header.date
+    || taxRate !== Number(header.tax_rate)
+    || itemsChanged
+    || invoice.invoice_no !== header.invoice_no
+    || (invoice.invoice_date ?? null) !== (header.invoice_date ?? null)
+    || (invoice.invoice_status !== 'issued' && invoice.invoice_status !== 'void');
+  if (changed) {
+    throw new AppError(
+      `銷貨單 ${header.doc_no} 發票 ${header.invoice_no} 已開立，不可修改客戶、日期、稅率、明細或發票號碼；請先將發票標記作廢，或以退貨折讓處理。`,
+      'CONFLICT',
+      { id: header.id, invoice_no: header.invoice_no },
+    );
+  }
+}
+
 function pickValue(data, key, fallback) {
   return data[key] === undefined ? fallback : data[key];
 }
@@ -349,6 +374,9 @@ export function updateSale(db, id, payload = {}) {
     const itemsProvided = data.items !== undefined;
     const replacement = itemsProvided ? normalizeItems(db, data.items) : null;
     if (itemsProvided) assertReturnsWithinItems(db, 'sales_return', id, replacement);
+    assertIssuedInvoiceEditable(header, {
+      customerId: customer.id, date, taxRate, invoice, replacement, currentItems: current.items,
+    });
 
     let subtotal = Number(header.subtotal_twd);
     let tax = Number(header.tax_twd);
@@ -426,6 +454,13 @@ export function deleteSale(db, id) {
   return tx(db, () => {
     const before = getSale(db, id);
 
+    if (before.header.invoice_status === 'issued') {
+      throw new AppError(
+        `銷貨單 ${before.header.doc_no} 發票 ${before.header.invoice_no} 已開立，不可刪除；請先將發票標記作廢，或以退貨折讓處理。`,
+        'CONFLICT',
+        { id, invoice_no: before.header.invoice_no },
+      );
+    }
     assertNoPayments(db, 'sale', id);
     assertNoLinkedReturns(db, 'sales_return', id);
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。

@@ -94,6 +94,7 @@ export async function renderStatements(element, params) {
   let kind = typeSelect.value;
   let selectedStatement = null;
   let lastPreview = null;
+  let isAdmin = false;
 
   const STATUS_LABEL = {
     draft: '草稿',
@@ -266,14 +267,14 @@ export async function renderStatements(element, params) {
     if (s.status === 'draft') {
       actions.push(
         el('button', { class: 'btn btn-primary btn-sm', onclick: () => changeStatus(s.id, 'issued') }, '開立'),
-        el('button', { class: 'btn btn-danger btn-sm', onclick: () => removeStatement(s.id) }, '刪除'),
+        ...(isAdmin ? [el('button', { class: 'btn btn-danger btn-sm', onclick: () => removeStatement(s.id) }, '刪除')] : []),
       );
     } else if (s.status === 'issued') {
       actions.push(
         el('button', { class: 'btn btn-primary btn-sm', onclick: () => changeStatus(s.id, 'paid') }, s.type === 'customer' ? '標記已收款' : '標記已付款'),
-        el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'void') }, '作廢'),
+        ...(isAdmin ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'void') }, '作廢')] : []),
       );
-    } else if (s.status === 'paid') {
+    } else if (s.status === 'paid' && isAdmin) {
       actions.push(el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'void') }, '作廢'));
     }
     return actions;
@@ -451,6 +452,7 @@ export async function renderStatements(element, params) {
     await loadPreview();
   });
 
+  isAdmin = (await api.get('/api/auth/me').catch(() => null))?.user?.role === 'admin';
   await loadSettings();
   await loadParties();
   await Promise.all([loadPreview(), loadList()]);
