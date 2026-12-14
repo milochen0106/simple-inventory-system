@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, 
 import { isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { SCHEMA_VERSION, migrate, tx, writeAudit } from './db.mjs';
+import { SCHEMA_VERSION, backupBaseDir, migrate, tx, writeAudit } from './db.mjs';
 import { AppError } from './errors.mjs';
 
 /**
@@ -14,8 +14,12 @@ import { AppError } from './errors.mjs';
  */
 export const BACKUP_BASE_DIR = resolve(fileURLToPath(import.meta.url), '..', '..');
 
-/** 將備份目錄設定解析為絕對路徑：絕對路徑原樣保留，相對路徑以程式根目錄為基準。 */
-export function resolveBackupDir(dir, baseDir = BACKUP_BASE_DIR) {
+/**
+ * 將備份目錄設定解析為絕對路徑：絕對路徑原樣保留，相對路徑以 backupBaseDir() 為基準
+ * （正式環境＝程式根目錄；INVENTORY_BACKUP_BASE_DIR 可覆寫；node --test 時隔離到暫存目錄，
+ * 避免測試備份污染正式 backups/ 並擠掉真實備份的保留份數）。
+ */
+export function resolveBackupDir(dir, baseDir = backupBaseDir()) {
   if (!dir) return '';
   return isAbsolute(dir) ? dir : resolve(baseDir, dir);
 }
@@ -204,7 +208,7 @@ export function verifyBackupFile(file) {
  * 執行一次自動備份：主目錄備份＋完整性驗證＋次要目錄複製＋保留政策。
  * 回傳 { path, secondaryPath, error }；失敗記錄於 settings 供設定頁警示，不丟錯（排程用）。
  */
-export function runAutoBackup(db, { now = new Date(), baseDir = BACKUP_BASE_DIR } = {}) {
+export function runAutoBackup(db, { now = new Date(), baseDir = backupBaseDir() } = {}) {
   const cfg = getBackupSettings(db);
   cfg.backup_dir = resolveBackupDir(cfg.backup_dir, baseDir);
   if (cfg.backup_secondary_dir) cfg.backup_secondary_dir = resolveBackupDir(cfg.backup_secondary_dir, baseDir);
@@ -246,7 +250,7 @@ export function autoBackupDue(db, now = new Date()) {
 }
 
 /** 啟動排程：立即檢查一次，之後每小時檢查；回傳 timer（unref，不擋程序結束）。 */
-export function startAutoBackupScheduler(db, { intervalMs = 60 * 60 * 1000, log = console, baseDir = BACKUP_BASE_DIR } = {}) {
+export function startAutoBackupScheduler(db, { intervalMs = 60 * 60 * 1000, log = console, baseDir = backupBaseDir() } = {}) {
   const tick = () => {
     try {
       if (autoBackupDue(db)) {

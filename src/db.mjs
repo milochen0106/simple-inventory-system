@@ -1,7 +1,8 @@
 // 資料庫核心：連線、遷移、交易、單號、稽核紀錄。
 //
 // 只用 Node.js 內建模組（node:sqlite），沒有任何 npm 依賴。
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -42,19 +43,44 @@ export function openDb(file = ':memory:') {
     );
   }
 
-  // 外鍵必須每個連線各自開啟（SQLite 預設關閉）。
-  db.exec('PRAGMA foreign_keys = ON');
-  // 並行寫入（備份指令與伺服器）等待而非直接 SQLITE_BUSY（F3）。
-  db.exec('PRAGMA busy_timeout = 5000');
-  // WAL 只對檔案型資料庫有意義；:memory: 不支援。
-  if (!memory) {
-    db.exec('PRAGMA journal_mode = WAL');
-    // FULL：斷電不遺失已確認交易（F3）；此規模效能代價可忽略。
-    db.exec('PRAGMA synchronous = FULL');
-  }
+  try {
+    // 外鍵必須每個連線各自開啟（SQLite 預設關閉）。
+    db.exec('PRAGMA foreign_keys = ON');
+    // 並行寫入（備份指令與伺服器）等待而非直接 SQLITE_BUSY（F3）。
+    db.exec('PRAGMA busy_timeout = 5000');
+    // WAL 只對檔案型資料庫有意義；:memory: 不支援。
+    if (!memory) {
+      db.exec('PRAGMA journal_mode = WAL');
+      // FULL：斷電不遺失已確認交易（F3）；此規模效能代價可忽略。
+      db.exec('PRAGMA synchronous = FULL');
+    }
 
-  migrate(db);
+    migrate(db);
+  } catch (err) {
+    // 初始化／遷移失敗必須釋放控制代碼，否則 Windows 上檔案被鎖住無法刪除。
+    // close 本身的錯誤不可掩蓋原始錯誤。
+    try { db.close(); } catch { /* 忽略，保留原始錯誤 */ }
+    throw err;
+  }
   return db;
+}
+
+let testBackupBaseDir = null;
+
+/**
+ * 相對備份目錄的解析基準。
+ * - 環境變數 INVENTORY_BACKUP_BASE_DIR 可覆寫（部署／測試隔離用）。
+ * - node --test 執行時預設隔離到暫存目錄，避免測試備份污染正式 backups/。
+ * - 正式環境（無覆寫、非測試）維持程式根目錄，行為不變。
+ */
+export function backupBaseDir() {
+  const override = process.env.INVENTORY_BACKUP_BASE_DIR;
+  if (override) return resolve(override);
+  if (process.env.NODE_TEST_CONTEXT) {
+    testBackupBaseDir ??= mkdtempSync(join(tmpdir(), 'inventory-test-backup-'));
+    return testBackupBaseDir;
+  }
+  return resolve(fileURLToPath(import.meta.url), '..', '..');
 }
 
 /**
@@ -191,8 +217,8 @@ function migrateV4(db) {
 
 /** 遷移前以 VACUUM INTO 備份檔案型資料庫；失敗時直接丟錯，遷移不執行。 */
 function backupBeforeMigration(db) {
-  // 與手動／自動備份同一基準：程式根目錄下的 backups/（見 backup.mjs BACKUP_BASE_DIR）。
-  const dir = resolve(fileURLToPath(import.meta.url), '..', '..', 'backups');
+  // 與手動／自動備份同一基準（見 backupBaseDir；測試時隔離到暫存目錄）。
+  const dir = join(backupBaseDir(), 'backups');
   mkdirSync(dir, { recursive: true });
   const now = new Date();
   const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
