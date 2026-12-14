@@ -58,6 +58,12 @@ export async function render(element, params) {
 
   const backupDirDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, settings.backup_dir_resolved || settings.backup_dir || 'backups');
   const backupSecondaryDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, settings.backup_secondary_dir_resolved || '（未設定）');
+  const secondaryWarn = el('p', {
+    style: {
+      fontSize: '13px', color: 'var(--danger)', fontWeight: '600', margin: '0 0 16px 0',
+      display: settings.backup_secondary_dir ? 'none' : 'block',
+    },
+  }, '⚠ 尚未設定次要（異地）備份目錄：電腦損壞或被勒索時備份會一起遺失。請設定外接硬碟或雲端同步資料夾路徑，並按「儲存設定」。');
   const lastBackupDisplay = el('span', { class: 'text-muted', style: { fontSize: '13px' } },
     settings.last_auto_backup_at
       ? `${settings.last_auto_backup_at}（${settings.last_auto_backup_status || ''}${settings.last_auto_backup_error ? '：' + settings.last_auto_backup_error : ''}）`
@@ -119,6 +125,7 @@ export async function render(element, params) {
               const refreshed = await api.get('/api/settings');
               backupDirDisplay.textContent = refreshed.backup_dir_resolved || backupDirInput.value.trim() || 'backups';
               backupSecondaryDisplay.textContent = refreshed.backup_secondary_dir_resolved || '（未設定）';
+              secondaryWarn.style.display = refreshed.backup_secondary_dir ? 'none' : 'block';
               saveMsg.textContent = '設定已儲存';
               saveMsg.style.display = 'inline';
               setTimeout(() => { saveMsg.style.display = 'none'; }, 2500);
@@ -215,6 +222,7 @@ export async function render(element, params) {
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
         '每日自動備份（伺服器啟動與運行中檢查），保留份數與目錄可於下方設定；建議次要目錄指向外接硬碟或雲端同步資料夾達成異地保存。手動備份保留最近 7 份。'
       ),
+      secondaryWarn,
       el('div', { class: 'form-grid', style: { padding: '0', border: 'none', boxShadow: 'none', background: 'transparent', marginBottom: '16px' } },
         field('自動備份', el('label', {}, autoBackupCheckbox, ' 啟用每日自動備份')),
         field('備份目錄', backupDirInput),

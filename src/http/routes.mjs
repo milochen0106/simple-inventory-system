@@ -685,7 +685,7 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/purchases/:id', async (req, res, params) => {
     r.deletePurchase(db, Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] });
 
   router.add('GET', '/api/purchases/:id/payments', async (req, res, params) => {
     sendJson(res, 200, { data: maskPurchaseForReader(req, r.listPayments(db, 'purchase', Number(params.id))) });
@@ -776,7 +776,7 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/sales/:id', async (req, res, params) => {
     r.deleteSale(db, Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] });
 
   // ---------- 退貨折讓（D9） ----------
   router.add('GET', '/api/returns', async (req, res, params) => {
@@ -871,10 +871,14 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/statements/:id', async (req, res, params) => {
     r.deleteStatement(db, Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] });
 
   router.add('POST', '/api/statements/:id/status', async (req, res, params) => {
     const body = await readJsonBody(req);
+    // M1：對帳單作廢（解鎖期間、撤銷結清付款）限管理者。
+    if (body.status === 'void' && req.user?.role !== 'admin') {
+      throw new AppError('對帳單作廢限管理者操作。', 'FORBIDDEN', { status: body.status });
+    }
     r.setStatementStatus(db, Number(params.id), body.status);
     sendJson(res, 200, { data: { ok: true } });
   });
