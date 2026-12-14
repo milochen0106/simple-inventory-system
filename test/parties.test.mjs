@@ -104,14 +104,14 @@ test('listParties searches text columns and hides inactive by default', () => {
     name: '東莞宏達密封件',
     contact: '陳先生',
     phone: '04-1234567',
-    tax_id: '12345678',
+    tax_id: '22099131',
     note: '主力供應商',
   });
   createParty(db, 'supplier', { name: '寧波精工', contact: '林小姐' });
 
   assert.equal(listParties(db, 'supplier', { q: '宏達' }).length, 1);
   assert.equal(listParties(db, 'supplier', { q: '陳先生' })[0].id, target);
-  assert.equal(listParties(db, 'supplier', { q: '12345678' })[0].id, target);
+  assert.equal(listParties(db, 'supplier', { q: '22099131' })[0].id, target);
 
   updateParty(db, 'supplier', target, { is_active: 0 });
   assert.equal(listParties(db, 'supplier').length, 1);
@@ -165,7 +165,7 @@ test('create/get/list party includes mobile, fax, address', () => {
     mobile: '0912-345-678',
     fax: '02-33334444',
     address: '台中市西屯區工業一路1號',
-    tax_id: '87654321',
+    tax_id: '25004046',
     note: '備註',
   });
 

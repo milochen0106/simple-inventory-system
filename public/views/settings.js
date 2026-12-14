@@ -413,6 +413,43 @@ export async function render(element, params) {
         csvConfirmBtn,
       ),
       csvPreviewWrap,
+      el('div', { style: { marginTop: '20px', borderTop: '1px solid var(--border)', paddingTop: '16px' } },
+        el('h4', { style: { margin: '0 0 8px', fontSize: '14px' } }, '發票彙總匯出（供會計申報勾稽）'),
+        el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 12px 0' } },
+          '銷貨、進貨、退貨折讓三段，金額單位新台幣元。唯讀角色不含進貨段。'),
+        el('div', { class: 'form-row', style: { flexWrap: 'wrap', alignItems: 'flex-end' } },
+          formGroup('起日', el('input', { id: 'invoice-summary-from', type: 'date', style: { width: '160px' } })),
+          formGroup('迄日', el('input', { id: 'invoice-summary-to', type: 'date', style: { width: '160px' } })),
+          el('button', {
+            class: 'btn btn-primary',
+            onclick: async () => {
+              const from = document.getElementById('invoice-summary-from').value;
+              const to = document.getElementById('invoice-summary-to').value;
+              const qs = new URLSearchParams();
+              if (from) qs.set('from', from);
+              if (to) qs.set('to', to);
+              try {
+                const res = await fetch(`/api/reports/invoice-summary?${qs.toString()}`);
+                if (!res.ok) {
+                  const err = await res.json().catch(() => ({}));
+                  throw new Error(err.error || '匯出失敗');
+                }
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `進銷存-發票彙總-${new Date().toISOString().slice(0, 10)}.csv`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+              } catch (err) {
+                await alertDialog({ title: '匯出失敗', message: err.message || '匯出失敗', tone: 'error' });
+              }
+            },
+          }, '匯出發票彙總 CSV'),
+        ),
+      ),
       el('div', { id: 'csv-hint', style: { marginTop: '12px', fontSize: '12px', color: 'var(--muted)' } },
         el('details', {},
           el('summary', {}, '匯入格式說明'),
@@ -420,8 +457,8 @@ export async function render(element, params) {
             'products: name, spec, material, price_unit, units_per_set, safety_stock, note, is_active\n' +
             'suppliers: name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active\n' +
             'customers: name, contact, phone, mobile, fax, address, tax_id, note, is_active\n' +
-            'purchases: doc_no, date, supplier_name, import_mode, tax_rate, tax_in_cost, customs_duty_twd, freight_twd, paid, note, source_currency, source_amount, source_exchange_rate, product_name, product_spec, product_material, product_sku, qty, price_unit, unit_price_twd, item_note\n' +
-            'sales: doc_no, date, customer_name, tax_rate, paid, note, product_name, product_spec, product_material, qty, price_unit, unit_price_twd, item_note\n' +
+            'purchases: doc_no, date, supplier_name, import_mode, tax_rate, tax_in_cost, customs_duty_twd, freight_twd, paid, paid_amount_twd, supplier_invoice_no, supplier_invoice_date, note, source_currency, source_amount, source_exchange_rate, product_name, product_spec, product_material, product_sku, qty, price_unit, unit_price_twd, item_note\n' +
+            'sales: doc_no, date, customer_name, tax_rate, paid, paid_amount_twd, invoice_no, invoice_date, invoice_status, note, product_name, product_spec, product_material, product_sku, qty, price_unit, unit_price_twd, item_note\n' +
             '第一列為標題；交易單每列一品項、同一 doc_no 多列合併；金額為整數「分」（台幣），商品/往來對象名稱需完全相符；重複來源單號會略過。UTF-8 編碼。\n' +
             '進貨 import_mode 為 overseas（海外，稅率強制 0）或 local（本土）；source_currency/source_amount/source_exchange_rate 為原幣別備註（選填，三欄全填或全空，不影響金額計算）。\n' +
             'price_unit 為 set 時，商品須先定義 units_per_set（每組數量）；數量一律填「個」，單價為每組台幣價。'

@@ -59,6 +59,17 @@ export function dashboard(db, today) {
   `).get(start, end);
   const receivable = Number(receivableRow.receivable);
 
+  // D9-6：期間退貨金額與待處理（待退款）總額。
+  const returnsRow = db.prepare(`
+    select
+      coalesce(sum(case when type = 'sales_return' then total_twd else 0 end), 0) as sales_return_total,
+      coalesce(sum(case when type = 'purchase_return' then total_twd else 0 end), 0) as purchase_return_total,
+      coalesce(sum(pending_amount_twd), 0) as pending_total,
+      count(*) as count
+      from returns
+     where date >= ? and date <= ?
+  `).get(start, end);
+
   return {
     period: { start, end, label },
     purchases: p,
@@ -66,6 +77,12 @@ export function dashboard(db, today) {
     gross_profit: grossProfit,
     margin,
     receivable,
+    returns: {
+      sales_return_total: Number(returnsRow.sales_return_total),
+      purchase_return_total: Number(returnsRow.purchase_return_total),
+      pending_total: Number(returnsRow.pending_total),
+      count: Number(returnsRow.count),
+    },
     // D2：總覽頁警示用。無示範資料時 present 為 false。
     demo_seed_warning: detectSeedData(db),
   };

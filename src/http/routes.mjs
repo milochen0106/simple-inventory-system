@@ -9,6 +9,8 @@ import { AppError } from '../errors.mjs';
 import { tx, writeAudit } from '../db.mjs';
 import { backupDb, getBackupSettings, pruneBackups, resetDb, restoreDb, runAutoBackup } from '../backup.mjs';
 import { normalizeTaxRate } from '../repo/tax-rate.mjs';
+import { isValidTaxId } from '../repo/tax-id.mjs';
+import { normalizeInvoiceNo } from '../repo/invoice.mjs';
 import { createReadStream, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -103,6 +105,9 @@ function csvRows(db, r, type, parsed) {
     for (const [index, row] of parsed.rows.entries()) {
       try {
         if (!row.name?.trim()) throw new Error('名稱不可空白');
+        if ((type === 'suppliers' || type === 'customers') && row.tax_id?.trim() && !isValidTaxId(row.tax_id.trim())) {
+          throw new Error(`統一編號「${row.tax_id.trim()}」檢核不通過，請確認`);
+        }
         if (type === 'products') {
           const safety = Number(row.safety_stock || 0);
           if (!Number.isFinite(safety) || safety < 0) throw new Error('安全庫存必須是大於或等於 0 的數字');
@@ -145,6 +150,17 @@ function csvRows(db, r, type, parsed) {
       const party = db.prepare(`select id from ${partyTable} where name=?`).get(partyName);
       if (!party) throw new Error(`找不到${type === 'purchases' ? '供應商' : '客戶'}「${partyName}」`);
       if (Number(db.prepare(`select count(*) c from ${partyTable} where name=?`).get(partyName)?.c) !== 1) throw new Error('往來對象名稱不唯一，請先清理重複主檔');
+      const invoiceRaw = type === 'purchases' ? rows[0].supplier_invoice_no : rows[0].invoice_no;
+      if (invoiceRaw?.trim()) {
+        const invoiceNo = normalizeInvoiceNo(invoiceRaw, type === 'purchases' ? '供應商發票號碼' : '發票號碼');
+        const column = type === 'purchases' ? 'supplier_invoice_no' : 'invoice_no';
+        const dup = db.prepare(`select doc_no from ${table} where ${column} = ?`).get(invoiceNo);
+        if (dup) throw new Error(`發票號碼 ${invoiceNo} 已登錄於單據 ${dup.doc_no}，不可重複登錄`);
+      }
+      if (type === 'sales' && rows[0].invoice_status?.trim()
+        && !['not_issued', 'issued', 'void'].includes(rows[0].invoice_status.trim())) {
+        throw new Error('發票狀態 invoice_status 須為 not_issued、issued 或 void');
+      }
       for (const row of rows) {
         // D7：有 product_sku 欄位時以 SKU 為主鍵；否則以正規化鍵 (name, spec, material) 查找。
         const rowSku = typeof row.product_sku === 'string' && row.product_sku.trim() ? row.product_sku.trim().toUpperCase() : '';
@@ -400,6 +416,29 @@ function maskPurchaseForReader(req, data) {
   return walk(masked);
 }
 
+/** D9：唯讀角色遮蔽進貨退貨金額（銷貨退貨可見，比照進貨遮蔽原則）。 */
+function maskReturnsForReader(req, data) {
+  if (req.user?.role !== 'reader') return data;
+  const maskOne = (node) => {
+    if (Array.isArray(node)) return node.map(maskOne);
+    if (node && typeof node === 'object') {
+      if (node.type === 'purchase_return') {
+        const masked = maskPurchaseForReader(req, node);
+        return { ...masked, pending_amount_twd: null };
+      }
+      if (node.header && node.header.type === 'purchase_return') {
+        return {
+          header: { ...maskPurchaseForReader(req, node.header), pending_amount_twd: null },
+          items: maskCosts(node.items),
+        };
+      }
+      return node;
+    }
+    return node;
+  };
+  return maskCosts(maskOne(data));
+}
+
 /** 建立 routes：routerouter.add(...) 的全部呼叫集中在此。repo 物件必須包含所有 repo 函式。 */
 export function createRoutes({ router, repo, db }) {
   const r = repo;
@@ -623,6 +662,8 @@ export function createRoutes({ router, repo, db }) {
       freight_twd: body.freight_twd,
       paid: body.paid,
       paid_at: body.paid_at,
+      supplier_invoice_no: body.supplier_invoice_no,
+      supplier_invoice_date: body.supplier_invoice_date,
       note: body.note,
       items: body.items,
     }));
@@ -667,8 +708,15 @@ export function createRoutes({ router, repo, db }) {
     const q = parseQuery(req.url.split('?')[1] || '');
     const result = r.aging(db, q.type ?? 'customer', q.today);
     if (req.user?.role === 'reader' && result.type === 'supplier') {
-      const mask = (o) => ({ ...o, d0_30: null, d31_60: null, d61_90: null, d91_plus: null, total: null });
-      sendJson(res, 200, { data: { ...result, parties: result.parties.map(mask), totals: mask(result.totals) } });
+      const mask = (o) => ({ ...o, d0_30: null, d31_60: null, d61_90: null, d91_plus: null, total: null, pending_returns: null });
+      sendJson(res, 200, {
+        data: {
+          ...result,
+          parties: result.parties.map(mask),
+          totals: mask(result.totals),
+          pending_returns: (result.pending_returns ?? []).map((row) => ({ ...row, amount: null })),
+        },
+      });
       return;
     }
     sendJson(res, 200, { data: result });
@@ -686,6 +734,7 @@ export function createRoutes({ router, repo, db }) {
       q: q.q ?? '',
       paid: q.paid,
       status: q.status,
+      invoice_status: q.invoice_status ?? '',
       sort: q.sort ?? '',
       dir: q.dir ?? '',
       ...parsePagination(q),
@@ -703,6 +752,9 @@ export function createRoutes({ router, repo, db }) {
       date: body.date,
       tax_rate: body.tax_rate,
       paid: body.paid,
+      invoice_no: body.invoice_no,
+      invoice_date: body.invoice_date,
+      invoice_status: body.invoice_status,
       note: body.note,
       items: body.items,
     }));
@@ -724,6 +776,60 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/sales/:id', async (req, res, params) => {
     r.deleteSale(db, Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
+  });
+
+  // ---------- 退貨折讓（D9） ----------
+  router.add('GET', '/api/returns', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const result = r.listReturns(db, {
+      type: q.type ?? '',
+      party_id: q.party_id ? Number(q.party_id) : null,
+      from: q.from ?? '',
+      to: q.to ?? '',
+      q: q.q ?? '',
+      ...parsePagination(q),
+    });
+    sendJson(res, 200, {
+      data: maskReturnsForReader(req, result.rows),
+      meta: { total: result.total, page: result.page, page_size: result.page_size, total_pages: result.total_pages },
+    });
+  });
+
+  router.add('POST', '/api/returns', async (req, res) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 201, { data: r.createReturn(db, body) });
+  });
+
+  router.add('GET', '/api/returns/:id', async (req, res, params) => {
+    sendJson(res, 200, { data: maskReturnsForReader(req, r.getReturn(db, Number(params.id))) });
+  });
+
+  router.add('PUT', '/api/returns/:id', async (req, res, params) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, { data: maskReturnsForReader(req, r.updateReturn(db, Number(params.id), body)) });
+  });
+
+  router.add('DELETE', '/api/returns/:id', async (req, res, params) => {
+    r.deleteReturn(db, Number(params.id));
+    sendJson(res, 200, { data: { ok: true } });
+  }, { roles: ['admin'] });
+
+  // ---------- 發票彙總匯出（Sprint 6） ----------
+  router.add('GET', '/api/reports/invoice-summary', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    const csv = r.invoiceSummaryCsv(db, {
+      from: q.from ?? '',
+      to: q.to ?? '',
+      includePurchases: req.user?.role !== 'reader',
+    });
+    const bom = '\uFEFF';
+    const filename = '進銷存-發票彙總.csv';
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${encodeURIComponent(filename)}"`,
+      'Content-Length': Buffer.byteLength(bom + csv),
+    });
+    res.end(bom + csv);
   });
 
   // ---------- 對帳單 ----------
@@ -784,6 +890,7 @@ export function createRoutes({ router, repo, db }) {
       dashboard.purchases = { net: null, net_twd: null, count: dashboard.purchases.count };
       dashboard.gross_profit = null;
       dashboard.margin = null;
+      if (dashboard.returns) dashboard.returns = { ...dashboard.returns, purchase_return_total: null };
     }
     sendJson(res, 200, { data: dashboard });
   });
@@ -939,14 +1046,14 @@ export function createRoutes({ router, repo, db }) {
       csv = toCsv(rows, ['id', 'name', 'contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'note', 'is_active']);
       filename = '進銷存-客戶.csv';
     } else if (type === 'purchases') {
-      const rows = db.prepare(`select p.doc_no, p.date, s.name supplier_name, p.import_mode, p.tax_rate, p.tax_in_cost, p.customs_duty_twd, p.freight_twd, p.paid, p.paid_amount_twd, p.note, p.source_currency, p.source_amount, p.source_exchange_rate, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, pi.qty, pi.price_unit, pi.unit_price_twd, pi.note item_note from purchases p join suppliers s on s.id=p.supplier_id join purchase_items pi on pi.purchase_id=p.id join products pr on pr.id=pi.product_id order by p.date,p.id,pi.id`).all();
+      const rows = db.prepare(`select p.doc_no, p.date, s.name supplier_name, p.import_mode, p.tax_rate, p.tax_in_cost, p.customs_duty_twd, p.freight_twd, p.paid, p.paid_amount_twd, p.supplier_invoice_no, p.supplier_invoice_date, p.note, p.source_currency, p.source_amount, p.source_exchange_rate, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, pi.qty, pi.price_unit, pi.unit_price_twd, pi.note item_note from purchases p join suppliers s on s.id=p.supplier_id join purchase_items pi on pi.purchase_id=p.id join products pr on pr.id=pi.product_id order by p.date,p.id,pi.id`).all();
       // D1：唯讀角色匯出進貨 CSV 時，進貨單價欄留空。
       if (req.user?.role === 'reader') for (const row of rows) { row.unit_price_twd = ''; row.paid_amount_twd = ''; }
-      csv = toCsv(rows, ['doc_no', 'date', 'supplier_name', 'import_mode', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'paid_amount_twd', 'note', 'source_currency', 'source_amount', 'source_exchange_rate', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
+      csv = toCsv(rows, ['doc_no', 'date', 'supplier_name', 'import_mode', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'paid_amount_twd', 'supplier_invoice_no', 'supplier_invoice_date', 'note', 'source_currency', 'source_amount', 'source_exchange_rate', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
       filename = '進銷存-進貨單.csv';
     } else if (type === 'sales') {
-      const rows = db.prepare(`select s.doc_no, s.date, c.name customer_name, s.tax_rate, s.paid, s.paid_amount_twd, s.note, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, si.qty, si.price_unit, si.unit_price_twd, si.note item_note from sales s join customers c on c.id=s.customer_id join sale_items si on si.sale_id=s.id join products pr on pr.id=si.product_id order by s.date,s.id,si.id`).all();
-      csv = toCsv(rows, ['doc_no', 'date', 'customer_name', 'tax_rate', 'paid', 'paid_amount_twd', 'note', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
+      const rows = db.prepare(`select s.doc_no, s.date, c.name customer_name, s.tax_rate, s.paid, s.paid_amount_twd, s.invoice_no, s.invoice_date, s.invoice_status, s.note, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, si.qty, si.price_unit, si.unit_price_twd, si.note item_note from sales s join customers c on c.id=s.customer_id join sale_items si on si.sale_id=s.id join products pr on pr.id=si.product_id order by s.date,s.id,si.id`).all();
+      csv = toCsv(rows, ['doc_no', 'date', 'customer_name', 'tax_rate', 'paid', 'paid_amount_twd', 'invoice_no', 'invoice_date', 'invoice_status', 'note', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
       filename = '進銷存-銷貨單.csv';
     } else {
       sendJson(res, 400, { error: '不支援的資料類型' });
@@ -1024,12 +1131,12 @@ export function createRoutes({ router, repo, db }) {
               return { product_id: found.id, qty: Number(row.qty), price_unit: row.price_unit || 'pcs', unit_price_twd: Number(row.unit_price_twd), note: row.item_note || null };
             });
             if (type === 'purchases') {
-              const purchase = r.createPurchase(db, { source_doc_no: source, supplier_id: party.id, date: first.date, import_mode: first.import_mode || 'overseas', tax_rate: Number(first.tax_rate || 0), tax_in_cost: Number(first.tax_in_cost || 0), customs_duty_twd: Number(first.customs_duty_twd || 0), freight_twd: Number(first.freight_twd || 0), source_currency: first.source_currency || null, source_amount: first.source_amount || null, source_exchange_rate: first.source_exchange_rate || null, note: first.note || null, items });
+              const purchase = r.createPurchase(db, { source_doc_no: source, supplier_id: party.id, date: first.date, import_mode: first.import_mode || 'overseas', tax_rate: Number(first.tax_rate || 0), tax_in_cost: Number(first.tax_in_cost || 0), customs_duty_twd: Number(first.customs_duty_twd || 0), freight_twd: Number(first.freight_twd || 0), source_currency: first.source_currency || null, source_amount: first.source_amount || null, source_exchange_rate: first.source_exchange_rate || null, supplier_invoice_no: first.supplier_invoice_no || null, supplier_invoice_date: first.supplier_invoice_date || null, note: first.note || null, items });
               if (Number(first.paid_amount_twd) > 0) r.addPayment(db, 'purchase', purchase.id, { amount_twd: Number(first.paid_amount_twd), paid_date: first.date, note: 'CSV 匯入' });
               else if (first.paid === '1') r.updatePurchase(db, purchase.id, { paid: 1, payment_note: 'CSV 匯入' });
             }
             else {
-              const sale = r.createSale(db, { source_doc_no: source, customer_id: party.id, date: first.date, tax_rate: Number(first.tax_rate || 0.05), note: first.note || null, items });
+              const sale = r.createSale(db, { source_doc_no: source, customer_id: party.id, date: first.date, tax_rate: Number(first.tax_rate || 0.05), invoice_no: first.invoice_no || null, invoice_date: first.invoice_date || null, invoice_status: first.invoice_status || null, note: first.note || null, items });
               if (Number(first.paid_amount_twd) > 0) r.addPayment(db, 'sale', sale.id, { amount_twd: Number(first.paid_amount_twd), paid_date: first.date, note: 'CSV 匯入' });
               else if (first.paid === '1') r.updateSale(db, sale.id, { paid: 1, payment_note: 'CSV 匯入' });
             }

@@ -22,6 +22,8 @@ import { rebuildInventory } from './inventory.mjs';
 import { pagedQuery } from './pagination.mjs';
 import { addPayment, assertNoPayments, assertTotalCoversPaid, hasPayments, syncDocPayment } from './payments.mjs';
 import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
+import { assertInvoiceNoUnique, normalizeSaleInvoice } from './invoice.mjs';
+import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
@@ -243,6 +245,8 @@ export function createSale(db, payload = {}) {
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
     assertPeriodUnlocked(db, 'customer', customer.id, date);
 
+    const invoice = normalizeSaleInvoice(data);
+    assertInvoiceNoUnique(db, 'sales', 'invoice_no', invoice.invoice_no);
     const subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
     const tax = taxOf(subtotal, taxRate);
     const total = subtotal + tax;
@@ -253,8 +257,8 @@ export function createSale(db, payload = {}) {
     const result = db.prepare(
       `insert into sales
          (doc_no, source_doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd,
-          cost_twd, paid, paid_at, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, null, ?, ?, ?)`,
+          cost_twd, paid, paid_at, invoice_no, invoice_date, invoice_status, note, created_at, updated_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, null, ?, ?, ?, ?, ?, ?)`,
     ).run(
       docNo,
       optionalText(data.source_doc_no),
@@ -264,6 +268,9 @@ export function createSale(db, payload = {}) {
       subtotal,
       tax,
       total,
+      invoice.invoice_no,
+      invoice.invoice_date,
+      invoice.invoice_status,
       optionalText(data.note),
       at,
       at,
@@ -321,6 +328,18 @@ export function updateSale(db, id, payload = {}) {
 
     const paid = normalizePaid(pickValue(data, 'paid', header.paid));
     const note = optionalText(pickValue(data, 'note', header.note));
+    const invoice = normalizeSaleInvoice({
+      invoice_no: pickValue(data, 'invoice_no', header.invoice_no),
+      invoice_date: pickValue(data, 'invoice_date', header.invoice_date),
+      // 只填號碼未給狀態時由號碼推定 issued；給狀態才沿用／變更狀態。
+      invoice_status: data.invoice_status !== undefined
+        ? data.invoice_status
+        : (data.invoice_no !== undefined ? undefined : header.invoice_status),
+    });
+    assertInvoiceNoUnique(db, 'sales', 'invoice_no', invoice.invoice_no, id);
+    if (customer.id !== header.customer_id) {
+      assertNoLinkedReturns(db, 'sales_return', id, '變更客戶');
+    }
 
     if (data.paid !== undefined && paid === 0 && hasPayments(db, 'sale', id)) {
       throw new AppError('此單據已有付款紀錄，請先由管理者刪除付款紀錄，不能直接標記未收款。', 'CONFLICT', { id });
@@ -329,6 +348,7 @@ export function updateSale(db, id, payload = {}) {
 
     const itemsProvided = data.items !== undefined;
     const replacement = itemsProvided ? normalizeItems(db, data.items) : null;
+    if (itemsProvided) assertReturnsWithinItems(db, 'sales_return', id, replacement);
 
     let subtotal = Number(header.subtotal_twd);
     let tax = Number(header.tax_twd);
@@ -355,9 +375,10 @@ export function updateSale(db, id, payload = {}) {
 
     assertTotalCoversPaid(db, 'sale', id, total);
     db.prepare(
-      `update sales
+`update sales
           set customer_id = ?, date = ?, tax_rate = ?, subtotal_twd = ?,
               tax_twd = ?, total_twd = ?, cost_twd = ?, paid = ?, paid_at = ?,
+              invoice_no = ?, invoice_date = ?, invoice_status = ?,
               note = ?, updated_at = ?
         where id = ?`,
     ).run(
@@ -370,6 +391,9 @@ export function updateSale(db, id, payload = {}) {
       cost,
       header.paid,
       paidAt,
+      invoice.invoice_no,
+      invoice.invoice_date,
+      invoice.invoice_status,
       note,
       nowIso(),
       id,
@@ -403,6 +427,7 @@ export function deleteSale(db, id) {
     const before = getSale(db, id);
 
     assertNoPayments(db, 'sale', id);
+    assertNoLinkedReturns(db, 'sales_return', id);
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'customer', before.header.customer_id, before.header.date);
 
@@ -462,6 +487,7 @@ export function listSales(db, {
   q = '',
   paid,
   status,
+  invoice_status = '',
   sort = '',
   dir = '',
   page,
@@ -503,11 +529,24 @@ export function listSales(db, {
     params.push(paidFilter);
   }
 
+  const invoiceStatus = typeof invoice_status === 'string' ? invoice_status.trim() : '';
+  if (invoiceStatus) {
+    if (!['not_issued', 'issued', 'void'].includes(invoiceStatus)) {
+      throw new AppError(
+        `發票狀態「${invoice_status}」不正確，必須是 not_issued、issued 或 void。`,
+        'BAD_REQUEST',
+        { invoice_status },
+      );
+    }
+    where.push('s.invoice_status = ?');
+    params.push(invoiceStatus);
+  }
+
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
-    where.push('(s.doc_no like ? or c.name like ? or s.note like ?)');
-    params.push(like, like, like);
+    where.push('(s.doc_no like ? or c.name like ? or s.note like ? or s.invoice_no like ?)');
+    params.push(like, like, like, like);
   }
 
   const orderBy = normalizeSort(sort, dir, SALE_SORT, 's.date desc, s.id desc');

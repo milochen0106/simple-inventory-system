@@ -85,7 +85,7 @@ test('D6: v8 indexes exist and v7 database migrates to current', () => {
     PRAGMA user_version = 7;
   `);
   migrate(db);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 9);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 10);
   assert.ok(db.prepare(
     "select name from sqlite_master where type = 'table' and name = 'idempotency_keys'",
   ).get());

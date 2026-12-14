@@ -9,7 +9,7 @@ import { getAuthUserId } from './auth-context.mjs';
 import { mulHalfUp, normalizeProductKey } from '../shared/domain.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -125,6 +125,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       if (current < 8) migrateV8(db);
 
       if (current < 9) migrateV9(db);
+
+      if (current < 10) migrateV10(db);
 
       if (rebuildingV7) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
@@ -625,6 +627,31 @@ function migrateV9(db) {
   for (const [k, v] of Object.entries(defaults)) insertSetting.run(k, v);
 }
 
+
+/**
+ * v9 → v10（Sprint 6）：D9 退貨表＋發票登錄欄位與唯一索引。
+ * returns / return_items 已由 schema.sql 建立（IF NOT EXISTS）；
+ * 進銷貨發票欄位以 ADD COLUMN 補上（舊表不會被 schema.sql 改動），
+ * 唯一索引在此建立，避免 schema.sql 在欄位尚不存在的舊庫上先行失敗。
+ */
+function migrateV10(db) {
+  const add = (table, column, ddl) => {
+    if (!hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  add('sales', 'invoice_no', 'invoice_no TEXT');
+  add('sales', 'invoice_date', 'invoice_date TEXT');
+  add('sales', 'invoice_status',
+    "invoice_status TEXT NOT NULL DEFAULT 'not_issued' CHECK (invoice_status IN ('not_issued', 'issued', 'void'))");
+  add('purchases', 'supplier_invoice_no', 'supplier_invoice_no TEXT');
+  add('purchases', 'supplier_invoice_date', 'supplier_invoice_date TEXT');
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_invoice_no
+      ON sales (invoice_no) WHERE invoice_no IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_purchases_supplier_invoice_no
+      ON purchases (supplier_invoice_no) WHERE supplier_invoice_no IS NOT NULL;
+  `);
+}
+
 /** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */
 function rebuildTablesWithSetUnit(db) {
   // products
@@ -764,21 +791,25 @@ function parseDate(date) {
  * 再由 tx() 包住，確保併發下不會拿到重複序號。
  *
  * @param {DatabaseSync} db
- * @param {'purchase'|'sale'|'adjustment'} kind
+ * @param {'purchase'|'sale'|'adjustment'|'sales_return'|'purchase_return'} kind
  * @param {string} date YYYY-MM-DD
  * @returns {string}
  */
 export function nextDocNo(db, kind, date) {
-  if (!['purchase', 'sale', 'adjustment'].includes(kind)) {
+  if (!['purchase', 'sale', 'adjustment', 'sales_return', 'purchase_return'].includes(kind)) {
     throw new AppError(
-      `未知的單據類型「${kind}」，請使用 purchase、sale 或 adjustment。`,
+      `未知的單據類型「${kind}」，請使用 purchase、sale、adjustment、sales_return 或 purchase_return。`,
       'BAD_REQUEST',
       { kind },
     );
   }
 
-  const prefix = kind === 'purchase' ? 'P' : kind === 'sale' ? 'S' : 'A';
+  // 退貨單號 SRYYYYMM-NNN / PRYYYYMM-NNN：序號以「月」為單位（規格 D9-1）。
+  const isReturn = kind === 'sales_return' || kind === 'purchase_return';
+  const prefix = kind === 'purchase' ? 'P' : kind === 'sale' ? 'S'
+    : kind === 'sales_return' ? 'SR' : kind === 'purchase_return' ? 'PR' : 'A';
   const { iso, ymd } = parseDate(date);
+  const sequenceDate = isReturn ? `${iso.slice(0, 7)}-01` : iso;
 
   const lastNo = tx(db, () => {
     const row = db
@@ -789,11 +820,13 @@ export function nextDocNo(db, kind, date) {
               DO UPDATE SET last_no = last_no + 1
               RETURNING last_no`,
       )
-      .get(prefix, iso);
+      .get(prefix, sequenceDate);
     return Number(row.last_no);
   });
 
-  return `${prefix}${ymd}-${String(lastNo).padStart(3, '0')}`;
+  return isReturn
+    ? `${prefix}${ymd.slice(0, 6)}-${String(lastNo).padStart(3, '0')}`
+    : `${prefix}${ymd}-${String(lastNo).padStart(3, '0')}`;
 }
 
 /**
