@@ -20,6 +20,19 @@ export function buildPartySummary(party) {
   };
 }
 
+/** 統一編號檢核（財政部邏輯乘數，純函式；後端為最終檢核）。空白視為未填。 */
+export function isValidTaxId(value) {
+  const taxId = String(value ?? '').trim();
+  if (!/^\d{8}$/.test(taxId)) return false;
+  const multipliers = [1, 2, 1, 2, 1, 2, 4, 1];
+  let sum = 0;
+  for (let i = 0; i < 8; i++) {
+    const product = Number(taxId[i]) * multipliers[i];
+    sum += Math.floor(product / 10) + (product % 10);
+  }
+  return sum % 10 === 0 || (taxId[6] === '7' && (sum + 1) % 10 === 0);
+}
+
 /** 將表單值整理成 API payload（純函式，可測）。 */
 export function buildPartyPayload(form, kind) {
   const payload = {
@@ -252,7 +265,23 @@ async function renderPartyForm(kind, element, party) {
   const phoneInput = el('input', { type: 'text', value: party?.phone ?? '', placeholder: '家用電話' });
   const mobileInput = el('input', { type: 'text', value: party?.mobile ?? '', placeholder: '手機號碼' });
   const faxInput = el('input', { type: 'text', value: party?.fax ?? '', placeholder: '傳真號碼' });
-  const taxIdInput = el('input', { type: 'text', value: party?.tax_id ?? '', placeholder: '統一編號' });
+  const taxIdInput = el('input', { type: 'text', value: party?.tax_id ?? '', placeholder: '統一編號（8 碼，選填）', maxlength: '8' });
+  const taxIdHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
+  const updateTaxIdHint = () => {
+    const value = taxIdInput.value.trim();
+    if (!value) {
+      taxIdHint.textContent = '個人客戶可留空；公司客戶請填 8 碼統一編號。';
+      taxIdHint.style.color = 'var(--muted)';
+    } else if (isValidTaxId(value)) {
+      taxIdHint.textContent = '統一編號檢核通過。';
+      taxIdHint.style.color = 'var(--muted)';
+    } else {
+      taxIdHint.textContent = '統一編號檢核不通過，請確認 8 碼數字是否正確。';
+      taxIdHint.style.color = 'var(--danger)';
+    }
+  };
+  taxIdInput.addEventListener('input', updateTaxIdHint);
+  updateTaxIdHint();
   const addressInput = el('input', { type: 'text', value: party?.address ?? '', placeholder: '地址' });
   const paymentSelect = el('select', {},
     el('option', { value: 'monthly' }, '月結'),
@@ -288,6 +317,11 @@ async function renderPartyForm(kind, element, party) {
         errorBox.style.display = 'block';
         return;
       }
+      if (payload.tax_id && payload.tax_id !== String(party?.tax_id ?? '').trim() && !isValidTaxId(payload.tax_id)) {
+        errorBox.textContent = '統一編號檢核不通過，請確認（須為 8 碼數字且檢核碼正確）。';
+        errorBox.style.display = 'block';
+        return;
+      }
 
       try {
         if (isNew) {
@@ -307,7 +341,7 @@ async function renderPartyForm(kind, element, party) {
     formField('家用電話', phoneInput),
     formField('手機', mobileInput),
     formField('傳真', faxInput),
-    formField('統編', taxIdInput),
+    formField('統編', el('div', {}, taxIdInput, taxIdHint)),
     formField('地址', addressInput),
     ...(kind === 'supplier' ? [formField('結帳方式', el('div', {}, paymentSelect, paymentCustomInput))] : []),
     formField('備註', noteInput),

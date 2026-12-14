@@ -68,7 +68,8 @@ export async function renderDashboard(element, params) {
   const seedWarningWrap = el('div', {});
 
   const agingWrap = el('section', { class: 'section' });
-  element.replaceChildren(toolbar, seedWarningWrap, cardsWrap, recentWrap, agingWrap, lowStockWrap);
+  const returnsWrap = el('section', { class: 'section' });
+  element.replaceChildren(toolbar, seedWarningWrap, cardsWrap, returnsWrap, recentWrap, agingWrap, lowStockWrap);
 
   let dashboard = null;
   let recentPurchases = [];
@@ -99,6 +100,7 @@ export async function renderDashboard(element, params) {
       lowStockTotal = lowProducts.meta?.total ?? lowStockProducts.length;
 
       renderCards();
+      renderReturns();
       renderSeedWarning();
       renderRecent();
       renderLowStock();
@@ -147,6 +149,26 @@ export async function renderDashboard(element, params) {
         el('div', { class: 'stat-meta' }, card.subtitle),
       )
     ));
+  }
+
+  function renderReturns() {
+    const r = dashboard?.returns;
+    if (!r || Number(r.count ?? 0) === 0) {
+      returnsWrap.replaceChildren();
+      return;
+    }
+    const fmt = (v) => (v == null ? '—' : twdMoney(v));
+    returnsWrap.replaceChildren(
+      el('div', { class: 'section-header' },
+        el('h2', { class: 'section-title' }, '本期退貨折讓'),
+        el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = '#/returns'; } }, '查看退貨單')),
+      el('div', { style: { fontSize: '14px', display: 'flex', gap: '24px', flexWrap: 'wrap' } },
+        el('span', {}, `銷貨退貨 ${fmt(r.sales_return_total)}`),
+        el('span', {}, `進貨退貨 ${fmt(r.purchase_return_total)}`),
+        el('span', { style: Number(r.pending_total) > 0 ? { color: 'var(--danger)', fontWeight: '700' } : {} },
+          `待處理（待退款） ${fmt(r.pending_total)}`),
+        el('span', { style: { color: 'var(--muted)' } }, `共 ${r.count} 張退貨單`)),
+    );
   }
 
   function renderRecent() {
@@ -287,10 +309,18 @@ export async function renderDashboard(element, params) {
               el('td', { class: 'numeric' }, fmt(r.d91_plus)),
               el('td', { class: 'numeric' }, fmt(r.total)))))))
           : el('div', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無未付餘額'));
+      const pendingLine = (title, data) => {
+        const rows = data.pending_returns ?? [];
+        if (!rows.length) return null;
+        return el('div', { style: { fontSize: '13px', color: 'var(--danger)', marginTop: '6px' } },
+          `${title}待處理退貨：${rows.map((row) => `${row.party_name} ${fmt(row.amount)}`).join('；')}`);
+      };
       agingWrap.replaceChildren(
         el('div', { class: 'section-header' }, el('h2', { class: 'section-title' }, '帳齡（未付餘額）')),
         table('應收帳款（客戶）', cust),
+        pendingLine('應收', cust),
         table('應付帳款（供應商）', supp),
+        pendingLine('應付', supp),
       );
     } catch { agingWrap.replaceChildren(); }
   }

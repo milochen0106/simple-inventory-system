@@ -144,5 +144,16 @@ export function aging(db, type, today) {
   const parties = [...byParty.values()];
   const totals = { d0_30: 0, d31_60: 0, d61_90: 0, d91_plus: 0, total: 0 };
   for (const p of parties) for (const k of Object.keys(totals)) totals[k] += p[k];
-  return { type, today: ref, parties, totals };
+  // D9-6：待處理退貨（沖抵超出餘額或待處理結算）另列提示，不併入帳齡桶。
+  const pendingReturns = db.prepare(`
+    select r.party_id, p.name as party_name, coalesce(sum(r.pending_amount_twd), 0) as amount
+      from returns r
+      join ${isCustomer ? 'customers' : 'suppliers'} p on p.id = r.party_id
+     where r.type = ? and r.pending_amount_twd > 0
+     group by r.party_id, p.name
+     order by p.name
+  `).all(isCustomer ? 'sales_return' : 'purchase_return')
+    .map((row) => ({ party_id: row.party_id, party_name: row.party_name, amount: Number(row.amount) }));
+  totals.pending_returns = pendingReturns.reduce((sum, row) => sum + row.amount, 0);
+  return { type, today: ref, parties, totals, pending_returns: pendingReturns };
 }

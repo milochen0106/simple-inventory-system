@@ -260,6 +260,7 @@ export async function renderPurchases(element, params) {
         el('th', { class: 'numeric' }, '含稅 (TWD)'),
         el('th', { class: 'numeric' }, '總成本 (TWD)'),
         el('th', {}, '狀態'),
+        el('th', {}, '供應商發票'),
         el('th', {}, '操作'),
       )
     );
@@ -277,6 +278,7 @@ export async function renderPurchases(element, params) {
         el('span', { class: 'badge badge-purchase', style: { marginRight: '6px' } }, '進貨'),
         paymentBadge(p, 'purchase'),
       ),
+      el('td', { class: 'mono', style: { fontSize: '13px' } }, p.supplier_invoice_no ?? '未登錄'),
       el('td', {},
         el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/purchases/${p.id}`; } }, '詳情'),
       )
@@ -377,6 +379,8 @@ export async function renderPurchaseForm(element, params) {
   const sourceAmountInput = el('input', { type: 'text', placeholder: '原幣總額', style: { width: '140px' } });
   const sourceRateInput = el('input', { type: 'text', placeholder: '例如 4.35', style: { width: '130px' } });
   const noteInput = el('input', { type: 'text', placeholder: '備註（選填）', style: { width: '100%' } });
+  const supplierInvoiceNoInput = el('input', { type: 'text', placeholder: '例：AB12345678', style: { width: '180px' } });
+  const supplierInvoiceDateInput = el('input', { type: 'date', style: { width: '160px' } });
   const errorBox = el('div', { class: 'field-error', style: { display: 'none' } });
 
   /** 阻止 Enter 鍵觸發表單提交，只執行計算。 */
@@ -663,6 +667,8 @@ export async function renderPurchaseForm(element, params) {
           source_currency: hasSourceNote ? sourceCurrency : null,
           source_amount: hasSourceNote ? sourceAmount : null,
           source_exchange_rate: hasSourceNote ? sourceRate : null,
+          supplier_invoice_no: supplierInvoiceNoInput.value.trim() || null,
+          supplier_invoice_date: supplierInvoiceDateInput.value || null,
           note: noteInput.value.trim(),
           items: itemsRows.map((it) => ({
             product_id: Number(it.product_id),
@@ -730,6 +736,10 @@ export async function renderPurchaseForm(element, params) {
       el('div', { style: { display: 'flex', gap: '24px', marginTop: '16px', flexWrap: 'wrap' } },
         taxInCostControl,
       ),
+      el('div', { class: 'form-row', style: { marginTop: '16px' } },
+        formGroup('供應商發票號碼', supplierInvoiceNoInput),
+        formGroup('供應商發票日期', supplierInvoiceDateInput),
+      ),
       el('div', { style: { marginTop: '16px' } },
         formGroup('備註', noteInput, { width: '100%' }),
       ),
@@ -791,6 +801,8 @@ export async function renderPurchaseForm(element, params) {
       sourceCurrencyInput.value = h.source_currency || '';
       sourceAmountInput.value = h.source_amount || '';
       sourceRateInput.value = h.source_exchange_rate || '';
+      supplierInvoiceNoInput.value = h.supplier_invoice_no || '';
+      supplierInvoiceDateInput.value = h.supplier_invoice_date || '';
       noteInput.value = h.note || '';
 
       itemsContainer.replaceChildren();

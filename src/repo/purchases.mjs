@@ -22,6 +22,8 @@ import { rebuildInventory } from './inventory.mjs';
 import { pagedQuery } from './pagination.mjs';
 import { addPayment, assertNoPayments, assertTotalCoversPaid, hasPayments, syncDocPayment } from './payments.mjs';
 import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
+import { assertInvoiceNoUnique, normalizePurchaseInvoice } from './invoice.mjs';
+import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
 
@@ -323,6 +325,8 @@ export function createPurchase(db, payload = {}) {
       freight_twd: freight,
     });
 
+    const invoice = normalizePurchaseInvoice(data);
+    assertInvoiceNoUnique(db, 'purchases', 'supplier_invoice_no', invoice.supplier_invoice_no);
     const paid = 0;
     const paidAt = null;
     const docNo = nextDocNo(db, 'purchase', date);
@@ -333,8 +337,8 @@ export function createPurchase(db, payload = {}) {
          (doc_no, source_doc_no, supplier_id, date, import_mode, tax_rate, tax_in_cost,
           subtotal_twd, tax_twd, total_twd, customs_duty_twd, freight_twd,
           total_cost_twd, source_currency, source_amount, source_exchange_rate,
-          paid, paid_at, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          paid, paid_at, supplier_invoice_no, supplier_invoice_date, note, created_at, updated_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       docNo,
       optionalText(data.source_doc_no),
@@ -354,6 +358,8 @@ export function createPurchase(db, payload = {}) {
       memo.source_exchange_rate,
       paid,
       paidAt,
+      invoice.supplier_invoice_no,
+      invoice.supplier_invoice_date,
       optionalText(data.note),
       at,
       at,
@@ -448,6 +454,8 @@ export function updatePurchase(db, id, payload = {}) {
       freight_twd: pickValue(data, 'freight_twd', header.freight_twd),
       note: pickValue(data, 'note', header.note),
       paid: pickValue(data, 'paid', header.paid),
+      supplier_invoice_no: pickValue(data, 'supplier_invoice_no', header.supplier_invoice_no),
+      supplier_invoice_date: pickValue(data, 'supplier_invoice_date', header.supplier_invoice_date),
       items: pickValue(
         data,
         'items',
@@ -474,6 +482,12 @@ export function updatePurchase(db, id, payload = {}) {
     const date = normalizeDate(merged.date);
     const supplier = getParty(db, 'supplier', merged.supplier_id);
     const paid = normalizePaid(merged.paid);
+    const invoice = normalizePurchaseInvoice(merged);
+    assertInvoiceNoUnique(db, 'purchases', 'supplier_invoice_no', invoice.supplier_invoice_no, id);
+    if (supplier.id !== header.supplier_id) {
+      assertNoLinkedReturns(db, 'purchase_return', id, '變更供應商');
+    }
+    assertReturnsWithinItems(db, 'purchase_return', id, items);
 
     // Task 8：期間鎖定（舊日期永遠檢查；新日期或供應商變動時再檢查一次）。
     assertPeriodUnlocked(db, 'supplier', header.supplier_id, header.date);
@@ -525,7 +539,8 @@ export function updatePurchase(db, id, payload = {}) {
               tax_in_cost = ?, subtotal_twd = ?, tax_twd = ?, total_twd = ?,
               customs_duty_twd = ?, freight_twd = ?, total_cost_twd = ?,
               source_currency = ?, source_amount = ?, source_exchange_rate = ?,
-              paid = ?, paid_at = ?, note = ?, updated_at = ?
+              paid = ?, paid_at = ?, supplier_invoice_no = ?, supplier_invoice_date = ?,
+              note = ?, updated_at = ?
         where id = ?`,
     ).run(
       supplier.id,
@@ -544,6 +559,8 @@ export function updatePurchase(db, id, payload = {}) {
       memo.source_exchange_rate,
       header.paid,
       paidAt,
+      invoice.supplier_invoice_no,
+      invoice.supplier_invoice_date,
       optionalText(merged.note),
       nowIso(),
       id,
@@ -592,6 +609,7 @@ export function deletePurchase(db, id) {
     const before = getPurchase(db, id);
 
     assertNoPayments(db, 'purchase', id);
+    assertNoLinkedReturns(db, 'purchase_return', id);
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'supplier', before.header.supplier_id, before.header.date);
 
@@ -695,8 +713,8 @@ export function listPurchases(db, {
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
-    where.push('(p.doc_no like ? or s.name like ? or p.note like ?)');
-    params.push(like, like, like);
+    where.push('(p.doc_no like ? or s.name like ? or p.note like ? or p.supplier_invoice_no like ?)');
+    params.push(like, like, like, like);
   }
 
   const orderBy = normalizeSort(sort, dir, PURCHASE_SORT, 'p.date desc, p.id desc');

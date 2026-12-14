@@ -2,6 +2,7 @@
 // 兩張表結構相同，對外共用一支 API。表名只從下方常數取得，任何情況都不把使用者輸入拼進 SQL 的表名。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
+import { normalizeTaxId } from './tax-id.mjs';
 
 const PARTY_TABLES = Object.freeze({
   supplier: 'suppliers',
@@ -410,6 +411,7 @@ export function createParty(db, kind, data = {}) {
   const table = partyTable(kind);
   const name = requireName(data.name);
   const paymentType = normalizePaymentType(kind, data.payment_type);
+  const taxId = normalizeTaxId(data.tax_id);
 
   return tx(db, () => {
     const result = db.prepare(
@@ -422,7 +424,7 @@ export function createParty(db, kind, data = {}) {
       optionalText(data.mobile),
       optionalText(data.fax),
       optionalText(data.address),
-      optionalText(data.tax_id),
+      taxId,
       paymentType,
       optionalText(data.note),
     );
@@ -474,7 +476,8 @@ export function updateParty(db, kind, id, data = {}) {
   }
   if (Object.hasOwn(data, 'tax_id')) {
     sets.push('tax_id = ?');
-    params.push(optionalText(data.tax_id));
+    // TAX-2：與既有值相同不檢核（舊資料不合規不阻擋其他欄位編輯），變更才檢核新值。
+    params.push(normalizeTaxId(data.tax_id, { existing: before.tax_id }));
   }
   if (Object.hasOwn(data, 'payment_type')) {
     sets.push('payment_type = ?');
@@ -521,6 +524,19 @@ export function deleteParty(db, kind, id) {
     if (docRefs > 0) {
       throw new AppError(
         `此${partyLabel(kind)}已有${docs.label}紀錄，不能刪除，請改為停用`,
+        'CONFLICT',
+        { kind, id },
+      );
+    }
+
+    const returnRefs = Number(
+      db.prepare('select count(*) as c from returns where type = ? and party_id = ?').get(
+        kind === 'customer' ? 'sales_return' : 'purchase_return', id,
+      ).c,
+    );
+    if (returnRefs > 0) {
+      throw new AppError(
+        `此${partyLabel(kind)}已有退貨紀錄，不能刪除，請改為停用`,
         'CONFLICT',
         { kind, id },
       );

@@ -33,6 +33,7 @@ export function rebuildInventory(db, productIds) {
   );
   const updateSaleItem = db.prepare('update sale_items set cost_twd = ? where id = ?');
   const affectedSales = new Set();
+  const affectedReturns = new Set();
   const at = new Date().toISOString();
 
   for (const product of productRows) {
@@ -60,9 +61,16 @@ export function rebuildInventory(db, productIds) {
                  a.qty_delta as qty, a.unit_cost_twd as unit_cost, null as existing_cost
             from inventory_adjustments a
            where a.product_id = ?
+          union all
+          select r.type as kind, 3 as kind_order, r.id as doc_id,
+                 r.doc_no, r.date, r.created_at, ri.id as item_id,
+                 ri.qty, ri.unit_cost_twd as unit_cost, ri.cost_twd as existing_cost
+            from returns r
+            join return_items ri on ri.return_id = r.id
+           where ri.product_id = ?
         )
        order by date, created_at, kind_order, doc_id, item_id
-    `).all(product.id, product.id, product.id);
+    `).all(product.id, product.id, product.id, product.id);
 
     // 庫存與平均成本全部以整數運算：stockMilli = 千分之一單位，avgCost = 分/個。
     let stockMilli = 0n;
@@ -71,7 +79,8 @@ export function rebuildInventory(db, productIds) {
     for (const movement of movements) {
       const qtyMilli = BigInt(qtyToMilli(Number(movement.qty), '數量'));
 
-      if (movement.kind === 'purchase' || (movement.kind === 'adjustment' && qtyMilli > 0n)) {
+      if (movement.kind === 'purchase' || movement.kind === 'sales_return'
+        || (movement.kind === 'adjustment' && qtyMilli > 0n)) {
         const nextMilli = stockMilli + qtyMilli;
         const unitCost = BigInt(Number(movement.unit_cost));
         // 加權平均：roundHalfUp((stock × avg + qty × unitCost) ÷ next)
@@ -95,6 +104,28 @@ export function rebuildInventory(db, productIds) {
           );
         }
         stockMilli += qtyMilli;
+        continue;
+      }
+
+      if (movement.kind === 'purchase_return') {
+        // 進貨退貨：以當時平均成本扣減（avg 不變），成本快照隨重播更新。
+        if (stockMilli <= 0n || qtyMilli > stockMilli) {
+          throw new AppError(
+            `庫存不足，無法依日期順序重算：「${product.name}」進貨退貨單 ${movement.doc_no} 要退回 ${milliToQty(qtyMilli)} 個，當時庫存 ${milliToQty(stockMilli)} 個。`,
+            'CONFLICT',
+            [{ product_id: product.id, product_name: product.name, need: milliToQty(qtyMilli), have: milliToQty(stockMilli), return_id: movement.doc_id }],
+          );
+        }
+        const itemCost = halfUpDivide(qtyMilli * avgCost, 1000n);
+        if (Number(itemCost) !== Number(movement.existing_cost ?? 0)
+          || Number(avgCost) !== Number(movement.unit_cost ?? 0)) {
+          const ret = db.prepare('select party_id, date from returns where id = ?').get(movement.doc_id);
+          assertPeriodUnlocked(db, 'supplier', ret.party_id, ret.date);
+          db.prepare('update return_items set unit_cost_twd = ?, cost_twd = ? where id = ?')
+            .run(Number(avgCost), Number(itemCost), movement.item_id);
+        }
+        affectedReturns.add(movement.doc_id);
+        stockMilli -= qtyMilli;
         continue;
       }
 
@@ -144,4 +175,10 @@ export function rebuildInventory(db, productIds) {
      where id = ?
   `);
   for (const saleId of affectedSales) updateSale.run(saleId, saleId);
+  const updateReturn = db.prepare(`
+    update returns
+       set cost_twd = (select coalesce(sum(cost_twd), 0) from return_items where return_id = ?)
+     where id = ?
+  `);
+  for (const returnId of affectedReturns) updateReturn.run(returnId, returnId);
 }

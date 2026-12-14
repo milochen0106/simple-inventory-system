@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.11.0**
+**目前版本：v1.12.0**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -14,6 +14,9 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Audit & statements**: Before/after audit history and immutable issued statement snapshots
 - **Backup recovery**: Validated SQLite restore, automatic pre-restore backup, and backup-first reset
 - **CSV workflows**: Preview and import/export masters and item-level purchase/sales documents with source-document deduplication
+- **Returns & allowances**: sales/purchase returns linked to original documents, cumulative quantity checks, offset/refund/pending settlement, allowance number backfill, stock and moving-average cost replay
+- **Invoice recording**: sales invoice number/date/status (not issued/issued/void) with format and uniqueness checks and an unissued filter; supplier invoice number/date on purchases; three-section invoice summary CSV for the accountant (invoices are issued by the accountant, not integrated)
+- **Tax ID validation**: customer/supplier unified business numbers checked with the MOF checksum (blank allowed; legacy invalid values only checked when changed)
 - **Tax**: 5% default, auto-compute untaxed/tax/gross, reverse-derive untaxed from gross
 - **Monthly close**: 25th of each month (e.g. November = 10/26–11/25), auto-suggested, manually editable
 - **Suppliers**: prepaid (pay-on-order) or monthly; customers monthly

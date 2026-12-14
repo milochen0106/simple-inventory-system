@@ -304,9 +304,22 @@ export function previewStatement(db, { type, party_id, start, end }) {
      order by period_start, id
   `).all(type, party_id, endDate, startDate);
 
+  // D9-6：期間退貨另列（沖抵已反映在原單 paid_amount，balance 不重複扣減）。
+  const returnType = type === 'customer' ? 'sales_return' : 'purchase_return';
+  const returnRows = db.prepare(`
+    select r.id, r.doc_no, r.date, r.subtotal_twd, r.tax_twd, r.total_twd,
+           r.settlement, r.pending_amount_twd, r.allowance_no
+      from returns r
+     where r.type = ? and r.party_id = ? and r.date >= ? and r.date <= ?
+     order by r.date, r.id
+  `).all(returnType, party_id, startDate, endDate);
+  totals.returns_gross = returnRows.reduce((sum, r) => sum + Number(r.total_twd), 0);
+  totals.pending_returns = returnRows.reduce((sum, r) => sum + Number(r.pending_amount_twd), 0);
+
   return {
     header: { party, period_start: startDate, period_end: endDate },
     rows,
+    returns: returnRows,
     totals,
     overlaps,
   };

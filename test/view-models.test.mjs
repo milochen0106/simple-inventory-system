@@ -218,6 +218,7 @@ test('all view modules export a render function', async () => {
     '../public/views/sales.js',
     '../public/views/suppliers.js',
     '../public/views/customers.js',
+    '../public/views/returns.js',
     '../public/views/statements.js',
     '../public/views/settings.js',
   ];

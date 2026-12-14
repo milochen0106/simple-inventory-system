@@ -16,6 +16,7 @@ export function buildSaleListQuery({
   date = '',
   customer_id = '',
   paid = '',
+  invoice_status = '',
   sort = '',
   dir = '',
   page = '',
@@ -28,6 +29,7 @@ export function buildSaleListQuery({
   if (date) qs.set('date', date);
   if (customer_id !== '' && customer_id != null) qs.set('customer_id', String(customer_id));
   if (paid !== '' && paid != null) qs.set('paid', String(paid));
+  if (invoice_status) qs.set('invoice_status', String(invoice_status));
   if (sort) qs.set('sort', sort);
   if (dir) qs.set('dir', dir);
   if (page !== '' && page != null) qs.set('page', String(page));
@@ -126,7 +128,7 @@ export function validateSaleForm(form, stockMap = {}) {
 
 /** 銷貨列表視圖。 */
 export async function renderSales(element, params) {
-  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、客戶或備註…' });
+  const searchInput = el('input', { type: 'search', class: 'search-input', placeholder: '搜尋單號、客戶、發票號碼或備註…' });
   const fromInput = el('input', { type: 'date', style: { width: '150px' } });
   const toInput = el('input', { type: 'date', style: { width: '150px' } });
   const exactDateInput = el('input', { type: 'date', style: { width: '150px' } });
@@ -135,6 +137,12 @@ export async function renderSales(element, params) {
     el('option', { value: '' }, '全部狀態'),
     el('option', { value: '0' }, '未收款'),
     el('option', { value: '1' }, '已收款'),
+  );
+  const invoiceStatusSelect = el('select', { style: { minWidth: '140px' }, 'aria-label': '發票狀態' },
+    el('option', { value: '' }, '全部發票'),
+    el('option', { value: 'not_issued' }, '未開立發票'),
+    el('option', { value: 'issued' }, '已開立'),
+    el('option', { value: 'void' }, '已作廢'),
   );
   const sortSelect = el('select', { style: { minWidth: '170px' } },
     el('option', { value: 'date:desc' }, '日期 新→舊'),
@@ -155,6 +163,7 @@ export async function renderSales(element, params) {
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '單日'), exactDateInput),
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '客戶'), customerSelect),
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '狀態'), statusSelect),
+    el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '發票'), invoiceStatusSelect),
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '排序'), sortSelect),
     clearBtn,
     el('div', { class: 'toolbar-spacer' }),
@@ -188,6 +197,7 @@ export async function renderSales(element, params) {
         date: exactDateInput.value,
         customer_id: customerSelect.value,
         paid: statusSelect.value,
+        invoice_status: invoiceStatusSelect.value,
         sort,
         dir,
         page: currentPage,
@@ -227,6 +237,7 @@ export async function renderSales(element, params) {
         el('th', { class: 'numeric' }, '含稅'),
         el('th', { class: 'numeric' }, '成本'),
         el('th', {}, '狀態'),
+        el('th', {}, '發票'),
         el('th', {}, '操作'),
       )
     );
@@ -243,6 +254,10 @@ export async function renderSales(element, params) {
         el('span', { class: 'badge badge-sale', style: { marginRight: '6px' } }, '銷貨'),
         paymentBadge(sRow, 'sale'),
       ),
+      el('td', { class: 'mono', style: { fontSize: '13px' } },
+        sRow.invoice_status === 'issued' ? (sRow.invoice_no ?? '已開立')
+          : sRow.invoice_status === 'void' ? `${sRow.invoice_no ?? ''}（已作廢）`
+            : '未開立'),
       el('td', {},
         el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/sales/${sRow.id}`; } }, '詳情'),
       )
@@ -263,6 +278,7 @@ export async function renderSales(element, params) {
   exactDateInput.addEventListener('change', reloadFromFirstPage);
   customerSelect.addEventListener('change', reloadFromFirstPage);
   statusSelect.addEventListener('change', reloadFromFirstPage);
+  invoiceStatusSelect.addEventListener('change', reloadFromFirstPage);
   sortSelect.addEventListener('change', reloadFromFirstPage);
   clearBtn.addEventListener('click', () => {
     searchInput.value = '';
@@ -271,6 +287,7 @@ export async function renderSales(element, params) {
     exactDateInput.value = '';
     customerSelect.value = '';
     statusSelect.value = '';
+    invoiceStatusSelect.value = '';
     sortSelect.value = 'date:desc';
     reloadFromFirstPage();
   });
@@ -321,6 +338,12 @@ export async function renderSaleForm(element, params) {
     el('option', { value: 'gross' }, '輸入含稅單價'),
   );
   const noteInput = el('input', { type: 'text', placeholder: '備註（選填）', style: { width: '100%' } });
+  const invoiceNoInput = el('input', { type: 'text', placeholder: '例：AB12345678', style: { width: '180px' } });
+  const invoiceDateInput = el('input', { type: 'date', style: { width: '160px' } });
+  const invoiceStatusSelect = el('select', { style: { width: '140px' }, 'aria-label': '發票狀態' },
+    el('option', { value: 'not_issued' }, '未開立'),
+    el('option', { value: 'issued' }, '已開立'),
+    el('option', { value: 'void' }, '已作廢'));
   const errorBox = el('div', { class: 'field-error', style: { display: 'none' } });
 
   const originalQtyByProduct = new Map();
@@ -546,6 +569,9 @@ export async function renderSaleForm(element, params) {
           customer_id: Number(customerSelect.value),
           date: dateInput.value,
           tax_rate: Number(taxRateInput.value || 0),
+          invoice_no: invoiceNoInput.value.trim() || null,
+          invoice_date: invoiceDateInput.value || null,
+          invoice_status: invoiceStatusSelect.value,
           note: noteInput.value.trim(),
           items: itemsRows.map((it) => ({
             product_id: Number(it.product_id),
@@ -604,6 +630,11 @@ export async function renderSaleForm(element, params) {
         formGroup('稅率', taxRateInput),
         formGroup('單價輸入模式', taxModeSelect),
       ),
+      el('div', { class: 'form-row', style: { marginTop: '16px' } },
+        formGroup('發票號碼（會計開立後回填）', invoiceNoInput),
+        formGroup('發票日期', invoiceDateInput),
+        formGroup('發票狀態', invoiceStatusSelect),
+      ),
       el('div', { style: { marginTop: '16px' } },
         formGroup('備註', noteInput, { width: '100%' }),
       ),
@@ -645,6 +676,9 @@ export async function renderSaleForm(element, params) {
       customerSelect.value = h.customer_id;
       dateInput.value = h.date;
       taxRateInput.value = Number(h.tax_rate) === 0 ? '0' : '0.05';
+      invoiceNoInput.value = h.invoice_no || '';
+      invoiceDateInput.value = h.invoice_date || '';
+      invoiceStatusSelect.value = h.invoice_status || 'not_issued';
       noteInput.value = h.note || '';
       const docNoEl = document.getElementById('sale-doc-no');
       if (docNoEl) docNoEl.textContent = `單號：${h.doc_no || '—'}`;

@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS purchases (
   paid             INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
   paid_amount_twd  INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount_twd >= 0),  -- 已付金額快取（分，D10）
   paid_at          TEXT,
+  supplier_invoice_no   TEXT,  -- 供應商發票號碼（Sprint 6 登錄勾稽）
+  supplier_invoice_date TEXT,
   note             TEXT,
   created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -286,3 +288,49 @@ CREATE TABLE IF NOT EXISTS payments (
 CREATE INDEX IF NOT EXISTS idx_payments_doc ON payments (doc_type, doc_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_statements_doc_no
   ON statements (doc_no) WHERE doc_no IS NOT NULL;
+
+-- D9（SCHEMA v10）：退貨折讓。金額正值表示退貨金額（整數分）；
+-- party_id 依 type 指向 customers（sales_return）或 suppliers（purchase_return），
+-- original_doc_id 依 type 指向 sales 或 purchases，皆選填故不設外鍵。
+CREATE TABLE IF NOT EXISTS returns (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_no             TEXT    NOT NULL UNIQUE,  -- SRYYYYMM-NNN / PRYYYYMM-NNN
+  type               TEXT    NOT NULL CHECK (type IN ('sales_return', 'purchase_return')),
+  party_id           INTEGER NOT NULL,
+  date               TEXT    NOT NULL,
+  original_doc_id    INTEGER,
+  reason             TEXT,
+  tax_rate           REAL    NOT NULL DEFAULT 0 CHECK (tax_rate >= 0),
+  subtotal_twd       INTEGER NOT NULL DEFAULT 0,
+  tax_twd            INTEGER NOT NULL DEFAULT 0,
+  total_twd          INTEGER NOT NULL DEFAULT 0,
+  cost_twd           INTEGER NOT NULL DEFAULT 0,  -- 退貨成本快照加總（分）
+  settlement         TEXT    NOT NULL DEFAULT 'pending'
+                         CHECK (settlement IN ('offset', 'refund', 'pending')),
+  pending_amount_twd INTEGER NOT NULL DEFAULT 0 CHECK (pending_amount_twd >= 0),
+  offset_payment_id  INTEGER,  -- 沖抵建立的 payments.id（刪除退貨時同步移除）
+  allowance_no       TEXT,     -- 折讓證明單號碼（會計開立後回填）
+  allowance_date     TEXT,
+  note               TEXT,
+  created_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at         TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE TABLE IF NOT EXISTS return_items (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  return_id      INTEGER NOT NULL REFERENCES returns (id) ON DELETE CASCADE,
+  product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  qty            REAL    NOT NULL CHECK (qty > 0),  -- 數量（個）
+  price_unit     TEXT    NOT NULL DEFAULT 'pcs'
+                     CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+  units_per_set  INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),
+  unit_price_twd INTEGER NOT NULL,  -- 未稅單價（分，依 price_unit）
+  amount_twd     INTEGER NOT NULL,  -- 未稅小計（分）
+  unit_cost_twd  INTEGER NOT NULL DEFAULT 0,  -- 每「個」成本快照（分）
+  cost_twd       INTEGER NOT NULL DEFAULT 0,  -- 本行成本快照（分）
+  note           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_returns_type_date ON returns (type, date);
+CREATE INDEX IF NOT EXISTS idx_returns_party ON returns (type, party_id, date);
+CREATE INDEX IF NOT EXISTS idx_returns_original ON returns (type, original_doc_id);
+CREATE INDEX IF NOT EXISTS idx_return_items_product_id ON return_items (product_id);
+CREATE INDEX IF NOT EXISTS idx_return_items_return_id ON return_items (return_id);

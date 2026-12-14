@@ -315,7 +315,7 @@ export async function renderStatements(element, params) {
   }
 
   function renderPreview(preview) {
-    const { header, rows = [], totals, overlaps = [] } = preview;
+    const { header, rows = [], returns: returnRows = [], totals, overlaps = [] } = preview;
     const partyName = header.party?.name ?? '(未選擇)';
     const summaryCards = buildStatementSummaryCards({ rows, totals }, kind);
     const status = selectedStatement?.status;
@@ -376,6 +376,24 @@ export async function renderStatements(element, params) {
       el('td', { class: 'numeric', style: { fontWeight: '700', fontSize: '15px', color: Number(totals.balance) > 0 ? 'var(--danger)' : 'var(--ink)' } }, twdMoney(totals.balance)),
     );
 
+    const returnsHtml = returnRows.length > 0
+      ? el('div', { style: { marginTop: '14px' } },
+        el('h4', { style: { margin: '0 0 8px', fontSize: '14px' } },
+          `期間退貨（合計 ${twdMoney(totals.returns_gross ?? 0)}，待處理 ${twdMoney(totals.pending_returns ?? 0)}；沖抵已反映於已收／已付，不重複扣減）`),
+        el('div', { class: 'table-wrap' }, el('table', {},
+          el('thead', {}, el('tr', {},
+            el('th', {}, '退貨單號'), el('th', {}, '日期'),
+            el('th', { class: 'numeric' }, '含稅金額'), el('th', {}, '結算'),
+            el('th', { class: 'numeric' }, '待處理'), el('th', {}, '折讓單號'))),
+          el('tbody', {}, ...returnRows.map((r) => el('tr', {},
+            el('td', { class: 'mono', style: { fontSize: '13px' } }, r.doc_no),
+            el('td', {}, r.date),
+            el('td', { class: 'numeric' }, twdMoney(r.total_twd)),
+            el('td', {}, { offset: '沖抵餘額', refund: '退款', pending: '待處理' }[r.settlement] ?? r.settlement),
+            el('td', { class: 'numeric' }, Number(r.pending_amount_twd) > 0 ? twdMoney(r.pending_amount_twd) : '—'),
+            el('td', { class: 'mono', style: { fontSize: '13px' } }, r.allowance_no ?? '未回填')))))))
+      : null;
+
     const overlapsHtml = overlaps.length > 0
       ? el('div', { class: 'no-print', style: { marginTop: '14px', padding: '12px 14px', background: 'var(--danger-soft)', border: '1px solid var(--danger)', color: 'var(--danger)', fontSize: '13px', fontWeight: '600', borderRadius: 'var(--radius)' } },
         `⚠ 與既有已開立對帳單重疊：${overlaps.map((o) => `${o.doc_no}（${o.period_start}~${o.period_end}）`).join('；')}。請確認期間，避免重複對帳。`)
@@ -401,6 +419,7 @@ export async function renderStatements(element, params) {
         ),
         summaryGrid,
         overlapsHtml,
+        returnsHtml,
         rows.length === 0
           ? el('div', { class: 'empty-state', style: { marginTop: '16px' } }, el('div', { class: 'empty-state-desc' }, '此期間無交易明細。'))
           : el('div', { class: 'table-wrap', style: { marginTop: '8px' } },
