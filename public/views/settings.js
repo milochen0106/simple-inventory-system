@@ -1,6 +1,7 @@
 // 設定頁（spec §8：公司資料、備份、重建）。
 import { api } from '../lib/api.mjs';
 import { el, confirmDialog, alertDialog } from '../lib/dom.mjs';
+import { taxRateSelect } from './_payments.js';
 
 export async function render(element, params) {
   // D1：變更密碼
@@ -48,10 +49,18 @@ export async function render(element, params) {
   const companyTaxIdInput = el('input', { type: 'text', value: settings.company_tax_id || '', placeholder: '8 碼統編' });
   const companyPhoneInput = el('input', { type: 'text', value: settings.company_phone || '', placeholder: '聯絡電話' });
   const companyAddressInput = el('input', { type: 'text', value: settings.company_address || '', placeholder: '公司地址' });
-  const defaultTaxRateInput = el('input', { type: 'text', value: settings.default_tax_rate || '0.05', placeholder: '0.05' });
+  const defaultTaxRateInput = taxRateSelect(settings.default_tax_rate || '0.05');
+  const autoBackupCheckbox = el('input', { type: 'checkbox' });
+  autoBackupCheckbox.checked = settings.auto_backup_enabled !== '0';
+  const backupDirInput = el('input', { type: 'text', value: settings.backup_dir || 'backups', placeholder: 'backups' });
+  const backupSecondaryInput = el('input', { type: 'text', value: settings.backup_secondary_dir || '', placeholder: '選填：外接硬碟或雲端同步資料夾路徑' });
+  const backupKeepInput = el('input', { type: 'number', value: settings.backup_keep || '30', min: '1', max: '365' });
 
-  const backupDirDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, 'backups/');
-  const lastBackupDisplay = el('span', { class: 'text-muted', style: { fontSize: '13px' } }, '尚未備份');
+  const backupDirDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, settings.backup_dir || 'backups');
+  const lastBackupDisplay = el('span', { class: 'text-muted', style: { fontSize: '13px' } },
+    settings.last_auto_backup_at
+      ? `${settings.last_auto_backup_at}（${settings.last_auto_backup_status || ''}${settings.last_auto_backup_error ? '：' + settings.last_auto_backup_error : ''}）`
+      : '尚未自動備份');
   const saveMsg = el('span', { style: { fontSize: '13px', color: 'var(--primary)', display: 'none' } }, '已儲存');
 
   const auditWrap = el('div', { id: 'audit-wrap' },
@@ -101,6 +110,10 @@ export async function render(element, params) {
                 company_phone: companyPhoneInput.value,
                 company_address: companyAddressInput.value,
                 default_tax_rate: defaultTaxRateInput.value,
+                auto_backup_enabled: autoBackupCheckbox.checked ? '1' : '0',
+                backup_dir: backupDirInput.value.trim() || 'backups',
+                backup_secondary_dir: backupSecondaryInput.value.trim(),
+                backup_keep: backupKeepInput.value,
               });
               saveMsg.textContent = '設定已儲存';
               saveMsg.style.display = 'inline';
@@ -196,8 +209,16 @@ export async function render(element, params) {
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料庫備份'),
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
-        '備份至 backups/ 目錄，檔名含時間戳記。系統會自動保留最近 7 份備份。'
+        '每日自動備份（伺服器啟動與運行中檢查），保留份數與目錄可於下方設定；建議次要目錄指向外接硬碟或雲端同步資料夾達成異地保存。手動備份保留最近 7 份。'
       ),
+      el('div', { class: 'form-grid', style: { padding: '0', border: 'none', boxShadow: 'none', background: 'transparent', marginBottom: '16px' } },
+        field('自動備份', el('label', {}, autoBackupCheckbox, ' 啟用每日自動備份')),
+        field('備份目錄', backupDirInput),
+        field('次要（異地）目錄', backupSecondaryInput),
+        field('自動備份保留份數', backupKeepInput),
+      ),
+      el('p', { style: { fontSize: '12px', color: 'var(--muted)', margin: '0 0 16px 0' } },
+        '修改備份設定後請按上方「儲存設定」。伺服器未啟動時不會備份。'),
       el('div', { class: 'info-bar', style: { marginBottom: '16px' } },
         el('div', { class: 'info-bar-item' },
           el('span', { class: 'info-bar-label' }, '備份目錄'),

@@ -6,6 +6,7 @@ import {
 } from '../../shared/domain.mjs';
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
+import { paymentBadge, paymentSection, taxRateSelect } from './_payments.js';
 
 /** 建立銷貨列表 API 查詢字串（純函式）。 */
 export function buildSaleListQuery({
@@ -240,7 +241,7 @@ export async function renderSales(element, params) {
       el('td', { class: 'numeric' }, sRow.cost_twd == null ? '—' : twdMoney(sRow.cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-sale', style: { marginRight: '6px' } }, '銷貨'),
-        el('span', { class: sRow.paid ? 'badge badge-ok' : 'badge badge-warn' }, sRow.paid ? '已收款' : '未收款'),
+        paymentBadge(sRow, 'sale'),
       ),
       el('td', {},
         el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/sales/${sRow.id}`; } }, '詳情'),
@@ -314,12 +315,11 @@ export async function renderSaleForm(element, params) {
     ...customers.map((c) => el('option', { value: c.id }, c.name))
   );
   const dateInput = el('input', { type: 'date', value: isNew ? today : '', style: { width: '160px' } });
-  const taxRateInput = el('input', { type: 'text', value: isNew ? (settings.default_tax_rate || '0.05') : '0.05', placeholder: '0.05', style: { width: '110px' } });
+  const taxRateInput = taxRateSelect(isNew ? (settings.default_tax_rate || '0.05') : '0.05');
   const taxModeSelect = el('select', {},
     el('option', { value: 'net' }, '輸入未稅單價'),
     el('option', { value: 'gross' }, '輸入含稅單價'),
   );
-  const paidCheckbox = el('input', { type: 'checkbox' });
   const noteInput = el('input', { type: 'text', placeholder: '備註（選填）', style: { width: '100%' } });
   const errorBox = el('div', { class: 'field-error', style: { display: 'none' } });
 
@@ -546,7 +546,6 @@ export async function renderSaleForm(element, params) {
           customer_id: Number(customerSelect.value),
           date: dateInput.value,
           tax_rate: Number(taxRateInput.value || 0),
-          ...(isNew ? {} : { paid: paidCheckbox.checked ? 1 : 0 }),
           note: noteInput.value.trim(),
           items: itemsRows.map((it) => ({
             product_id: Number(it.product_id),
@@ -604,10 +603,6 @@ export async function renderSaleForm(element, params) {
         formGroup('日期', dateInput),
         formGroup('稅率', taxRateInput),
         formGroup('單價輸入模式', taxModeSelect),
-        ...(!isNew ? [el('div', { class: 'form-group' },
-          el('label', {}, '狀態'),
-          checkLabel(paidCheckbox, '已收款'),
-        )] : []),
       ),
       el('div', { style: { marginTop: '16px' } },
         formGroup('備註', noteInput, { width: '100%' }),
@@ -639,7 +634,7 @@ export async function renderSaleForm(element, params) {
     ),
   );
 
-  element.replaceChildren(formEl);
+  element.replaceChildren(formEl, ...(!isNew ? [paymentSection({ docType: 'sale', docId: params.id, kind: 'sale' })] : []));
 
   if (itemsRows.length === 0) addItemRow();
 
@@ -649,8 +644,7 @@ export async function renderSaleForm(element, params) {
       const h = sale.header || sale;
       customerSelect.value = h.customer_id;
       dateInput.value = h.date;
-      taxRateInput.value = h.tax_rate;
-      paidCheckbox.checked = h.paid === 1;
+      taxRateInput.value = Number(h.tax_rate) === 0 ? '0' : '0.05';
       noteInput.value = h.note || '';
       const docNoEl = document.getElementById('sale-doc-no');
       if (docNoEl) docNoEl.textContent = `單號：${h.doc_no || '—'}`;

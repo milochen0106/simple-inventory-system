@@ -332,7 +332,7 @@ test('M-T1: v6 migration converts amounts, aborts on set without units, resumes 
     fix.close();
 
     const db = openDb(file);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 9);
     const purchase = db.prepare('select * from purchases where id = 1').get();
     assert.equal(purchase.import_mode, 'overseas');
     assert.equal(purchase.subtotal_twd, 43500); // halfUp(10000 × 4.35)

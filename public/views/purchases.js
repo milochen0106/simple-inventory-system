@@ -10,6 +10,7 @@ import {
 } from '../../shared/domain.mjs';
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
+import { paymentBadge, paymentSection, taxRateSelect } from './_payments.js';
 
 /** 建立進貨列表 API 查詢字串（純函式）。 */
 export function buildPurchaseListQuery({
@@ -274,7 +275,7 @@ export async function renderPurchases(element, params) {
       el('td', { class: 'numeric' }, p.total_cost_twd == null ? '—' : twdMoney(p.total_cost_twd)),
       el('td', {},
         el('span', { class: 'badge badge-purchase', style: { marginRight: '6px' } }, '進貨'),
-        el('span', { class: p.paid ? 'badge badge-ok' : 'badge badge-warn' }, p.paid ? '已付款' : '未付款'),
+        paymentBadge(p, 'purchase'),
       ),
       el('td', {},
         el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/purchases/${p.id}`; } }, '詳情'),
@@ -366,10 +367,9 @@ export async function renderPurchaseForm(element, params) {
   );
   const paymentCustomInput = el('input', { type: 'text', value: '', placeholder: '例如：週結、貨到付款', style: { width: '150px', display: 'none', marginTop: '6px' } });
 
-  const taxRateInput = el('input', { type: 'text', value: isNew ? (settings.default_tax_rate || '0.05') : '0.05', placeholder: '0.05', style: { width: '110px' } });
+  const taxRateInput = taxRateSelect(isNew ? (settings.default_tax_rate || '0.05') : '0.05');
   const taxInCostCheckbox = el('input', { type: 'checkbox' });
   const taxInCostControl = el('div', { style: { display: 'inline-flex' } }, checkLabel(taxInCostCheckbox, '稅額計入成本'));
-  const paidCheckbox = el('input', { type: 'checkbox' });
   const customsDutyInput = el('input', { type: 'text', value: isNew ? '0' : '', placeholder: '0', style: { width: '130px' } });
   const freightInput = el('input', { type: 'text', value: isNew ? '0' : '', placeholder: '0', style: { width: '130px' } });
   // 原幣別備註（選填，不影響金額計算）：三欄全填或全空。
@@ -657,7 +657,6 @@ export async function renderPurchaseForm(element, params) {
           import_mode: importModeSelect.value,
           tax_rate: isOverseas ? 0 : Number(taxRateInput.value || 0),
           tax_in_cost: isOverseas ? 0 : (taxInCostCheckbox.checked ? 1 : 0),
-          paid: paidCheckbox.checked ? 1 : 0,
           customs_duty_twd: isOverseas && customsDutyInput.value !== ''
             ? parseAmountOrThrow(customsDutyInput.value, '關稅') : 0,
           freight_twd: freightInput.value === '' ? 0 : parseAmountOrThrow(freightInput.value, '運費'),
@@ -730,7 +729,6 @@ export async function renderPurchaseForm(element, params) {
       ),
       el('div', { style: { display: 'flex', gap: '24px', marginTop: '16px', flexWrap: 'wrap' } },
         taxInCostControl,
-        checkLabel(paidCheckbox, '已付款'),
       ),
       el('div', { style: { marginTop: '16px' } },
         formGroup('備註', noteInput, { width: '100%' }),
@@ -774,7 +772,7 @@ export async function renderPurchaseForm(element, params) {
     ),
   );
 
-  element.replaceChildren(formEl);
+  element.replaceChildren(formEl, ...(!isNew ? [paymentSection({ docType: 'purchase', docId: params.id, kind: 'purchase' })] : []));
 
   if (itemsRows.length === 0) addItemRow();
   applyImportMode();
@@ -786,9 +784,8 @@ export async function renderPurchaseForm(element, params) {
       supplierSelect.value = h.supplier_id;
       dateInput.value = h.date;
       importModeSelect.value = h.import_mode === 'local' ? 'local' : 'overseas';
-      taxRateInput.value = h.tax_rate;
+      taxRateInput.value = Number(h.tax_rate) === 0 ? '0' : '0.05';
       taxInCostCheckbox.checked = h.tax_in_cost === 1;
-      paidCheckbox.checked = h.paid === 1;
       customsDutyInput.value = centsToInput(h.customs_duty_twd);
       freightInput.value = centsToInput(h.freight_twd);
       sourceCurrencyInput.value = h.source_currency || '';

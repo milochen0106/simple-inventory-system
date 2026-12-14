@@ -8,7 +8,7 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter } from './src/http/router.mjs';
 import { createRoutes, sendJson, sendError } from './src/http/routes.mjs';
@@ -23,6 +23,8 @@ import * as salesRepo from './src/repo/sales.mjs';
 import * as statementsRepo from './src/repo/statements.mjs';
 import * as statsRepo from './src/repo/stats.mjs';
 import * as inventoryAdjustmentsRepo from './src/repo/inventory-adjustments.mjs';
+import * as paymentsRepo from './src/repo/payments.mjs';
+import { startAutoBackupScheduler } from './src/backup.mjs';
 import { detectSeedData } from './src/seed.mjs';
 
 // 檢查 node:sqlite 是否可用（需要 Node.js v22+）
@@ -61,6 +63,7 @@ function createRepo(db) {
     ...statementsRepo,
     ...statsRepo,
     ...inventoryAdjustmentsRepo,
+    ...paymentsRepo,
   };
 }
 
@@ -263,6 +266,7 @@ export async function startServer({
   dbFile = resolve(__dirname, 'data', 'inventory.db'),
   port = DEFAULT_PORT,
   openBrowser = true,
+  autoBackup = true,
 } = {}) {
   const db = openDb(dbFile);
 
@@ -287,6 +291,8 @@ export async function startServer({
     }
   }
 
+  // D14：自動備份排程（啟動檢查＋每小時檢查，滿 24 小時備份）。
+  const backupTimer = autoBackup ? startAutoBackupScheduler(db, { baseDir: dirname(resolve(dbFile)) }) : null;
   const app = createApp({ db });
   const server = createServer(app);
 
@@ -341,10 +347,10 @@ export async function startServer({
   return {
     server,
     port: actualPort,
-    close: () => new Promise((resolve) => server.close(() => {
+    close: () => new Promise((resolve) => { if (backupTimer) clearInterval(backupTimer); server.close(() => {
       try { db.close(); } catch { /* ignore */ }
       resolve();
-    })),
+    }); }),
   };
 }
 

@@ -4,7 +4,7 @@ import { openDb } from '../src/db.mjs';
 import { createProduct, updateProduct } from '../src/repo/products.mjs';
 import { createParty, updateParty } from '../src/repo/parties.mjs';
 import { createPurchase } from '../src/repo/purchases.mjs';
-import { createSale } from '../src/repo/sales.mjs';
+import { createSale, updateSale } from '../src/repo/sales.mjs';
 import {
   assertPeriodUnlocked,
   createStatement,
@@ -110,7 +110,7 @@ test('totals split into gross, paid and balance', () => {
     items: [{ product_id: productId, qty: 36, price_unit: 'pcs', unit_price_twd: 800 }],
   });
 
-  db.prepare('update sales set paid = 1, paid_at = ? where id = ?').run('2026-12-10T00:00:00Z', s2.id);
+  updateSale(db, s2.id, { paid: 1 });
 
   const { totals } = previewStatement(db, {
     type: 'customer', party_id: customerId, start: '2026-11-26', end: '2026-12-25',
@@ -189,68 +189,48 @@ test('createStatement then setStatementStatus paid marks all docs in range as pa
 test('voiding a paid statement unmarks only its own docs', () => {
   const { db, customerId, productId } = setup();
   twoLots(db, customerId, productId);
-
   createSale(db, {
     customer_id: customerId, date: '2026-12-01', tax_rate: 0,
     items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 1000 }],
   });
-  createSale(db, {
+  const s2 = createSale(db, {
     customer_id: customerId, date: '2026-12-15', tax_rate: 0,
     items: [{ product_id: productId, qty: 20, price_unit: 'pcs', unit_price_twd: 1000 }],
   });
-
   const stmtA = createStatement(db, {
     type: 'customer', party_id: customerId,
     period_start: '2026-11-26', period_end: '2026-12-10', label: 'A',
-  });
-  const stmtB = createStatement(db, {
-    type: 'customer', party_id: customerId,
-    period_start: '2026-11-26', period_end: '2026-12-25', label: 'B',
   });
   setStatementStatus(db, stmtA, 'issued');
   setStatementStatus(db, stmtA, 'paid'); // 涵蓋 12/01
-  setStatementStatus(db, stmtB, 'issued'); // 涵蓋 12/01 和 12/15，但非 paid
-
-  // 模擬 stmtB 之後也變 paid：直接把 12/15 標記。
-  db.prepare('update sales set paid = 1 where date = ?').run('2026-12-15');
-
-  // 作廢 stmtA：12/01 在 stmtA 期間內且 paid=1，但 stmtB 不是 paid → 退回 unpaid。
-  // 12/15 不在 stmtA 期間內 → 不動。
-  setStatementStatus(db, stmtA, 'draft');
-
-  const s1 = db.prepare('select paid from sales where date = ?').get('2026-12-01');
-  const s2 = db.prepare('select paid from sales where date = ?').get('2026-12-15');
+  updateSale(db, s2.id, { paid: 1 }); // 手動收款，不在 stmtA 期間
+  setStatementStatus(db, stmtA, 'void');
+  const s1 = db.prepare('select paid, paid_amount_twd from sales where date = ?').get('2026-12-01');
+  const s2row = db.prepare('select paid, paid_amount_twd from sales where date = ?').get('2026-12-15');
   assert.equal(s1.paid, 0);
-  assert.equal(s2.paid, 1);
+  assert.equal(s1.paid_amount_twd, 0);
+  assert.equal(s2row.paid, 1);
+  assert.equal(s2row.paid_amount_twd, 20000);
 });
 
-test('voiding leaves docs covered by another paid statement still paid', () => {
+test('voiding leaves manually paid docs still paid', () => {
   const { db, customerId, productId } = setup();
   twoLots(db, customerId, productId);
-
-  createSale(db, {
+  const sale = createSale(db, {
     customer_id: customerId, date: '2026-12-01', tax_rate: 0,
     items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 1000 }],
   });
-
-  const stmtA = createStatement(db, {
+  updateSale(db, sale.id, { paid: 1 }); // 手動全額收款
+  const stmt = createStatement(db, {
     type: 'customer', party_id: customerId,
     period_start: '2026-11-26', period_end: '2026-12-10', label: 'A',
   });
-  const stmtB = createStatement(db, {
-    type: 'customer', party_id: customerId,
-    period_start: '2026-11-26', period_end: '2026-12-25', label: 'B',
-  });
-  setStatementStatus(db, stmtA, 'issued');
-  setStatementStatus(db, stmtA, 'paid');
-  setStatementStatus(db, stmtB, 'issued');
-  setStatementStatus(db, stmtB, 'paid'); // 兩張都 paid，都涵蓋 12/01
-
-  // 作廢 stmtA：12/01 還被 stmtB（paid）涵蓋 → 保持 paid。
-  setStatementStatus(db, stmtA, 'draft');
-
-  const s1 = db.prepare('select paid from sales where date = ?').get('2026-12-01');
+  setStatementStatus(db, stmt, 'issued');
+  setStatementStatus(db, stmt, 'paid'); // 已付清，不再建立付款紀錄
+  setStatementStatus(db, stmt, 'void');
+  const s1 = db.prepare('select paid, paid_amount_twd from sales where date = ?').get('2026-12-01');
   assert.equal(s1.paid, 1);
+  assert.equal(s1.paid_amount_twd, 10000);
 });
 
 test('overlaps are reported when creating a second statement over the same range', () => {
@@ -358,9 +338,12 @@ test('issued statement preserves its full display snapshot until voided and reis
   assert.equal(stillIssued.header.party.name, '台中客戶');
   assert.equal(stillIssued.rows[0].label, 'UN 27*35*5（PU）');
 
-  setStatementStatus(db, statementId, 'draft');
-  assert.equal(getStatement(db, statementId).header.party.name, '改名客戶');
-  setStatementStatus(db, statementId, 'issued');
-  assert.equal(getStatement(db, statementId).header.party.name, '改名客戶');
-  assert.equal(getStatement(db, statementId).rows[0].label, '改名商品（PU）');
+  setStatementStatus(db, statementId, 'void');
+  const reissuedId = createStatement(db, {
+    type: 'customer', party_id: customerId,
+    period_start: '2026-12-01', period_end: '2026-12-25', label: '2026-12 月結',
+  });
+  setStatementStatus(db, reissuedId, 'issued');
+  assert.equal(getStatement(db, reissuedId).header.party.name, '改名客戶');
+  assert.equal(getStatement(db, reissuedId).rows[0].label, '改名商品（PU）');
 });

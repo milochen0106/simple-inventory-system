@@ -11,6 +11,7 @@ import {
   deletePurchase,
 } from '../src/repo/purchases.mjs';
 import { createStatement, setStatementStatus } from '../src/repo/statements.mjs';
+import { deletePayment, listPayments } from '../src/repo/payments.mjs';
 
 function setup() {
   const db = openDb();
@@ -281,8 +282,9 @@ test('edit non-cost fields allowed even when stock low', () => {
   assert.equal(product.stock_qty, 0);
   assert.equal(product.avg_cost_twd, 10000);
 
-  // Can toggle paid back.
-  updatePurchase(db, created.id, { paid: 0 });
+  // D10：有付款紀錄不能直接標記未付款，須刪除付款紀錄。
+  assert.throws(() => updatePurchase(db, created.id, { paid: 0 }), /付款紀錄/);
+  for (const pay of listPayments(db, 'purchase', created.id)) deletePayment(db, pay.id);
   const after = getPurchase(db, created.id);
   assert.equal(after.header.paid, 0);
   assert.equal(after.header.paid_at, null);

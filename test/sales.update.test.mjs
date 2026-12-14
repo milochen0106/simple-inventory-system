@@ -11,6 +11,7 @@ import {
   updateSale,
 } from '../src/repo/sales.mjs';
 import { createStatement, setStatementStatus } from '../src/repo/statements.mjs';
+import { deletePayment, listPayments } from '../src/repo/payments.mjs';
 
 function setup() {
   const db = openDb();
@@ -302,7 +303,8 @@ test('a header-only edit leaves stock and cost snapshots untouched', () => {
 
   assert.equal(after.header.paid, 1);
   assert.equal(typeof after.header.paid_at, 'string');
-  updateSale(db, created.id, { paid: 0 });
+  assert.throws(() => updateSale(db, created.id, { paid: 0 }), /付款紀錄/);
+  for (const pay of listPayments(db, 'sale', created.id)) deletePayment(db, pay.id);
   assert.equal(getSale(db, created.id).header.paid_at, null);
 
   const final = getSale(db, created.id);

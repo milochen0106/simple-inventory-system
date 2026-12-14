@@ -85,11 +85,10 @@ test('supplier ledger TWD gross matches exact arithmetic for random lines', () =
   const db = openDb();
   const productId = createProduct(db, { name: '隨機台幣品' });
   const random = makeRandom(20261207);
+  // D16 稅率白名單：進貨僅 0 / 0.05。
   const rates = [
     { rate: 0, thousandths: 0n },
     { rate: 0.05, thousandths: 50n },
-    { rate: 0.03, thousandths: 30n },
-    { rate: 0.075, thousandths: 75n },
   ];
   for (let i = 0; i < 200; i++) {
     const supplierId = createParty(db, 'supplier', { name: `隨機供應商${i}` });

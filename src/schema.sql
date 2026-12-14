@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS purchases (
   source_amount        TEXT,
   source_exchange_rate TEXT,
   paid             INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
+  paid_amount_twd  INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount_twd >= 0),  -- 已付金額快取（分，D10）
   paid_at          TEXT,
   note             TEXT,
   created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -123,6 +124,7 @@ CREATE TABLE IF NOT EXISTS sales (
   total_twd    INTEGER NOT NULL DEFAULT 0,  -- 含稅合計（台幣分）
   cost_twd     INTEGER NOT NULL DEFAULT 0,  -- 銷貨成本（台幣分），銷貨時 avg_cost 快照加總
   paid         INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
+  paid_amount_twd INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount_twd >= 0),  -- 已收金額快取（分，D10）
   paid_at      TEXT,
   note         TEXT,
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -154,7 +156,7 @@ CREATE TABLE IF NOT EXISTS statements (
   label        TEXT    NOT NULL,                                    -- 例：2026-12 月結
   doc_no       TEXT,                                                 -- STYYYYMM-C-NNN / STYYYYMM-S-NNN
   status       TEXT    NOT NULL DEFAULT 'draft'
-                       CHECK (status IN ('draft', 'issued', 'paid')),
+                       CHECK (status IN ('draft', 'issued', 'paid', 'void')),
   issued_at    TEXT,
   paid_at      TEXT,
   note         TEXT,
@@ -268,3 +270,19 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   PRIMARY KEY (key, endpoint, user_id)
 );
+
+-- D10（SCHEMA v9）：付款紀錄（部分付款）
+CREATE TABLE IF NOT EXISTS payments (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_type    TEXT    NOT NULL CHECK (doc_type IN ('purchase', 'sale')),
+  doc_id      INTEGER NOT NULL,
+  amount_twd  INTEGER NOT NULL CHECK (amount_twd > 0),
+  paid_date   TEXT    NOT NULL,
+  method      TEXT,
+  note        TEXT,
+  created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  created_by  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_payments_doc ON payments (doc_type, doc_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_statements_doc_no
+  ON statements (doc_no) WHERE doc_no IS NOT NULL;

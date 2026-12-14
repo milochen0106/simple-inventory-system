@@ -1,32 +1,33 @@
 // SQLite 備份、驗證還原與資料重設。
 import { DatabaseSync } from 'node:sqlite';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SCHEMA_VERSION, migrate, tx, writeAudit } from './db.mjs';
 import { AppError } from './errors.mjs';
 
 const TABLES_PARENT_FIRST = [
   'users', 'sessions', 'products', 'suppliers', 'customers', 'settings', 'doc_sequences',
-  'purchases', 'sales', 'purchase_items', 'sale_items', 'inventory_adjustments',
+  'purchases', 'sales', 'purchase_items', 'sale_items', 'payments', 'inventory_adjustments',
   'statements', 'audit_log',
 ];
 const TABLES_CHILD_FIRST = [...TABLES_PARENT_FIRST].reverse();
 const BASE_TABLES = ['products', 'suppliers', 'customers', 'purchases', 'purchase_items', 'sales', 'sale_items', 'statements', 'settings', 'doc_sequences', 'audit_log'];
 
-export function backupDb(db, dir) {
+export function backupDb(db, dir, { prefix = '進銷存-' } = {}) {
   mkdirSync(dir, { recursive: true });
   const now = new Date();
   const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
-  const file = join(dir, `進銷存-${ts}.db`);
+  const file = join(dir, `${prefix}${ts}.db`);
   db.prepare('VACUUM INTO ?').run(file);
   return file;
 }
 
-export function pruneBackups(dir, keep = 7) {
+export function pruneBackups(dir, keep = 7, { prefix = '進銷存-', excludeAuto = true } = {}) {
   if (!existsSync(dir)) return;
   const files = readdirSync(dir)
-    .filter((name) => name.startsWith('進銷存-') && name.endsWith('.db'))
+    .filter((name) => name.startsWith(prefix) && name.endsWith('.db')
+      && !(excludeAuto && prefix === '進銷存-' && name.startsWith('進銷存-auto-')))
     .map((name) => ({ path: join(dir, name), mtime: statSync(join(dir, name)).mtimeMs }))
     .sort((a, b) => b.mtime - a.mtime);
   for (const file of files.slice(keep)) {
@@ -116,4 +117,95 @@ export function resetDb(db, backupDir = 'backups') {
   });
   writeAudit(db, { action: 'reset', table: 'database', recordId: null, note: '已建立重設前備份並清空營運資料。' });
   return { backupPath };
+}
+
+// ───────────────────────── D14 自動備份 ─────────────────────────
+
+export function getBackupSettings(db) {
+  const rows = Object.fromEntries(db.prepare('select key, value from settings').all().map((r) => [r.key, r.value]));
+  return {
+    auto_backup_enabled: rows.auto_backup_enabled !== '0',
+    backup_dir: rows.backup_dir || 'backups',
+    backup_secondary_dir: rows.backup_secondary_dir || '',
+    backup_keep: Math.max(1, Number(rows.backup_keep) || 30),
+    last_auto_backup_at: rows.last_auto_backup_at || null,
+    last_auto_backup_status: rows.last_auto_backup_status || null,
+    last_auto_backup_error: rows.last_auto_backup_error || null,
+  };
+}
+
+function setSetting(db, key, value) {
+  db.prepare('insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value')
+    .run(key, String(value));
+}
+
+export function verifyBackupFile(file) {
+  const check = new DatabaseSync(file, { readOnly: true });
+  try {
+    const rows = check.prepare('PRAGMA integrity_check').all();
+    return rows.length === 1 && rows[0].integrity_check === 'ok';
+  } finally { check.close(); }
+}
+
+/**
+ * 執行一次自動備份：主目錄備份＋完整性驗證＋次要目錄複製＋保留政策。
+ * 回傳 { path, secondaryPath, error }；失敗記錄於 settings 供設定頁警示，不丟錯（排程用）。
+ */
+export function runAutoBackup(db, { now = new Date(), baseDir = process.cwd() } = {}) {
+  const cfg = getBackupSettings(db);
+  const resolveDir = (d) => (isAbsolute(d) ? d : resolve(baseDir, d));
+  cfg.backup_dir = resolveDir(cfg.backup_dir);
+  if (cfg.backup_secondary_dir) cfg.backup_secondary_dir = resolveDir(cfg.backup_secondary_dir);
+  try {
+    const path = backupDb(db, cfg.backup_dir, { prefix: '進銷存-auto-' });
+    if (!verifyBackupFile(path)) throw new Error('自動備份檔完整性檢查失敗');
+    let secondaryPath = null;
+    let secondaryError = null;
+    if (cfg.backup_secondary_dir) {
+      try {
+        mkdirSync(cfg.backup_secondary_dir, { recursive: true });
+        secondaryPath = join(cfg.backup_secondary_dir, path.split(/[\\/]/).pop());
+        copyFileSync(path, secondaryPath);
+        if (!verifyBackupFile(secondaryPath)) throw new Error('次要目錄備份完整性檢查失敗');
+        pruneBackups(cfg.backup_secondary_dir, cfg.backup_keep, { prefix: '進銷存-auto-', excludeAuto: false });
+      } catch (err) { secondaryError = err.message; }
+    }
+    pruneBackups(cfg.backup_dir, cfg.backup_keep, { prefix: '進銷存-auto-', excludeAuto: false });
+    setSetting(db, 'last_auto_backup_at', now.toISOString());
+    setSetting(db, 'last_auto_backup_status', secondaryError ? 'partial' : 'ok');
+    setSetting(db, 'last_auto_backup_error', secondaryError ?? '');
+    return { path, secondaryPath, error: secondaryError };
+  } catch (err) {
+    try {
+      setSetting(db, 'last_auto_backup_at', now.toISOString());
+      setSetting(db, 'last_auto_backup_status', 'error');
+      setSetting(db, 'last_auto_backup_error', err.message);
+    } catch { /* settings 寫入失敗不掩蓋原錯誤 */ }
+    return { path: null, secondaryPath: null, error: err.message };
+  }
+}
+
+/** 距上次自動備份是否已滿 24 小時（或從未備份）。 */
+export function autoBackupDue(db, now = new Date()) {
+  const cfg = getBackupSettings(db);
+  if (!cfg.auto_backup_enabled) return false;
+  if (!cfg.last_auto_backup_at) return true;
+  return now.getTime() - Date.parse(cfg.last_auto_backup_at) >= 24 * 60 * 60 * 1000;
+}
+
+/** 啟動排程：立即檢查一次，之後每小時檢查；回傳 timer（unref，不擋程序結束）。 */
+export function startAutoBackupScheduler(db, { intervalMs = 60 * 60 * 1000, log = console, baseDir = process.cwd() } = {}) {
+  const tick = () => {
+    try {
+      if (autoBackupDue(db)) {
+        const result = runAutoBackup(db, { baseDir });
+        if (result.error) log.warn(`[自動備份] ${result.error}`);
+        else log.log(`[自動備份] 完成：${result.path}`);
+      }
+    } catch (err) { log.warn(`[自動備份] 失敗：${err.message}`); }
+  };
+  tick();
+  const timer = setInterval(tick, intervalMs);
+  timer.unref?.();
+  return timer;
 }

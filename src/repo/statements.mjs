@@ -11,9 +11,10 @@ import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
 import { apportion, periodFor } from '../../shared/domain.mjs';
 import { getParty } from './parties.mjs';
+import { addPayment, syncDocPayment } from './payments.mjs';
 
 const DOC_TYPES = new Set(['customer', 'supplier']);
-const DOC_STATUSES = new Set(['draft', 'issued', 'paid']);
+const DOC_STATUSES = new Set(['draft', 'issued', 'paid', 'void']);
 
 function optionalText(value) {
   if (value == null || value === '') return null;
@@ -65,7 +66,7 @@ export function assertPeriodUnlocked(db, type, partyId, date) {
   const row = db.prepare(`
     select id, doc_no, label, period_start, period_end
       from statements
-     where type = ? and party_id = ? and status != 'draft'
+     where type = ? and party_id = ? and status in ('issued', 'paid')
        and period_start <= ? and period_end >= ?
      order by period_start, id
      limit 1
@@ -93,7 +94,7 @@ export function findLockingStatement(db, date) {
   return db.prepare(`
     select id, doc_no, type, party_id, status, period_start, period_end
       from statements
-     where status != 'draft' and period_start <= ? and period_end >= ?
+     where status in ('issued', 'paid') and period_start <= ? and period_end >= ?
      order by period_start, id
      limit 1
   `).get(date, date) ?? null;
@@ -126,16 +127,21 @@ export function assertAdjustmentPeriodUnlocked(db, date) {
   }
 }
 
-/** 單號 STYYYYMM-C-NNN / STYYYYMM-S-NNN，依 period_end 的年月與該類型該月已有筆數遞增。 */
+/**
+ * 單號 STYYYYMM-C-NNN / STYYYYMM-S-NNN：取該類型該月既有最大序號 +1
+ * （刪除/作廢後不重用，避免撞唯一索引）。
+ */
 function docNumber(db, type, periodEnd) {
-  const ym = String(periodEnd).slice(0, 7); // YYYY-MM
+  const ym = String(periodEnd).slice(0, 7);
   const code = type === 'customer' ? 'C' : 'S';
-  const row = db.prepare(
-    `select count(*) as cnt from statements
-      where type = ? and substr(period_end, 1, 7) = ?`,
-  ).get(type, ym);
-  const nn = Number(row.cnt) + 1;
-  return `ST${ym.replace('-', '')}-${code}-${String(nn).padStart(3, '0')}`;
+  const prefix = `ST${ym.replace('-', '')}-${code}-`;
+  const rows = db.prepare('select doc_no from statements where doc_no like ?').all(`${prefix}%`);
+  let max = 0;
+  for (const row of rows) {
+    const n = Number(String(row.doc_no).slice(prefix.length));
+    if (Number.isInteger(n) && n > max) max = n;
+  }
+  return `${prefix}${String(max + 1).padStart(3, '0')}`;
 }
 
 /**
@@ -171,7 +177,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
              p.name as product_name, p.spec as product_spec, p.material as product_material,
              si.qty, si.price_unit, si.unit_price_twd as unit_price,
              si.amount_twd as net,
-             s.subtotal_twd, s.tax_twd, s.total_twd as gross, s.paid
+             s.subtotal_twd, s.tax_twd, s.total_twd as gross, s.paid, s.paid_amount_twd
         from sale_items si
         join sales s on s.id = si.sale_id
         join products p on p.id = si.product_id
@@ -185,7 +191,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
              pi.qty, pi.price_unit, pi.unit_price_twd as unit_price,
              pi.amount_twd as net,
              pch.subtotal_twd, pch.tax_twd, pch.total_twd as gross,
-             pch.paid
+             pch.paid, pch.paid_amount_twd
         from purchase_items pi
         join purchases pch on pch.id = pi.purchase_id
         join products pr on pr.id = pi.product_id
@@ -203,6 +209,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
         doc_no: row.doc_no,
         date: row.date,
         paid: row.paid === 1,
+        paid_amount: Number(row.paid_amount_twd ?? 0),
         lines: [],
         subtotal: Number(row.subtotal_twd),
         tax: Number(row.tax_twd),
@@ -276,7 +283,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
     totNet += doc.subtotal;
     totTax += doc.tax;
     totGross += doc.gross;
-    if (doc.paid) totPaid += doc.gross;
+    totPaid += doc.paid_amount;
   }
 
   const totals = {
@@ -292,7 +299,7 @@ export function previewStatement(db, { type, party_id, start, end }) {
   const overlaps = db.prepare(`
     select id, doc_no, label, period_start, period_end
       from statements
-     where type = ? and party_id = ? and status != 'draft'
+     where type = ? and party_id = ? and status in ('issued', 'paid')
        and period_start <= ? and period_end >= ?
      order by period_start, id
   `).all(type, party_id, endDate, startDate);
@@ -328,6 +335,17 @@ export function createStatement(db, { type, party_id, period_start, period_end, 
   getParty(db, type, party_id); // NOT_FOUND if missing
 
   return tx(db, () => {
+    const conflicts = db.prepare(`
+      select id, doc_no, period_start, period_end, status from statements
+       where type = ? and party_id = ? and status != 'void'
+         and period_start <= ? and period_end >= ?
+       order by period_start, id`).all(type, party_id, endDate, startDate);
+    if (conflicts.length) {
+      throw new AppError(
+        `對帳期間與既有對帳單重疊：${conflicts.map((c) => `${c.doc_no}（${c.period_start}～${c.period_end}）`).join('、')}，請先作廢衝突對帳單。`,
+        'CONFLICT', { conflicts },
+      );
+    }
     const docNo = docNumber(db, type, endDate);
     const finalLabel = label || periodFor(endDate).label;
     const at = nowIso();
@@ -342,111 +360,83 @@ export function createStatement(db, { type, party_id, period_start, period_end, 
 }
 
 /**
- * 變更帳單狀態：draft→issued、issued→paid、任意→draft（作廢）。
- * → paid 時把期間內所有單據標記為已付款；作廢時只把未被其他已付款帳單涵蓋的單據退回未付款。
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {number} id
- * @param {'draft'|'issued'|'paid'} status
+ * 變更帳單狀態（D11）：draft→issued、issued→paid、draft/issued/paid→void；void 為終態。
+ * → paid 時對期間內未付清單據建立付款紀錄（D10-5，note 標記對帳單號）；
+ * → void 時刪除本對帳單自動建立的付款紀錄，手動付款保留。
  */
 export function setStatementStatus(db, id, status) {
   if (!DOC_STATUSES.has(status)) {
     throw new AppError(`帳單狀態「${status}」不正確。`, 'BAD_REQUEST', { status });
   }
-
   return tx(db, () => {
     const stmt = db.prepare('select * from statements where id = ?').get(id);
-    if (!stmt) {
-      throw new AppError(`找不到帳單（id：${id}）`, 'NOT_FOUND', { id });
-    }
-
+    if (!stmt) throw new AppError(`找不到帳單（id：${id}）`, 'NOT_FOUND', { id });
     const from = stmt.status;
-    if (from === status) return; // 冪等
+    if (from === status) return;
     const before = getStatement(db, id);
-
     const allowed =
       (from === 'draft' && status === 'issued')
       || (from === 'issued' && status === 'paid')
-      || status === 'draft';
-
+      || (status === 'void' && from !== 'void');
     if (!allowed) {
       throw new AppError(
         `帳單 ${stmt.doc_no} 不能從 ${from} 變更為 ${status}。`,
-        'BAD_REQUEST',
-        { from, to: status, doc_no: stmt.doc_no },
+        'BAD_REQUEST', { from, to: status, doc_no: stmt.doc_no },
       );
     }
-
     const now = nowIso();
     const updates = { status, updated_at: now };
     if (status === 'issued') {
       updates.issued_at = now;
       const snapshot = previewStatement(db, {
-        type: stmt.type,
-        party_id: stmt.party_id,
-        start: stmt.period_start,
-        end: stmt.period_end,
+        type: stmt.type, party_id: stmt.party_id,
+        start: stmt.period_start, end: stmt.period_end,
       });
       updates.snapshot_json = JSON.stringify({
-        header: snapshot.header,
-        rows: snapshot.rows,
-        totals: snapshot.totals,
+        header: snapshot.header, rows: snapshot.rows, totals: snapshot.totals,
       });
     }
     if (status === 'paid') updates.paid_at = now;
-    if (status === 'draft') {
-      updates.issued_at = null;
-      updates.paid_at = null;
-      updates.snapshot_json = null;
-    }
-
     const setClause = Object.keys(updates).map((k) => `${k} = ?`).join(', ');
-    const params = Object.values(updates);
-    db.prepare(`update statements set ${setClause} where id = ?`).run(...params, id);
+    db.prepare(`update statements set ${setClause} where id = ?`).run(...Object.values(updates), id);
 
+    const docType = stmt.type === 'customer' ? 'sale' : 'purchase';
+    const table = stmt.type === 'customer' ? 'sales' : 'purchases';
+    const partyCol = stmt.type === 'customer' ? 'customer_id' : 'supplier_id';
     if (status === 'paid') {
-      if (stmt.type === 'customer') {
-        db.prepare(`
-          update sales set paid = 1, paid_at = ?
-            where customer_id = ? and date >= ? and date <= ? and paid = 0
-        `).run(now, stmt.party_id, stmt.period_start, stmt.period_end);
-      } else {
-        db.prepare(`
-          update purchases set paid = 1, paid_at = ?
-            where supplier_id = ? and date >= ? and date <= ? and paid = 0
-        `).run(now, stmt.party_id, stmt.period_start, stmt.period_end);
+      const docs = db.prepare(
+        `select id, date, total_twd, paid_amount_twd from ${table}
+          where ${partyCol} = ? and date >= ? and date <= ? and total_twd - paid_amount_twd > 0`,
+      ).all(stmt.party_id, stmt.period_start, stmt.period_end);
+      const today = now.slice(0, 10);
+      for (const doc of docs) {
+        addPayment(db, docType, doc.id, {
+          amount_twd: Number(doc.total_twd) - Number(doc.paid_amount_twd),
+          paid_date: today >= doc.date ? today : doc.date,
+          method: '對帳單結清',
+          note: `對帳單結清 ${stmt.doc_no}`,
+        });
       }
     }
-
-    if (status === 'draft') {
-      // 只把「沒有被其他已付款帳單涵蓋」的已付款單據退回未付款。
-      if (stmt.type === 'customer') {
-        db.prepare(`
-          update sales set paid = 0, paid_at = null
-            where customer_id = ? and date >= ? and date <= ? and paid = 1
-              and not exists (
-                select 1 from statements s2
-                where s2.type = ? and s2.party_id = ? and s2.id != ?
-                  and s2.status = 'paid'
-                  and s2.period_start <= sales.date and s2.period_end >= sales.date
-              )
-        `).run(stmt.party_id, stmt.period_start, stmt.period_end, stmt.type, stmt.party_id, stmt.id);
-      } else {
-        db.prepare(`
-          update purchases set paid = 0, paid_at = null
-            where supplier_id = ? and date >= ? and date <= ? and paid = 1
-              and not exists (
-                select 1 from statements s2
-                where s2.type = ? and s2.party_id = ? and s2.id != ?
-                  and s2.status = 'paid'
-                  and s2.period_start <= purchases.date and s2.period_end >= purchases.date
-              )
-        `).run(stmt.party_id, stmt.period_start, stmt.period_end, stmt.type, stmt.party_id, stmt.id);
-      }
+    if (status === 'void') {
+      removeStatementPayments(db, stmt);
     }
-
     writeAudit(db, { action: 'update', table: 'statements', recordId: id, before, after: getStatement(db, id) });
   });
+}
+
+/** 刪除某對帳單自動建立的付款紀錄並同步單頭快取。 */
+function removeStatementPayments(db, stmt) {
+  const rows = db.prepare(
+    "select id, doc_type, doc_id from payments where note = ?",
+  ).all(`對帳單結清 ${stmt.doc_no}`);
+  const affected = new Map();
+  for (const row of rows) {
+    db.prepare('delete from payments where id = ?').run(row.id);
+    affected.set(`${row.doc_type}:${row.doc_id}`, row);
+    writeAudit(db, { action: 'delete', table: 'payments', recordId: row.id, before: row, after: null, note: `對帳單 ${stmt.doc_no} 作廢撤銷` });
+  }
+  for (const row of affected.values()) syncDocPayment(db, row.doc_type, row.doc_id);
 }
 
 /** 列出帳單，type 空字串表示全部。 */
@@ -496,42 +486,14 @@ export function getStatement(db, id) {
   };
 }
 
-/** 刪除帳單：作廢副作用同 setStatementStatus('draft')，再刪除單頭。 */
+/** 刪除帳單：先撤銷其自動付款紀錄（同作廢），再刪除單頭。 */
 export function deleteStatement(db, id) {
   return tx(db, () => {
     const stmt = db.prepare('select * from statements where id = ?').get(id);
-    if (!stmt) {
-      throw new AppError(`找不到帳單（id：${id}）`, 'NOT_FOUND', { id });
-    }
+    if (!stmt) throw new AppError(`找不到帳單（id：${id}）`, 'NOT_FOUND', { id });
     const before = getStatement(db, id);
-
-    const now = nowIso();
-    if (stmt.type === 'customer') {
-      db.prepare(`
-        update sales set paid = 0, paid_at = null
-          where customer_id = ? and date >= ? and date <= ? and paid = 1
-            and not exists (
-              select 1 from statements s2
-              where s2.type = ? and s2.party_id = ? and s2.id != ?
-                and s2.status = 'paid'
-                and s2.period_start <= sales.date and s2.period_end >= sales.date
-            )
-      `).run(stmt.party_id, stmt.period_start, stmt.period_end, stmt.type, stmt.party_id, stmt.id);
-    } else {
-      db.prepare(`
-        update purchases set paid = 0, paid_at = null
-          where supplier_id = ? and date >= ? and date <= ? and paid = 1
-            and not exists (
-              select 1 from statements s2
-              where s2.type = ? and s2.party_id = ? and s2.id != ?
-                and s2.status = 'paid'
-                and s2.period_start <= purchases.date and s2.period_end >= purchases.date
-            )
-      `).run(stmt.party_id, stmt.period_start, stmt.period_end, stmt.type, stmt.party_id, stmt.id);
-    }
-
+    removeStatementPayments(db, stmt);
     writeAudit(db, { action: 'delete', table: 'statements', recordId: id, before, after: null });
-
     db.prepare('delete from statements where id = ?').run(id);
   });
 }
