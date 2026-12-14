@@ -49,9 +49,9 @@ test('INT-1: fresh deploy — empty start, real product with SKU, purchase, sale
     assert.equal(dupSku.status, 409);
 
     const purchaseRes = await post('/api/purchases', {
-      supplier_id: supplierId, date: '2026-12-03', exchange_rate: 4.35, tax_rate: 0,
+      supplier_id: supplierId, date: '2026-12-03', import_mode: 'overseas', source_currency: 'CNY', source_amount: '8000.00', source_exchange_rate: '4.35', tax_rate: 0,
       tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-      items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_cny: 8000 }],
+      items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_twd: 34800 }],
     });
     assert.equal(purchaseRes.status, 200);
     const saleRes = await post('/api/sales', {
@@ -92,9 +92,9 @@ test('INT-2: after INT-1 — adjustment in the issued period and duplicate produ
     const customerId = (await (await post('/api/customers', { name: '真實客戶' })).json()).data.id;
     const productId = (await (await post('/api/products', { name: 'UN', spec: '27*35*5', material: 'PU', sku: 'UN-27355' })).json()).data.id;
     await post('/api/purchases', {
-      supplier_id: supplierId, date: '2026-12-03', exchange_rate: 4.35, tax_rate: 0,
+      supplier_id: supplierId, date: '2026-12-03', import_mode: 'overseas', source_currency: 'CNY', source_amount: '8000.00', source_exchange_rate: '4.35', tax_rate: 0,
       tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-      items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_cny: 8000 }],
+      items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_twd: 34800 }],
     });
     await post('/api/sales', {
       customer_id: customerId, date: '2026-12-05', tax_rate: 0,
@@ -140,9 +140,9 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   const realProduct = createProduct(legacy, { name: 'UN', spec: '27*35*5', material: 'PU', sku: 'UN-27355' });
   const realSupplier = createParty(legacy, 'supplier', { name: '真實供應商' });
   createPurchase(legacy, {
-    supplier_id: realSupplier, date: '2026-12-03', exchange_rate: 1, tax_rate: 0,
+    supplier_id: realSupplier, date: '2026-12-03', tax_rate: 0,
     tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: realProduct, qty: 50, price_unit: 'pcs', unit_price_cny: 8000 }],
+    items: [{ product_id: realProduct, qty: 50, price_unit: 'pcs', unit_price_twd: 8000 }],
   });
   legacy.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   const dupId = legacy.prepare(`
@@ -164,7 +164,7 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   let db;
   try {
     db = openDb(dbFile);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
     assert.ok(existsSync(join(backupDir, '')) || existsSync(backupDir), '遷移前應自動備份');
     // 示範警示出現
     const detected = detectSeedData(db);
@@ -217,9 +217,9 @@ test('INT-4: backup/restore drill — restore the INT-3 result elsewhere, re-run
   const supplierId = createParty(source, 'supplier', { name: '真實供應商' });
   const customerId = createParty(source, 'customer', { name: '真實客戶' });
   createPurchase(source, {
-    supplier_id: supplierId, date: '2026-12-03', exchange_rate: 4.35, tax_rate: 0,
+    supplier_id: supplierId, date: '2026-12-03', import_mode: 'overseas', source_currency: 'CNY', source_amount: '8000.00', source_exchange_rate: '4.35', tax_rate: 0,
     tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_cny: 8000 }],
+    items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_twd: 34800 }],
   });
   createSale(source, {
     customer_id: customerId, date: '2026-12-05', tax_rate: 0,
@@ -238,7 +238,7 @@ test('INT-4: backup/restore drill — restore the INT-3 result elsewhere, re-run
   const target = openDb(targetFile);
   const result = restoreDb(target, backupPath, backupDir);
   assert.ok(existsSync(result.backupPath), '還原前應自動備份目標庫');
-  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 6);
+  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 7);
   assert.equal(getProduct(target, productId).stock_qty, 80);
   assert.equal(getProduct(target, productId).sku, 'UN-27355');
   assert.equal(target.prepare('select count(*) c from sales').get().c, 1);

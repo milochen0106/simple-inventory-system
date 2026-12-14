@@ -1,18 +1,19 @@
 // 進貨單：建立、查詢、成本分攤與移動平均入庫。
 //
 // 核心規則：一筆進貨明細更新商品 stock_qty / avg_cost_twd（加權移動平均）。
-//   subtotal_cny = Σ amount_cny
-//   tax_cny      = taxOf(subtotal_cny, tax_rate)            （BigInt 有理數）
-//   total_cny    = subtotal_cny + tax_cny
-//   overhead     = 關稅 + 運費 + (tax_in_cost ? mulHalfUp(tax_cny, 匯率) : 0)
-//   share        = apportion(各列 amount_cny 權重, overhead)
-//   landed_unit_cost_twd = divHalfUp(mulHalfUp(amount_cny, 匯率) + share, qty)
+//   subtotal_twd = Σ amount_twd
+//   tax_twd      = taxOf(subtotal_twd, tax_rate)            （BigInt 有理數）
+//   total_twd    = subtotal_twd + tax_twd
+//   overhead     = 關稅 + 運費 + (tax_in_cost ? tax_twd : 0)
+//   share        = apportion(各列 amount_twd 權重, overhead)
+//   landed_unit_cost_twd = divHalfUp(amount_twd + share, qty)
 //
-// 匯率永遠跟著該筆進貨走，之後匯率變動不會回寫歷史成本。
+// 全台幣計價（Sprint 3）：金額整數分；原幣別僅備註欄記錄，不參與計算。
+// 海外模式（import_mode='overseas'）後端強制 tax_rate=0、tax_in_cost=0（D4）。
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
-  apportion, decimalPlaces, divHalfUp, lineAmount, mulHalfUp, taxOf,
+  apportion, decimalPlaces, divHalfUp, lineAmount, taxOf,
 } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
@@ -80,14 +81,14 @@ function normalizeUnitPrice(value, index) {
     throw new AppError(
       `第 ${index + 1} 列單價不可為負`,
       'BAD_REQUEST',
-      { index: index + 1, unit_price_cny: value },
+      { index: index + 1, unit_price_twd: value },
     );
   }
   if (!Number.isInteger(value)) {
     throw new AppError(
       `第 ${index + 1} 列單價必須是整數（分）`,
       'BAD_REQUEST',
-      { index: index + 1, unit_price_cny: value },
+      { index: index + 1, unit_price_twd: value },
     );
   }
   return value;
@@ -97,7 +98,7 @@ function normalizePriceUnit(value, index) {
   const unit = value ?? 'pcs';
   if (!PRICE_UNITS.has(unit)) {
     throw new AppError(
-      `第 ${index + 1} 列計價單位「${unit}」不正確，必須是 pcs（每個）或 100pcs（每百個）`,
+      `第 ${index + 1} 列計價單位「${unit}」不正確，必須是 pcs（每個）、set（每組）或 100pcs（每百個）`,
       'BAD_REQUEST',
       { index: index + 1, price_unit: unit },
     );
@@ -106,8 +107,8 @@ function normalizePriceUnit(value, index) {
 }
 
 /**
- * 驗證並正規化明細，同時算出每列 amount_cny。
- * 驗證順序：qty → unit_price_cny → price_unit → product_id 存在。
+ * 驗證並正規化明細，同時算出每列 amount_twd。
+ * 驗證順序：qty → unit_price_twd → price_unit → product_id 存在。
  */
 function normalizeItems(db, items) {
   if (!Array.isArray(items) || items.length === 0) {
@@ -117,26 +118,87 @@ function normalizeItems(db, items) {
   return items.map((raw, index) => {
     const item = raw ?? {};
     const qty = normalizeQty(item.qty, index);
-    const unitPrice = normalizeUnitPrice(item.unit_price_cny, index);
+    const unitPrice = normalizeUnitPrice(item.unit_price_twd, index);
     const priceUnit = normalizePriceUnit(item.price_unit, index);
     const product = getProduct(db, item.product_id);
+    // D3：set 計價以商品主檔 units_per_set 換算並快照至明細。
+    let unitsPerSet = null;
+    if (priceUnit === 'set') {
+      unitsPerSet = product.units_per_set ?? null;
+      if (!Number.isInteger(unitsPerSet) || unitsPerSet <= 0) {
+        throw new AppError(
+          `第 ${index + 1} 列商品「${product.name}」以「組」計價，但主檔未定義每組內含數量，請先於商品主檔補填 units_per_set`,
+          'BAD_REQUEST',
+          { index: index + 1, product_id: product.id, units_per_set: unitsPerSet },
+        );
+      }
+    }
 
     return {
       product_id: product.id,
       qty,
       price_unit: priceUnit,
-      unit_price_cny: unitPrice,
-      amount_cny: lineAmount(qty, unitPrice, priceUnit),
+      units_per_set: unitsPerSet,
+      unit_price_twd: unitPrice,
+      amount_twd: lineAmount(qty, unitPrice, priceUnit, unitsPerSet),
       note: optionalText(item.note),
     };
   });
 }
 
-function normalizeExchangeRate(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    throw new AppError('匯率必須大於 0', 'BAD_REQUEST', { exchange_rate: value });
+function normalizeImportMode(value) {
+  const mode = value ?? 'overseas';
+  if (mode !== 'overseas' && mode !== 'local') {
+    throw new AppError(
+      '「進貨模式」必須是 overseas（海外進口）或 local（本土進貨）',
+      'BAD_REQUEST',
+      { import_mode: value },
+    );
   }
-  return value;
+  return mode;
+}
+
+const DECIMAL_TEXT = /^\d+(\.\d+)?$/;
+
+/**
+ * 原幣別備註三欄（C-3）：全填或全空、不參與計算，十進位字串儲存。
+ * 回傳 { source_currency, source_amount, source_exchange_rate }（皆字串或皆 null）。
+ */
+function normalizeSourceMemo(data) {
+  const raw = [data.source_currency, data.source_amount, data.source_exchange_rate]
+    .map((v) => (v == null || String(v).trim() === '' ? null : String(v).trim()));
+  const filled = raw.filter((v) => v !== null).length;
+  if (filled === 0) {
+    return { source_currency: null, source_amount: null, source_exchange_rate: null };
+  }
+  if (filled !== 3) {
+    throw new AppError(
+      '原幣別備註（幣別、原幣金額、匯率）須全部填寫或全部留空',
+      'BAD_REQUEST',
+      { source_currency: raw[0], source_amount: raw[1], source_exchange_rate: raw[2] },
+    );
+  }
+  const [currency, amount, rate] = raw;
+  if (!/^[A-Za-z]{3}$/.test(currency)) {
+    throw new AppError('原幣別須為 3 碼字母（例：CNY、USD）', 'BAD_REQUEST', { source_currency: currency });
+  }
+  if (!DECIMAL_TEXT.test(amount)) {
+    throw new AppError('原幣金額須為非負十進位數字', 'BAD_REQUEST', { source_amount: amount });
+  }
+  if (!DECIMAL_TEXT.test(rate) || Number(rate) <= 0) {
+    throw new AppError('原幣匯率須為大於 0 的十進位數字', 'BAD_REQUEST', { source_exchange_rate: rate });
+  }
+  return {
+    source_currency: currency.toUpperCase(),
+    source_amount: amount,
+    source_exchange_rate: rate,
+  };
+}
+
+/** D4：海外模式強制 tax_rate=0、tax_in_cost=0；本土照常。 */
+function applyImportModeRules(importMode, taxRate, taxInCost) {
+  if (importMode === 'overseas') return { taxRate: 0, taxInCost: 0 };
+  return { taxRate, taxInCost };
 }
 
 function normalizeTaxRate(value) {
@@ -179,60 +241,49 @@ function normalizeFee(value, label, field) {
   return cents;
 }
 
-/** 由明細與單頭條件算出所有金額，回傳含每列分攤額 shares。 */
+/** 由明細與單頭條件算出所有金額（全台幣分），回傳含每列分攤額 shares。 */
 function computeTotals(items, {
-  exchange_rate: exchangeRate,
   tax_rate: taxRate,
   tax_in_cost: taxInCost,
   customs_duty_twd: customsDuty,
   freight_twd: freight,
 }) {
-  const subtotalCny = items.reduce((sum, item) => sum + item.amount_cny, 0);
-  const taxCny = taxOf(subtotalCny, taxRate);
-  const totalCny = subtotalCny + taxCny;
-
-  const taxTwd = taxInCost ? mulHalfUp(taxCny, exchangeRate) : 0;
-  const overheadTwd = customsDuty + freight + taxTwd;
+  const subtotalTwd = items.reduce((sum, item) => sum + item.amount_twd, 0);
+  const taxTwd = taxOf(subtotalTwd, taxRate);
+  const totalTwd = subtotalTwd + taxTwd;
+  const overheadTwd = customsDuty + freight + (taxInCost ? taxTwd : 0);
   const shares = apportion(
-    items.map((item) => ({ amountCny: item.amount_cny })),
+    items.map((item) => ({ amountTwd: item.amount_twd })),
     overheadTwd,
   );
-
-  // 總成本以「逐列貨款先四捨五入再加總」計算，與單行成本的組成來源一致。
-  const goodsTwd = items.reduce(
-    (sum, item) => sum + mulHalfUp(item.amount_cny, exchangeRate),
-    0,
-  );
-  const totalCostTwd = goodsTwd + overheadTwd;
-
+  const totalCostTwd = subtotalTwd + overheadTwd;
   return {
-    subtotal_cny: subtotalCny,
-    tax_cny: taxCny,
-    total_cny: totalCny,
+    subtotal_twd: subtotalTwd,
+    tax_twd: taxTwd,
+    total_twd: totalTwd,
     total_cost_twd: totalCostTwd,
     shares,
   };
 }
 
 /** 逐列寫入 purchase_items；商品庫存/成本由 rebuildInventory 統一重算。 */
-function insertItemsAndApplyStock(db, purchaseId, items, shares, exchangeRate) {
+function insertItemsAndApplyStock(db, purchaseId, items, shares) {
   const insertItem = db.prepare(
     `insert into purchase_items
-       (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd, note)
-     values (?, ?, ?, ?, ?, ?, ?, ?)`,
+       (purchase_id, product_id, qty, price_unit, units_per_set, unit_price_twd, amount_twd, landed_unit_cost_twd, note)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   items.forEach((item, index) => {
-    const landedUnitCost = divHalfUp(
-      mulHalfUp(item.amount_cny, exchangeRate) + shares[index], item.qty,
-    );
+    const landedUnitCost = divHalfUp(item.amount_twd + shares[index], item.qty);
 
     insertItem.run(
       purchaseId,
       item.product_id,
       item.qty,
       item.price_unit,
-      item.unit_price_cny,
-      item.amount_cny,
+      item.units_per_set ?? null,
+      item.unit_price_twd,
+      item.amount_twd,
       landedUnitCost,
       item.note,
     );
@@ -251,11 +302,14 @@ export function createPurchase(db, payload = {}) {
   const data = payload ?? {};
 
   return tx(db, () => {
-    // 驗證順序（brief）：items 非空 → 每列 → 匯率 → 日期。
     const items = normalizeItems(db, data.items);
-    const exchangeRate = normalizeExchangeRate(data.exchange_rate);
-    const taxRate = normalizeTaxRate(data.tax_rate);
-    const taxInCost = normalizeTaxInCost(data.tax_in_cost);
+    const importMode = normalizeImportMode(data.import_mode);
+    const { taxRate, taxInCost } = applyImportModeRules(
+      importMode,
+      normalizeTaxRate(data.tax_rate),
+      normalizeTaxInCost(data.tax_in_cost),
+    );
+    const memo = normalizeSourceMemo(data);
     const customsDuty = normalizeFee(data.customs_duty_twd, '關稅', 'customs_duty_twd');
     const freight = normalizeFee(data.freight_twd, '運費', 'freight_twd');
     const date = normalizeDate(data.date);
@@ -266,7 +320,6 @@ export function createPurchase(db, payload = {}) {
     assertPeriodUnlocked(db, 'supplier', supplier.id, date);
 
     const totals = computeTotals(items, {
-      exchange_rate: exchangeRate,
       tax_rate: taxRate,
       tax_in_cost: taxInCost,
       customs_duty_twd: customsDuty,
@@ -280,24 +333,28 @@ export function createPurchase(db, payload = {}) {
 
     const result = db.prepare(
       `insert into purchases
-         (doc_no, source_doc_no, supplier_id, date, exchange_rate, tax_rate, tax_in_cost,
-          subtotal_cny, tax_cny, total_cny, customs_duty_twd, freight_twd,
-          total_cost_twd, paid, paid_at, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (doc_no, source_doc_no, supplier_id, date, import_mode, tax_rate, tax_in_cost,
+          subtotal_twd, tax_twd, total_twd, customs_duty_twd, freight_twd,
+          total_cost_twd, source_currency, source_amount, source_exchange_rate,
+          paid, paid_at, note, created_at, updated_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       docNo,
       optionalText(data.source_doc_no),
       supplier.id,
       date,
-      exchangeRate,
+      importMode,
       taxRate,
       taxInCost,
-      totals.subtotal_cny,
-      totals.tax_cny,
-      totals.total_cny,
+      totals.subtotal_twd,
+      totals.tax_twd,
+      totals.total_twd,
       customsDuty,
       freight,
       totals.total_cost_twd,
+      memo.source_currency,
+      memo.source_amount,
+      memo.source_exchange_rate,
       paid,
       paidAt,
       optionalText(data.note),
@@ -306,7 +363,7 @@ export function createPurchase(db, payload = {}) {
     );
 
     const id = Number(result.lastInsertRowid);
-    insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
+    insertItemsAndApplyStock(db, id, items, totals.shares);
     rebuildInventory(db, items.map((item) => item.product_id));
     writeAudit(db, { action: 'create', table: 'purchases', recordId: id, after: getPurchase(db, id) });
 
@@ -331,7 +388,7 @@ function normalizePaid(value) {
  * 日期不影響移動平均成本，不列入成本 shape。
  */
 function purchaseCostShape({
-  exchange_rate: exchangeRate,
+  import_mode: importMode,
   tax_rate: taxRate,
   tax_in_cost: taxInCost,
   customs_duty_twd: customsDuty,
@@ -339,7 +396,7 @@ function purchaseCostShape({
   items,
 }) {
   return JSON.stringify({
-    exchange_rate: exchangeRate,
+    import_mode: importMode,
     tax_rate: taxRate,
     tax_in_cost: taxInCost,
     customs_duty_twd: customsDuty,
@@ -348,8 +405,9 @@ function purchaseCostShape({
       item.product_id,
       item.qty,
       item.price_unit,
-      item.unit_price_cny,
-      item.amount_cny,
+      item.units_per_set ?? null,
+      item.unit_price_twd,
+      item.amount_twd,
     ]),
   });
 }
@@ -376,7 +434,10 @@ export function updatePurchase(db, id, payload = {}) {
     const merged = {
       supplier_id: pickValue(data, 'supplier_id', header.supplier_id),
       date: pickValue(data, 'date', header.date),
-      exchange_rate: pickValue(data, 'exchange_rate', header.exchange_rate),
+      import_mode: pickValue(data, 'import_mode', header.import_mode),
+      source_currency: pickValue(data, 'source_currency', header.source_currency),
+      source_amount: pickValue(data, 'source_amount', header.source_amount),
+      source_exchange_rate: pickValue(data, 'source_exchange_rate', header.source_exchange_rate),
       tax_rate: pickValue(data, 'tax_rate', header.tax_rate),
       tax_in_cost: pickValue(data, 'tax_in_cost', header.tax_in_cost),
       customs_duty_twd: pickValue(data, 'customs_duty_twd', header.customs_duty_twd),
@@ -390,16 +451,20 @@ export function updatePurchase(db, id, payload = {}) {
           product_id: item.product_id,
           qty: item.qty,
           price_unit: item.price_unit,
-          unit_price_cny: item.unit_price_cny,
+          unit_price_twd: item.unit_price_twd,
           note: item.note,
         })),
       ),
     };
 
     const items = normalizeItems(db, merged.items);
-    const exchangeRate = normalizeExchangeRate(merged.exchange_rate);
-    const taxRate = normalizeTaxRate(merged.tax_rate);
-    const taxInCost = normalizeTaxInCost(merged.tax_in_cost);
+    const importMode = normalizeImportMode(merged.import_mode);
+    const { taxRate, taxInCost } = applyImportModeRules(
+      importMode,
+      normalizeTaxRate(merged.tax_rate),
+      normalizeTaxInCost(merged.tax_in_cost),
+    );
+    const memo = normalizeSourceMemo(merged);
     const customsDuty = normalizeFee(merged.customs_duty_twd, '關稅', 'customs_duty_twd');
     const freight = normalizeFee(merged.freight_twd, '運費', 'freight_twd');
     const date = normalizeDate(merged.date);
@@ -415,7 +480,7 @@ export function updatePurchase(db, id, payload = {}) {
     }
 
     const nextCostShape = purchaseCostShape({
-      exchange_rate: exchangeRate,
+      import_mode: importMode,
       tax_rate: taxRate,
       tax_in_cost: taxInCost,
       customs_duty_twd: customsDuty,
@@ -423,7 +488,7 @@ export function updatePurchase(db, id, payload = {}) {
       items,
     });
     const currentCostShape = purchaseCostShape({
-      exchange_rate: header.exchange_rate,
+      import_mode: header.import_mode,
       tax_rate: header.tax_rate,
       tax_in_cost: header.tax_in_cost,
       customs_duty_twd: header.customs_duty_twd,
@@ -438,7 +503,6 @@ export function updatePurchase(db, id, payload = {}) {
     ];
 
     const totals = computeTotals(items, {
-      exchange_rate: exchangeRate,
       tax_rate: taxRate,
       tax_in_cost: taxInCost,
       customs_duty_twd: customsDuty,
@@ -456,23 +520,27 @@ export function updatePurchase(db, id, payload = {}) {
 
     db.prepare(
       `update purchases
-          set supplier_id = ?, date = ?, exchange_rate = ?, tax_rate = ?,
-              tax_in_cost = ?, subtotal_cny = ?, tax_cny = ?, total_cny = ?,
+          set supplier_id = ?, date = ?, import_mode = ?, tax_rate = ?,
+              tax_in_cost = ?, subtotal_twd = ?, tax_twd = ?, total_twd = ?,
               customs_duty_twd = ?, freight_twd = ?, total_cost_twd = ?,
+              source_currency = ?, source_amount = ?, source_exchange_rate = ?,
               paid = ?, paid_at = ?, note = ?, updated_at = ?
         where id = ?`,
     ).run(
       supplier.id,
       date,
-      exchangeRate,
+      importMode,
       taxRate,
       taxInCost,
-      totals.subtotal_cny,
-      totals.tax_cny,
-      totals.total_cny,
+      totals.subtotal_twd,
+      totals.tax_twd,
+      totals.total_twd,
       customsDuty,
       freight,
       totals.total_cost_twd,
+      memo.source_currency,
+      memo.source_amount,
+      memo.source_exchange_rate,
       paid,
       paidAt,
       optionalText(merged.note),
@@ -483,7 +551,7 @@ export function updatePurchase(db, id, payload = {}) {
     if (costChanged) {
       // 成本影響：替換明細後按有效日期重算受影響商品的庫存與銷貨成本快照。
       db.prepare('delete from purchase_items where purchase_id = ?').run(id);
-      insertItemsAndApplyStock(db, id, items, totals.shares, exchangeRate);
+      insertItemsAndApplyStock(db, id, items, totals.shares);
     } else if (items.length === current.items.length) {
       // 成本未變，但明細備註等非成本欄位仍需保存。
       const updateNote = db.prepare('update purchase_items set note = ? where id = ?');
@@ -532,30 +600,11 @@ export function deletePurchase(db, id) {
   });
 }
 
-/**
- * 該供應商最近一筆進貨的匯率，用來在表單自動帶入。
- *
- * @param {import('node:sqlite').DatabaseSync} db
- * @param {number} supplierId
- * @returns {{ rate: number, date: string } | null}
- */
-export function lastExchangeRate(db, supplierId) {
-  const row = db.prepare(
-    `select exchange_rate as rate, date
-       from purchases
-      where supplier_id = ?
-      order by date desc, id desc
-      limit 1`,
-  ).get(supplierId);
-
-  return row ? { rate: row.rate, date: row.date } : null;
-}
-
 const PURCHASE_SORT = Object.freeze({
   date: 'p.date',
   doc_no: 'p.doc_no',
   total_cost_twd: 'p.total_cost_twd',
-  total_cny: 'p.total_cny',
+  total_twd: 'p.total_twd',
   paid: 'p.paid',
   updated_at: 'p.updated_at',
   id: 'p.id',

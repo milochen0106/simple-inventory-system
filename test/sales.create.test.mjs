@@ -27,13 +27,13 @@ function setup() {
 function receiveLot(db, supplierId, productId, {
   date,
   qty,
-  unitPriceCny,
+  unitPriceTwd,
   overhead = 0,
 }) {
   return createPurchase(db, {
     supplier_id: supplierId,
     date,
-    exchange_rate: 4.35,
+    import_mode: 'overseas',
     tax_rate: 0,
     tax_in_cost: 0,
     customs_duty_twd: overhead,
@@ -43,7 +43,7 @@ function receiveLot(db, supplierId, productId, {
         product_id: productId,
         qty,
         price_unit: '100pcs',
-        unit_price_cny: unitPriceCny,
+        unit_price_twd: unitPriceTwd,
       },
     ],
   });
@@ -59,13 +59,13 @@ function seedMovingAverageStock(db, supplierId, productId) {
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08',
     qty: 500,
-    unitPriceCny: 12000,
+    unitPriceTwd: 52200,
     overhead: 45000,
   });
   receiveLot(db, supplierId, productId, {
     date: '2026-11-18',
     qty: 300,
-    unitPriceCny: 15000,
+    unitPriceTwd: 65250,
     overhead: 750,
   });
   const p = getProduct(db, productId);
@@ -92,10 +92,10 @@ function count(db, table) {
 test('sale dated between purchases uses the chronological average cost', () => {
   const { db, supplierId, customerId, productId } = setup();
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-18', qty: 100, unitPriceCny: 10000,
+    date: '2026-10-18', qty: 100, unitPriceTwd: 43500,
   });
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-18', qty: 100, unitPriceCny: 20000,
+    date: '2026-11-18', qty: 100, unitPriceTwd: 87000,
   });
   const sale = createSale(db, payload(customerId, [
     { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 800 },
@@ -179,7 +179,7 @@ test('insufficient stock blocked with CONFLICT; no partial writes (same product 
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08',
     qty: 420,
-    unitPriceCny: 10000,
+    unitPriceTwd: 43500,
   });
 
   const err = captureError(() => createSale(db, payload(customerId, [

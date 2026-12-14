@@ -1,6 +1,6 @@
 // 供應商／客戶共用：供應商／客戶詳情的骨架與純函式。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney, alertDialog } from '../lib/dom.mjs';
+import { el, twdMoney, alertDialog } from '../lib/dom.mjs';
 
 /** 將 getParty 回傳的總額轉成顯示用文字（純函式，可測）。 */
 export function buildPartySummary(party) {
@@ -402,9 +402,8 @@ async function renderPartyDetail(kind, element, id) {
                 el('tr', {},
                   el('th', {}, '日期'),
                   el('th', {}, '單號'),
-                  el('th', { class: 'numeric' }, kind === 'supplier' ? '未稅 (CNY)' : '未稅 (TWD)'),
-                  el('th', { class: 'numeric' }, kind === 'supplier' ? '含稅 (CNY)' : '含稅 (TWD)'),
-                  ...(kind === 'supplier' ? [el('th', { class: 'numeric' }, '台幣折算')] : []),
+                  el('th', { class: 'numeric' }, '未稅 (TWD)'),
+                  el('th', { class: 'numeric' }, '含稅 (TWD)'),
                   el('th', {}, '狀態'),
                 )
               ),
@@ -415,9 +414,8 @@ async function renderPartyDetail(kind, element, id) {
                 },
                   el('td', {}, r.date),
                   el('td', { class: 'mono', style: { fontSize: '13px' } }, r.doc_no),
-                  el('td', { class: 'numeric' }, kind === 'supplier' ? money(r.net) : twdMoney(r.net)),
-                  el('td', { class: 'numeric' }, kind === 'supplier' ? money(r.gross) : twdMoney(r.gross)),
-                  ...(kind === 'supplier' ? [el('td', { class: 'numeric' }, twdMoney(r.twd ?? 0))] : []),
+                  el('td', { class: 'numeric' }, twdMoney(r.net)),
+                  el('td', { class: 'numeric' }, twdMoney(r.gross)),
                   el('td', {}, el('span', { class: r.paid ? 'badge badge-ok' : 'badge badge-warn' }, r.paid ? '已結清' : '未結清')),
                 ))
               )

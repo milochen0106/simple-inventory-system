@@ -6,10 +6,10 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 import { getAuthUserId } from './auth-context.mjs';
-import { normalizeProductKey } from '../shared/domain.mjs';
+import { mulHalfUp, normalizeProductKey } from '../shared/domain.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -89,8 +89,12 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
   // v2 → v3 會重建 products 與明細表。SQLite 在 foreign_keys 啟用時
   // 不允許 DROP 被明細引用的 products，因此只在遷移交易期間關閉外鍵，
   // 並於 COMMIT 前執行 foreign_key_check 驗證所有關聯仍完整。
+  // v7 前置檢查（交易外）：既有 set 資料須先補填每組數量，否則中止並列清單。
+  if (current >= 3 && current < 7) assertSetUnitsReady(db);
+
   const rebuildingSetUnit = current === 2;
-  if (rebuildingSetUnit) db.exec('PRAGMA foreign_keys = OFF');
+  const rebuildingV7 = current >= 2 && current < 7;
+  if (rebuildingSetUnit || rebuildingV7) db.exec('PRAGMA foreign_keys = OFF');
   try {
     // SQLite 的 DDL 也在交易內，整份 schema 要嘛全上、要嘛全不上，
     // 避免中途失敗留下半套資料表。
@@ -115,12 +119,23 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
 
       if (current < 6) migrateV6(db);
 
+      if (current < 7) migrateV7(db);
+
+      if (rebuildingV7) {
+        const violations = db.prepare('PRAGMA foreign_key_check').all();
+        if (violations.length > 0) {
+          throw new AppError('資料庫升級後外鍵檢查失敗，遷移已取消。', 'CONFLICT', {
+            violations,
+          });
+        }
+      }
+
       if (current < SCHEMA_VERSION) {
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
     });
   } finally {
-    if (rebuildingSetUnit) db.exec('PRAGMA foreign_keys = ON');
+    if (rebuildingSetUnit || rebuildingV7) db.exec('PRAGMA foreign_keys = ON');
   }
 }
 
@@ -267,6 +282,225 @@ function migrateV6(db) {
   `);
   if (!hasColumn(db, 'audit_log', 'user_id')) {
     db.exec('ALTER TABLE audit_log ADD COLUMN user_id INTEGER');
+  }
+}
+
+/**
+ * v7 前置檢查（Sprint 3 / D3）：舊資料若有 price_unit='set' 的商品或明細，
+ * 每組內含數量無從推定。先補上 units_per_set 欄位（交易外，保留欄位供人工補填），
+ * 若仍有 set 列未填有效正整數，中止遷移並列出清單；補填後重跑即可。
+ * 明細快照可由商品主檔 units_per_set 推定，不必逐列填。
+ */
+function assertSetUnitsReady(db) {
+  const tables = ['products', 'purchase_items', 'sale_items'];
+  const existing = new Set(
+    db.prepare("select name from sqlite_master where type = 'table'").all().map((r) => r.name),
+  );
+  if (!tables.every((name) => existing.has(name))) return;
+  for (const table of tables) {
+    if (!hasColumn(db, table, 'units_per_set')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN units_per_set INTEGER`);
+    }
+  }
+  const problems = [];
+  for (const row of db.prepare(
+    "select id, name from products where price_unit = 'set' and (units_per_set is null or units_per_set <= 0) order by id",
+  ).all()) {
+    problems.push(`商品 #${row.id}「${row.name}」`);
+  }
+  for (const [table, label] of [['purchase_items', '進貨明細'], ['sale_items', '銷貨明細']]) {
+    for (const row of db.prepare(
+      `select i.id, p.name from ${table} i join products p on p.id = i.product_id
+        where i.price_unit = 'set'
+          and coalesce(i.units_per_set, p.units_per_set) is null
+        order by i.id`,
+    ).all()) {
+      problems.push(`${label} #${row.id}（商品「${row.name}」）`);
+    }
+  }
+  if (problems.length > 0) {
+    throw new AppError(
+      '資料庫升級中止：以下 set 資料未定義每組內含數量，請先補填 units_per_set（正整數）或刪除該資料後重跑：'
+      + problems.join('、'),
+      'CONFLICT',
+      { set_rows_missing_units: problems },
+    );
+  }
+}
+
+/** 整數分 → 元的十進位字串（例：12345 → "123.45"）。 */
+function centsToDecimalText(cents) {
+  const sign = cents < 0 ? '-' : '';
+  const abs = Math.abs(Math.trunc(cents));
+  return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, '0')}`;
+}
+
+/**
+ * v7（Sprint 3）：D3 set 換算欄位＋進貨全台幣化（含 D4 import_mode）。
+ * 重建 products / purchases / purchase_items / sale_items；
+ * 舊進貨金額以 halfUp(舊 CNY 分 × exchange_rate) 逐欄換算為台幣分，
+ * landed_unit_cost_twd、庫存、平均成本原已是台幣，不變；
+ * import_mode 推定 tax_in_cost=1 → local、其餘 overseas；
+ * 原幣別備註填 CNY / 舊 total_cny（元）/ 舊匯率。刪除 default_exchange_rate 設定。
+ * 新建資料庫（schema.sql 已是 v7）無 exchange_rate 欄，直接略過。
+ */
+function migrateV7(db) {
+  db.prepare("delete from settings where key = 'default_exchange_rate'").run();
+  if (!hasColumn(db, 'purchases', 'exchange_rate')) return;
+
+  const hasUnits = (table) => hasColumn(db, table, 'units_per_set');
+  const productUnits = hasUnits('products') ? 'units_per_set' : 'NULL';
+  const purchaseItemUnits = hasUnits('purchase_items')
+    ? 'coalesce(pi.units_per_set, pr.units_per_set)' : 'NULL';
+  const saleItemUnits = hasUnits('sale_items')
+    ? 'coalesce(si.units_per_set, pr.units_per_set)' : 'NULL';
+  const hasSku = hasColumn(db, 'products', 'sku');
+
+  db.exec(`
+    CREATE TABLE products_new (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      name         TEXT    NOT NULL,
+      spec         TEXT,
+      material     TEXT,
+      price_unit   TEXT    NOT NULL DEFAULT 'pcs'
+                           CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+      units_per_set INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),
+      safety_stock REAL    NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
+      stock_qty    REAL    NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+      avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
+      note         TEXT,
+      is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      sku          TEXT,
+      barcode      TEXT,
+      norm_key     TEXT,
+      created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    INSERT INTO products_new (id, name, spec, material, price_unit, units_per_set, safety_stock, stock_qty, avg_cost_twd, note, is_active, sku, barcode, norm_key, created_at, updated_at)
+      SELECT id, name, spec, material, price_unit, ${productUnits}, safety_stock, stock_qty, avg_cost_twd, note, is_active,
+             ${hasSku ? 'sku, barcode, norm_key' : 'NULL, NULL, NULL'}, created_at, updated_at FROM products;
+
+    CREATE TABLE purchases_new (
+      id               INTEGER PRIMARY KEY AUTOINCREMENT,
+      doc_no           TEXT    NOT NULL UNIQUE,
+      source_doc_no    TEXT,
+      supplier_id      INTEGER NOT NULL REFERENCES suppliers (id) ON DELETE RESTRICT,
+      date             TEXT    NOT NULL,
+      import_mode      TEXT    NOT NULL DEFAULT 'overseas'
+                           CHECK (import_mode IN ('overseas', 'local')),
+      tax_rate         REAL    NOT NULL DEFAULT 0 CHECK (tax_rate >= 0),
+      tax_in_cost      INTEGER NOT NULL DEFAULT 0 CHECK (tax_in_cost IN (0, 1)),
+      subtotal_twd     INTEGER NOT NULL DEFAULT 0,
+      tax_twd          INTEGER NOT NULL DEFAULT 0,
+      total_twd        INTEGER NOT NULL DEFAULT 0,
+      customs_duty_twd INTEGER NOT NULL DEFAULT 0,
+      freight_twd      INTEGER NOT NULL DEFAULT 0,
+      total_cost_twd   INTEGER NOT NULL DEFAULT 0,
+      source_currency      TEXT,
+      source_amount        TEXT,
+      source_exchange_rate TEXT,
+      paid             INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
+      paid_at          TEXT,
+      note             TEXT,
+      created_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at       TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+
+    CREATE TABLE purchase_items_new (
+      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+      purchase_id          INTEGER NOT NULL REFERENCES purchases (id) ON DELETE CASCADE,
+      product_id           INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      qty                  REAL    NOT NULL CHECK (qty > 0),
+      price_unit           TEXT    NOT NULL DEFAULT 'pcs'
+                                   CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+      units_per_set        INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),
+      unit_price_twd       INTEGER NOT NULL,
+      amount_twd           INTEGER NOT NULL,
+      landed_unit_cost_twd INTEGER NOT NULL,
+      note                 TEXT
+    );
+
+    CREATE TABLE sale_items_new (
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      sale_id        INTEGER NOT NULL REFERENCES sales (id) ON DELETE CASCADE,
+      product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      qty            REAL    NOT NULL CHECK (qty > 0),
+      price_unit     TEXT    NOT NULL DEFAULT 'pcs'
+                             CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+      units_per_set  INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),
+      unit_price_twd INTEGER NOT NULL,
+      amount_twd     INTEGER NOT NULL,
+      cost_twd       INTEGER NOT NULL DEFAULT 0,
+      note           TEXT
+    );
+  `);
+
+  // 進貨單頭：逐欄 halfUp 換算（JS 精確十進位，不用 SQL 浮點）。
+  const insertPurchase = db.prepare(`
+    INSERT INTO purchases_new (id, doc_no, source_doc_no, supplier_id, date, import_mode, tax_rate, tax_in_cost,
+      subtotal_twd, tax_twd, total_twd, customs_duty_twd, freight_twd, total_cost_twd,
+      source_currency, source_amount, source_exchange_rate, paid, paid_at, note, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const rateByPurchase = new Map();
+  for (const row of db.prepare('select * from purchases order by id').all()) {
+    const rate = Number(row.exchange_rate);
+    rateByPurchase.set(row.id, rate);
+    insertPurchase.run(
+      row.id, row.doc_no, row.source_doc_no ?? null, row.supplier_id, row.date,
+      Number(row.tax_in_cost) === 1 ? 'local' : 'overseas',
+      row.tax_rate, row.tax_in_cost,
+      mulHalfUp(Number(row.subtotal_cny), rate),
+      mulHalfUp(Number(row.tax_cny), rate),
+      mulHalfUp(Number(row.total_cny), rate),
+      row.customs_duty_twd, row.freight_twd, row.total_cost_twd,
+      'CNY', centsToDecimalText(Number(row.total_cny)), String(row.exchange_rate),
+      row.paid, row.paid_at ?? null, row.note ?? null, row.created_at, row.updated_at,
+    );
+  }
+
+  const insertPurchaseItem = db.prepare(`
+    INSERT INTO purchase_items_new (id, purchase_id, product_id, qty, price_unit, units_per_set, unit_price_twd, amount_twd, landed_unit_cost_twd, note)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (const row of db.prepare(
+    `select pi.*, ${purchaseItemUnits} as snapshot_units
+       from purchase_items pi join products pr on pr.id = pi.product_id order by pi.id`,
+  ).all()) {
+    const rate = rateByPurchase.get(row.purchase_id) ?? 1;
+    insertPurchaseItem.run(
+      row.id, row.purchase_id, row.product_id, row.qty, row.price_unit,
+      row.price_unit === 'set' ? row.snapshot_units : null,
+      mulHalfUp(Number(row.unit_price_cny), rate),
+      mulHalfUp(Number(row.amount_cny), rate),
+      row.landed_unit_cost_twd, row.note ?? null,
+    );
+  }
+
+  db.exec(`
+    INSERT INTO sale_items_new (id, sale_id, product_id, qty, price_unit, units_per_set, unit_price_twd, amount_twd, cost_twd, note)
+      SELECT si.id, si.sale_id, si.product_id, si.qty, si.price_unit,
+             CASE WHEN si.price_unit = 'set' THEN ${saleItemUnits} ELSE NULL END,
+             si.unit_price_twd, si.amount_twd, si.cost_twd, si.note
+        FROM sale_items si JOIN products pr ON pr.id = si.product_id;
+    DROP TABLE purchase_items;
+    DROP TABLE sale_items;
+    DROP TABLE purchases;
+    DROP TABLE products;
+    ALTER TABLE products_new RENAME TO products;
+    ALTER TABLE purchases_new RENAME TO purchases;
+    ALTER TABLE purchase_items_new RENAME TO purchase_items;
+    ALTER TABLE sale_items_new RENAME TO sale_items;
+    CREATE INDEX IF NOT EXISTS idx_purchases_date ON purchases (date);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_purchases_source_doc_no
+      ON purchases (source_doc_no) WHERE source_doc_no IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_sku ON products (sku) WHERE sku IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_barcode ON products (barcode) WHERE barcode IS NOT NULL;
+  `);
+  const duplicates = db.prepare(`
+    select norm_key, count(*) as c from products
+     where norm_key is not null and is_active = 1 group by norm_key having c > 1
+  `).all();
+  if (duplicates.length === 0) {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_products_norm_key ON products (norm_key) WHERE norm_key IS NOT NULL AND is_active = 1;');
   }
 }
 

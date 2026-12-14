@@ -4,7 +4,7 @@
 // 因此：不得 import node:* 或碰觸 DOM、不得有副作用、不得修改傳入的物件。
 //
 // 單位約定：
-//   - 所有金額一律是「分」整數（TWD cents 或 CNY cents，由呼叫端自行辨識幣別）。
+//   - 所有金額一律是台幣「分」整數。
 //   - 所有日期一律是 'YYYY-MM-DD' 字串。
 //   - 稅率以自然比例表示（5% → 0.05）。
 import { AppError } from '../src/errors.mjs';
@@ -160,28 +160,6 @@ function mulDivHalfUp(a, b, divisor) {
   return toSafeInteger(halfUpDivide(numerator, denominator));
 }
 
-/**
- * 供應商應付台幣（分）：逐行貨款各自換算後加總，稅額整張單據換算一次。
- *
- * 不可改成 mulHalfUp(Σ lineAmounts + tax, rate)：逐行 half-up 與整張一次
- * half-up 的結果可能差 1 分，本函式固定採「逐行」規則。
- *
- * @param {{ lineAmountsCny:number[], taxCny:number, rate:number }} input
- * @returns {number} 台幣分
- */
-export function payableTwd({ lineAmountsCny = [], taxCny = 0, rate } = {}) {
-  if (!Array.isArray(lineAmountsCny)) {
-    throw new AppError('「貨款明細」不是有效數字');
-  }
-
-  let total = 0n;
-  for (const amountCny of lineAmountsCny) {
-    total += BigInt(mulHalfUp(amountCny, rate));
-  }
-  total += BigInt(mulHalfUp(taxCny, rate));
-  return toSafeInteger(total);
-}
-
 /** 全形數字、小數點、逗號轉半形。 */
 function toHalfWidth(str) {
   return str.replace(/[０-９．，]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
@@ -238,18 +216,27 @@ export function parseAmount(input, label = '數值') {
 }
 
 /**
- * 單行金額（分）。
- * priceUnit='pcs' 表示單價為「每個」；'set' 表示單價為「每組」；'100pcs' 表示單價為「每 100 個」。
- * @param {number} qty 數量（可為小數）
- * @param {number} unitPriceCents 單價（分）
+ * 單行金額（分）。qty 一律為基本單位「個」。
+ * priceUnit='pcs' 表示單價為「每個」；'set' 表示單價為「每組」（須給 unitsPerSet）；
+ * '100pcs' 表示單價為「每 100 個」。
+ * @param {number} qty 數量（個，可為小數）
+ * @param {number} unitPriceCents 單價（分，依 priceUnit）
  * @param {'pcs'|'set'|'100pcs'} [priceUnit='pcs']
+ * @param {number|null} [unitsPerSet] 每組內含數量（個，正整數）；priceUnit='set' 時必填
  * @returns {number} 分
  */
-export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs') {
+export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs', unitsPerSet = null) {
   if (priceUnit !== 'pcs' && priceUnit !== 'set' && priceUnit !== '100pcs') {
     throw new AppError(`「計價單位」不支援：${priceUnit}`);
   }
-  const divisor = priceUnit === '100pcs' ? 100 : 1;
+  let divisor = 1;
+  if (priceUnit === '100pcs') divisor = 100;
+  if (priceUnit === 'set') {
+    if (!Number.isInteger(unitsPerSet) || unitsPerSet <= 0) {
+      throw new AppError('以「組」計價時必須定義每組內含數量（正整數）');
+    }
+    divisor = unitsPerSet;
+  }
   // 精確 (qty × 單價) ÷ divisor，最後才 half-up：2.3 × 2995 = 6888.5 → 6889。
   return mulDivHalfUp(qty, unitPriceCents, divisor);
 }
@@ -288,9 +275,9 @@ export function netFromGross(grossCents, rate) {
 }
 
 /**
- * 依各明細的 amountCny 權重分攤 overheadCents，最後一項吸收尾差，總和必等於 overheadCents。
+ * 依各明細的 amountTwd 權重分攤 overheadCents，最後一項吸收尾差，總和必等於 overheadCents。
  * 全部權重為 0 時改為平均分攤（不得除以零）。空陣列回傳空陣列。
- * @param {{amountCny:number}[]} items
+ * @param {{amountTwd:number}[]} items
  * @param {number} overheadCents 分
  * @returns {number[]} 各明細分攤到的分
  */
@@ -304,7 +291,7 @@ export function apportion(items, overheadCents) {
   // 權重先轉成「共同小數位」的 BigInt 整數單位，總和也用 BigInt，
   // 避免 overhead × weight 超過 2^53 後失去精確度。
   const decimals = items.map((item) => {
-    const weight = Number(item.amountCny);
+    const weight = Number(item.amountTwd);
     if (!Number.isFinite(weight)) throw new AppError('「明細金額」不是有效數字');
     return toDecimal(weight, '明細金額');
   });

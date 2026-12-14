@@ -29,17 +29,19 @@ function addPurchaseRef(db, productId, qty = 10) {
   const supplierId = db
     .prepare("insert into suppliers (name) values ('測試供應商')")
     .run().lastInsertRowid;
+  // 舊 CNY 100 分 × 匯率 4.35 = 台幣 435 分/個。
   const purchaseId = db
     .prepare(
-      `insert into purchases (doc_no, supplier_id, date, exchange_rate)
-       values (?, ?, '2026-12-03', 4.35)`,
+      `insert into purchases
+         (doc_no, supplier_id, date, import_mode, subtotal_twd, tax_twd, total_twd, total_cost_twd)
+       values (?, ?, '2026-12-03', 'overseas', ?, 0, ?, ?)`,
     )
-    .run(`P-TEST-${++docSeq}`, supplierId).lastInsertRowid;
+    .run(`P-TEST-${++docSeq}`, supplierId, qty * 435, qty * 435, qty * 435).lastInsertRowid;
   db.prepare(
     `insert into purchase_items
-       (purchase_id, product_id, qty, price_unit, unit_price_cny, amount_cny, landed_unit_cost_twd)
-     values (?, ?, ?, 'pcs', 100, 1000, 100)`,
-  ).run(purchaseId, productId, qty);
+       (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_twd)
+     values (?, ?, ?, 'pcs', 435, ?, 435)`,
+  ).run(purchaseId, productId, qty, qty * 435);
 }
 
 test('createProduct then list finds it by spec or material substring', () => {

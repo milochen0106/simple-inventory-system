@@ -1,9 +1,9 @@
 -- 簡易進銷存系統：完整資料表定義（v1.2.0 移動平均法）
 --
 -- 規則：
---   1. 金額一律為整數，單位為「分」（台幣分 / 人民幣分），避免浮點誤差。
+--   1. 金額一律為整數，單位為台幣「分」，避免浮點誤差。
 --   2. 日期一律為 TEXT，格式 YYYY-MM-DD。
---   3. 數量以「個」為單位；price_unit 只是報價習慣（pcs = 元/個、100pcs = 元/100個）。
+--   3. 數量以「個」為單位；price_unit 只是報價習慣（pcs = 元/個、set = 元/組、100pcs = 元/100個）；set 換算用 units_per_set。
 --   4. 商品庫存以 products.stock_qty（REAL）即時維護；平均成本以 products.avg_cost_twd（整數分/個）維護。
 --   5. 全部使用 IF NOT EXISTS，migrate() 可重複執行。
 --
@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS products (
   material     TEXT,
   price_unit   TEXT    NOT NULL DEFAULT 'pcs'
                        CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+  units_per_set INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),  -- 每組內含數量（個）；price_unit='set' 時必填（應用層驗證）
   safety_stock REAL    NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
   stock_qty    REAL    NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
   avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
@@ -72,17 +73,21 @@ CREATE TABLE IF NOT EXISTS purchases (
   source_doc_no    TEXT,
   supplier_id      INTEGER NOT NULL REFERENCES suppliers (id) ON DELETE RESTRICT,
   date             TEXT    NOT NULL,
-  -- 該筆進貨的 CNY→TWD 匯率，永久鎖定，不隨之後的匯率變動
-  exchange_rate    REAL    NOT NULL CHECK (exchange_rate > 0),
+  import_mode      TEXT    NOT NULL DEFAULT 'overseas'
+                       CHECK (import_mode IN ('overseas', 'local')),  -- 海外進口 / 本土進貨（D4）
   tax_rate         REAL    NOT NULL DEFAULT 0 CHECK (tax_rate >= 0),
   -- 稅額是否計入成本（spec §7.4）
   tax_in_cost      INTEGER NOT NULL DEFAULT 0 CHECK (tax_in_cost IN (0, 1)),
-  subtotal_cny     INTEGER NOT NULL DEFAULT 0,  -- 未稅貨款（人民幣分）
-  tax_cny          INTEGER NOT NULL DEFAULT 0,  -- 稅額（人民幣分）
-  total_cny        INTEGER NOT NULL DEFAULT 0,  -- 含稅貨款（人民幣分）
+  subtotal_twd     INTEGER NOT NULL DEFAULT 0,  -- 未稅貨款（台幣分）
+  tax_twd          INTEGER NOT NULL DEFAULT 0,  -- 稅額（台幣分）
+  total_twd        INTEGER NOT NULL DEFAULT 0,  -- 含稅應付（台幣分）
   customs_duty_twd INTEGER NOT NULL DEFAULT 0,  -- 關稅（台幣分）
   freight_twd      INTEGER NOT NULL DEFAULT 0,  -- 運費（台幣分）
   total_cost_twd   INTEGER NOT NULL DEFAULT 0,  -- 總成本（台幣分）
+  -- 原幣別備註（選填、全填或全空、不參與計算）
+  source_currency      TEXT,
+  source_amount        TEXT,
+  source_exchange_rate TEXT,
   paid             INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
   paid_at          TEXT,
   note             TEXT,
@@ -97,8 +102,9 @@ CREATE TABLE IF NOT EXISTS purchase_items (
   qty                  REAL    NOT NULL CHECK (qty > 0),          -- 數量（個）
   price_unit           TEXT    NOT NULL DEFAULT 'pcs'
                                CHECK (price_unit IN ('pcs', 'set', '100pcs')),
-  unit_price_cny       INTEGER NOT NULL,                            -- 未稅單價（人民幣分，依 price_unit）
-  amount_cny           INTEGER NOT NULL,                            -- 未稅小計（人民幣分）
+  units_per_set        INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),  -- set 快照（D3）
+  unit_price_twd       INTEGER NOT NULL,                            -- 未稅單價（台幣分，依 price_unit）
+  amount_twd           INTEGER NOT NULL,                            -- 未稅小計（台幣分）
   landed_unit_cost_twd INTEGER NOT NULL,                            -- 分攤後每「個」成本（台幣分）
   note                 TEXT
 );
@@ -130,6 +136,7 @@ CREATE TABLE IF NOT EXISTS sale_items (
   qty            REAL    NOT NULL CHECK (qty > 0),
   price_unit     TEXT    NOT NULL DEFAULT 'pcs'
                          CHECK (price_unit IN ('pcs', 'set', '100pcs')),
+  units_per_set  INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),  -- set 快照（D3）
   unit_price_twd INTEGER NOT NULL,                                  -- 未稅單價（台幣分，依 price_unit）
   amount_twd     INTEGER NOT NULL,                                  -- 未稅小計（台幣分）
   cost_twd       INTEGER NOT NULL DEFAULT 0,                        -- 本行成本（台幣分）

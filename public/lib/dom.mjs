@@ -62,10 +62,6 @@ export function costTwd(cents) {
   return cents == null ? '—' : twdMoney(cents);
 }
 
-/** 成本金額格式化（外幣分）：值為 null（唯讀角色遮蔽）時顯示「—」。 */
-export function costMoney(cents) {
-  return cents == null ? '—' : money(cents);
-}
 
 /** 將元素的內容清空後掛入新內容。 */
 export function mount(element, ...children) {

@@ -19,8 +19,9 @@ function sha256(file) {
 }
 
 /**
- * 建立 WAL 模式的檔案資料庫，內含一張兩行各 50 分、匯率 4.35 的進貨單。
- * 舊算法 roundHalfUp(100 × 4.35) = 435；新算法逐行 218 + 218 = 436。
+ * 建立 WAL 模式的檔案資料庫，內含一張兩行各 218 分（台幣）的進貨單：
+ * 舊 CNY 50 分 × 匯率 4.35 = 217.5，halfUp = 218；小計 218 + 218 = 436。
+ * 建立後手動把 total_twd 改為 437（實際比應為多 1 分），製造勾稽差異。
  */
 function createAuditDb(dir, beforeClose) {
   const dbPath = join(dir, 'audit.db');
@@ -33,16 +34,18 @@ function createAuditDb(dir, beforeClose) {
     createPurchase(db, {
       supplier_id: supplierId,
       date: '2026-12-01',
-      exchange_rate: 4.35,
+      import_mode: 'overseas',
       tax_rate: 0,
       tax_in_cost: 0,
       customs_duty_twd: 0,
       freight_twd: 0,
       items: [
-        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 50 },
-        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 50 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 218 },
+        { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 218 },
       ],
     });
+    // 製造單頭勾稽差異：subtotal 436 + tax 0 = 應為 436，實際 total 改為 437。
+    db.prepare('update purchases set total_twd = total_twd + 1').run();
     beforeClose?.(db, { supplierId, productId });
   } finally {
     db.close();
@@ -54,7 +57,7 @@ function runAudit(args) {
   return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
 }
 
-test('audit reports the 1-cent difference and leaves the main file unchanged', () => {
+test('audit reports the 1-cent reconciliation difference and leaves the main file unchanged', () => {
   const dir = mkdtempSync(join(tmpdir(), 'audit-money-'));
   try {
     const dbPath = createAuditDb(dir);
@@ -64,7 +67,7 @@ test('audit reports the 1-cent difference and leaves the main file unchanged', (
 
     assert.equal(result.status, 0);
     assert.match(result.stdout, /差異筆數：1/);
-    assert.match(result.stdout, /總差額（新 - 舊）：1 分/);
+    assert.match(result.stdout, /總差額（實際 - 應為）：1 分/);
     assert.match(result.stderr, /請對備份副本執行，勿對執行中的資料庫執行/);
     assert.equal(sha256(dbPath), before);
   } finally {

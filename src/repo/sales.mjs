@@ -114,7 +114,7 @@ function normalizePriceUnit(value, index) {
   const unit = value ?? 'pcs';
   if (!PRICE_UNITS.has(unit)) {
     throw new AppError(
-      `第 ${index + 1} 列計價單位「${unit}」不正確，必須是 pcs（每個）或 100pcs（每百個）`,
+      `第 ${index + 1} 列計價單位「${unit}」不正確，必須是 pcs（每個）、set（每組）或 100pcs（每百個）`,
       'BAD_REQUEST',
       { index: index + 1, price_unit: unit },
     );
@@ -156,12 +156,25 @@ function normalizeItems(db, items) {
     const unitPrice = normalizeUnitPrice(item.unit_price_twd, index);
     const priceUnit = normalizePriceUnit(item.price_unit, index);
     const product = getProduct(db, item.product_id);
+    // D3：set 計價以商品主檔 units_per_set 換算並快照至明細。
+    let unitsPerSet = null;
+    if (priceUnit === 'set') {
+      unitsPerSet = product.units_per_set ?? null;
+      if (!Number.isInteger(unitsPerSet) || unitsPerSet <= 0) {
+        throw new AppError(
+          `第 ${index + 1} 列商品「${product.name}」以「組」計價，但主檔未定義每組內含數量，請先於商品主檔補填 units_per_set`,
+          'BAD_REQUEST',
+          { index: index + 1, product_id: product.id, units_per_set: unitsPerSet },
+        );
+      }
+    }
     return {
       product_id: product.id,
       qty,
       price_unit: priceUnit,
+      units_per_set: unitsPerSet,
       unit_price_twd: unitPrice,
-      amount_twd: lineAmount(qty, unitPrice, priceUnit),
+      amount_twd: lineAmount(qty, unitPrice, priceUnit, unitsPerSet),
       note: optionalText(item.note),
     };
   });
@@ -197,8 +210,8 @@ export function availableStock(db, productId) {
 function issueItems(db, saleId, items) {
   const insertItem = db.prepare(
     `insert into sale_items
-       (sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd, note)
-     values (?, ?, ?, ?, ?, ?, ?, ?)`,
+       (sale_id, product_id, qty, price_unit, units_per_set, unit_price_twd, amount_twd, cost_twd, note)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   for (const item of items) {
     insertItem.run(
@@ -206,6 +219,7 @@ function issueItems(db, saleId, items) {
       item.product_id,
       item.qty,
       item.price_unit,
+      item.units_per_set ?? null,
       item.unit_price_twd,
       item.amount_twd,
       0,

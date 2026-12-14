@@ -29,7 +29,7 @@ export function buildDashboardCards(d) {
   const range = `${period.start.slice(5).replace('-', '/')} – ${period.end.slice(5).replace('-', '/')}`;
   const label = period.label || `${period.end.slice(0, 7)} 月結`;
 
-  // 進貨總額使用 TWD 總成本（total_cost_twd），因為進貨已換算為台幣結算
+  // 進貨總額使用 TWD 總成本（total_cost_twd），因為進貨一律台幣計價
   // D1：唯讀角色的進貨總額、毛利、毛利率為 null（遮蔽），顯示「—」。
   const purchaseNetTwd = purchases.net_twd;
 

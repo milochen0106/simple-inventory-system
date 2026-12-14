@@ -1,6 +1,6 @@
 // 月結帳單頁與列印樣式（spec §8.7）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney, confirmDialog } from '../lib/dom.mjs';
+import { el, twdMoney, confirmDialog } from '../lib/dom.mjs';
 import { periodFor } from '../../shared/domain.mjs';
 
 /** 建立預覽查詢字串。 */
@@ -36,15 +36,14 @@ export function buildStatementSummaryCards({ rows = [], totals = {} } = {}, type
   const paidLabel = type === 'supplier' ? '已付款' : '已收款';
   const balanceLabel = type === 'supplier' ? '應付餘額' : '應收餘額';
   const balance = Number(totals.balance ?? 0);
-  const isTwd = type === 'customer';
-  const fmt = isTwd ? twdMoney : money;
+  // 全台幣化：供應商與客戶對帳單一律台幣分。
   return [
     { label: '單據數', value: String(docCount), tone: '' },
-    { label: '未稅金額', value: fmt(totals.net ?? 0), tone: '' },
-    { label: '稅額', value: fmt(totals.tax ?? 0), tone: '' },
-    { label: '含稅金額', value: fmt(totals.gross ?? 0), tone: '' },
-    { label: paidLabel, value: isTwd ? twdMoney(totals.paid ?? 0) : money(totals.paid ?? 0), tone: '' },
-    { label: balanceLabel, value: isTwd ? twdMoney(balance) : money(balance), tone: balance > 0 ? 'danger' : '' },
+    { label: '未稅金額', value: twdMoney(totals.net ?? 0), tone: '' },
+    { label: '稅額', value: twdMoney(totals.tax ?? 0), tone: '' },
+    { label: '含稅金額', value: twdMoney(totals.gross ?? 0), tone: '' },
+    { label: paidLabel, value: twdMoney(totals.paid ?? 0), tone: '' },
+    { label: balanceLabel, value: twdMoney(balance), tone: balance > 0 ? 'danger' : '' },
   ];
 }
 
@@ -340,53 +339,39 @@ export async function renderStatements(element, params) {
       el('div', { class: 'stat-value', style: { fontSize: '24px' } }, card.value),
     )));
 
-    const tableHeader = kind === 'supplier'
-      ? el('tr', {},
-        el('th', {}, '單號'), el('th', {}, '日期'), el('th', {}, '品項'),
-        el('th', { class: 'numeric' }, '未稅'), el('th', { class: 'numeric' }, '稅額'),
-        el('th', { class: 'numeric' }, '含稅'), el('th', { class: 'numeric' }, '匯率'),
-        el('th', { class: 'numeric' }, '台幣折算'),
-      )
-      : el('tr', {},
-        el('th', {}, '單號'), el('th', {}, '日期'), el('th', {}, '品項'),
-        el('th', { class: 'numeric' }, '未稅'), el('th', { class: 'numeric' }, '稅額'),
-        el('th', { class: 'numeric' }, '含稅'),
-      );
+    const tableHeader = el('tr', {},
+      el('th', {}, '單號'), el('th', {}, '日期'), el('th', {}, '品項'),
+      el('th', { class: 'numeric' }, '未稅 (TWD)'), el('th', { class: 'numeric' }, '稅額 (TWD)'),
+      el('th', { class: 'numeric' }, '含稅 (TWD)'),
+    );
 
     const bodyRows = rows.map((r) => {
       const cells = [
         el('td', { class: 'mono', style: { fontSize: '13px', whiteSpace: 'nowrap' } }, r.doc_no),
         el('td', { style: { whiteSpace: 'nowrap' } }, r.date),
         el('td', {}, r.label),
-        el('td', { class: 'numeric' }, kind === 'supplier' ? money(r.net) : twdMoney(r.net)),
-        el('td', { class: 'numeric' }, kind === 'supplier' ? money(r.tax) : twdMoney(r.tax)),
-        el('td', { class: 'numeric' }, kind === 'supplier' ? money(r.gross) : twdMoney(r.gross)),
+        el('td', { class: 'numeric' }, twdMoney(r.net)),
+        el('td', { class: 'numeric' }, twdMoney(r.tax)),
+        el('td', { class: 'numeric' }, twdMoney(r.gross)),
       ];
-      if (kind === 'supplier') {
-        cells.push(el('td', { class: 'numeric' }, r.rate != null ? Number(r.rate).toFixed(2) : '—'));
-        cells.push(el('td', { class: 'numeric' }, r.twd != null ? twdMoney(r.twd) : '—'));
-      }
       return el('tr', {}, ...cells);
     });
 
     const totalsRow = el('tr', { class: 'total-row' },
       el('td', { colSpan: 3, style: { fontWeight: '700' } }, '合計'),
-      el('td', { class: 'numeric' }, kind === 'supplier' ? money(totals.net) : twdMoney(totals.net)),
-      el('td', { class: 'numeric' }, kind === 'supplier' ? money(totals.tax) : twdMoney(totals.tax)),
-      el('td', { class: 'numeric', style: { fontWeight: '700' } }, kind === 'supplier' ? money(totals.gross) : twdMoney(totals.gross)),
-      ...(kind === 'supplier' ? [el('td', {}), el('td', { class: 'numeric', style: { fontWeight: '700' } }, twdMoney(totals.twd ?? 0))] : []),
+      el('td', { class: 'numeric' }, twdMoney(totals.net)),
+      el('td', { class: 'numeric' }, twdMoney(totals.tax)),
+      el('td', { class: 'numeric', style: { fontWeight: '700' } }, twdMoney(totals.gross)),
     );
     const paidRow = el('tr', { class: 'total-row' },
       el('td', { colSpan: 3 }, kind === 'customer' ? '已收款' : '已付款'),
       el('td', {}), el('td', {}),
-      el('td', { class: 'numeric' }, kind === 'supplier' ? twdMoney(totals.paid ?? 0) : money(totals.paid ?? 0)),
-      ...(kind === 'supplier' ? [el('td', {}), el('td', {})] : []),
+      el('td', { class: 'numeric' }, twdMoney(totals.paid ?? 0)),
     );
     const balanceRow = el('tr', { class: 'total-row balance-row' },
       el('td', { colSpan: 3, style: { fontWeight: '700' } }, kind === 'customer' ? '應收餘額' : '應付餘額'),
       el('td', {}), el('td', {}),
-      el('td', { class: 'numeric', style: { fontWeight: '700', fontSize: '15px', color: Number(totals.balance) > 0 ? 'var(--danger)' : 'var(--ink)' } }, kind === 'supplier' ? money(totals.balance) : twdMoney(totals.balance)),
-      ...(kind === 'supplier' ? [el('td', {}), el('td', {})] : []),
+      el('td', { class: 'numeric', style: { fontWeight: '700', fontSize: '15px', color: Number(totals.balance) > 0 ? 'var(--danger)' : 'var(--ink)' } }, twdMoney(totals.balance)),
     );
 
     const overlapsHtml = overlaps.length > 0
@@ -409,7 +394,7 @@ export async function renderStatements(element, params) {
           el('div', { class: 'statement-meta' },
             el('div', {}, el('span', { class: 'statement-meta-label' }, '對象'), partyName),
             el('div', {}, el('span', { class: 'statement-meta-label' }, '期間'), `${header.period_start} ~ ${header.period_end}`),
-            el('div', {}, el('span', { class: 'statement-meta-label' }, '幣別'), totals.currency),
+            el('div', {}, el('span', { class: 'statement-meta-label' }, '幣別'), totals.currency || 'TWD'),
           ),
         ),
         summaryGrid,

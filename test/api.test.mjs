@@ -122,7 +122,7 @@ test('HTTP API server', async (t) => {
       });
       assert.equal(supplierRes.status, 200);
       const source = `CSV-P-${Date.now()}`;
-      const csv = `doc_no,date,supplier_name,exchange_rate,tax_rate,tax_in_cost,customs_duty_twd,freight_twd,paid,note,product_name,product_spec,product_material,qty,price_unit,unit_price_cny,item_note\n${source},2026-12-06,CSV 測試供應商,1,0,0,0,0,0,,O-Ring,20*2.4,NBR,1,pcs,100,`;
+      const csv = `doc_no,date,supplier_name,import_mode,tax_rate,tax_in_cost,customs_duty_twd,freight_twd,paid,note,product_name,product_spec,product_material,qty,price_unit,unit_price_twd,item_note\n${source},2026-12-06,CSV 測試供應商,overseas,0,0,0,0,0,,O-Ring,20*2.4,NBR,1,pcs,100,`;
       const previewRes = await authFetch(`${baseUrl}/api/settings/csv/preview?type=purchases`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: csv });
       assert.equal(previewRes.status, 200);
       assert.equal((await previewRes.json()).data.ready, 1);
@@ -177,11 +177,11 @@ test('HTTP API server', async (t) => {
       assert.ok(body.data.id);
     });
 
-    await t.test('GET /api/suppliers/last-rate returns rate', async () => {
+    await t.test('GET /api/suppliers/last-rate is removed (404, Sprint 3 全台幣化)', async () => {
       const res = await authFetch(`${baseUrl}/api/suppliers/last-rate?supplier_id=1`);
-      assert.equal(res.status, 200);
+      assert.equal(res.status, 404);
       const body = await res.json();
-      assert.ok(body.data === null || (body.data.rate && body.data.date));
+      assert.ok(body.error);
     });
 
     await t.test('GET /api/dashboard returns period-based data', async () => {
@@ -341,7 +341,7 @@ test('HTTP API server', async (t) => {
       const pid = prod.data.id;
       const mkPurchase = async (date, unit) => authFetch(`${baseUrl}/api/purchases`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ supplier_id: supId, date, exchange_rate: 1, tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0, note: '', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_cny: unit }] }),
+        body: JSON.stringify({ supplier_id: supId, date, import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0, note: '', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_twd: unit }] }),
       });
       await mkPurchase('2026-11-01', 100);
       await mkPurchase('2026-11-02', 300);

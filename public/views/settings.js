@@ -1,6 +1,6 @@
 // 設定頁（spec §8：公司資料、備份、重建）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, confirmDialog, alertDialog } from '../lib/dom.mjs';
+import { el, confirmDialog, alertDialog } from '../lib/dom.mjs';
 
 export async function render(element, params) {
   // D1：變更密碼
@@ -49,7 +49,6 @@ export async function render(element, params) {
   const companyPhoneInput = el('input', { type: 'text', value: settings.company_phone || '', placeholder: '聯絡電話' });
   const companyAddressInput = el('input', { type: 'text', value: settings.company_address || '', placeholder: '公司地址' });
   const defaultTaxRateInput = el('input', { type: 'text', value: settings.default_tax_rate || '0.05', placeholder: '0.05' });
-  const defaultExchangeRateInput = el('input', { type: 'text', value: settings.default_exchange_rate || '', placeholder: '例如 4.35' });
 
   const backupDirDisplay = el('span', { class: 'mono', style: { fontSize: '13px' } }, 'backups/');
   const lastBackupDisplay = el('span', { class: 'text-muted', style: { fontSize: '13px' } }, '尚未備份');
@@ -88,7 +87,6 @@ export async function render(element, params) {
         field('電話', companyPhoneInput),
         field('地址', companyAddressInput),
         field('預設稅率', defaultTaxRateInput),
-        field('預設匯率', defaultExchangeRateInput),
       ),
       el('div', { style: { marginTop: '20px', display: 'flex', gap: '10px', alignItems: 'center' } },
         el('button', {
@@ -103,7 +101,6 @@ export async function render(element, params) {
                 company_phone: companyPhoneInput.value,
                 company_address: companyAddressInput.value,
                 default_tax_rate: defaultTaxRateInput.value,
-                default_exchange_rate: defaultExchangeRateInput.value,
               });
               saveMsg.textContent = '設定已儲存';
               saveMsg.style.display = 'inline';
@@ -399,12 +396,14 @@ export async function render(element, params) {
         el('details', {},
           el('summary', {}, '匯入格式說明'),
           el('pre', { style: { marginTop: '8px', fontSize: '12px', background: 'var(--surface-alt)', padding: '8px', borderRadius: 'var(--radius)', overflowX: 'auto' } },
-            'products: name, spec, material, price_unit, safety_stock, note, is_active\n' +
+            'products: name, spec, material, price_unit, units_per_set, safety_stock, note, is_active\n' +
             'suppliers: name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active\n' +
             'customers: name, contact, phone, mobile, fax, address, tax_id, note, is_active\n' +
-            'purchases: doc_no, date, supplier_name, exchange_rate, tax_rate, tax_in_cost, customs_duty_twd, freight_twd, paid, note, product_name, product_spec, product_material, qty, price_unit, unit_price_cny, item_note\n' +
+            'purchases: doc_no, date, supplier_name, import_mode, tax_rate, tax_in_cost, customs_duty_twd, freight_twd, paid, note, source_currency, source_amount, source_exchange_rate, product_name, product_spec, product_material, product_sku, qty, price_unit, unit_price_twd, item_note\n' +
             'sales: doc_no, date, customer_name, tax_rate, paid, note, product_name, product_spec, product_material, qty, price_unit, unit_price_twd, item_note\n' +
-            '第一列為標題；交易單每列一品項、同一 doc_no 多列合併；金額為整數「分」，商品/往來對象名稱需完全相符；重複來源單號會略過。UTF-8 編碼。'
+            '第一列為標題；交易單每列一品項、同一 doc_no 多列合併；金額為整數「分」（台幣），商品/往來對象名稱需完全相符；重複來源單號會略過。UTF-8 編碼。\n' +
+            '進貨 import_mode 為 overseas（海外，稅率強制 0）或 local（本土）；source_currency/source_amount/source_exchange_rate 為原幣別備註（選填，三欄全填或全空，不影響金額計算）。\n' +
+            'price_unit 為 set 時，商品須先定義 units_per_set（每組數量）；數量一律填「個」，單價為每組台幣價。'
           ),
         ),
       ),

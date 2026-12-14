@@ -1,7 +1,7 @@
 // 商品庫存頁與商品詳情（spec §8.3）。
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney, alertDialog } from '../lib/dom.mjs';
+import { el, twdMoney, alertDialog } from '../lib/dom.mjs';
 
 /** 建立商品列表 API 查詢字串（純函式）。 */
 export function buildProductListQuery({
@@ -43,6 +43,8 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
       safety_stock: safety,
       isLow: isLow,
       isOutOfStock: isOutOfStock,
+      price_unit: p.price_unit ?? 'pcs',
+      units_per_set: p.units_per_set ?? null,
       recent_purchase_price: p.recent_purchase_price ?? null,
       recent_sale_price: p.recent_sale_price ?? null,
       note: p.note ?? '',
@@ -176,7 +178,8 @@ export async function renderProducts(element, params) {
         el('th', { class: 'numeric' }, '庫存'),
         el('th', { class: 'numeric' }, '平均成本 (TWD)'),
         el('th', { class: 'numeric' }, '安全庫存'),
-        el('th', { class: 'numeric' }, '最近進價 (CNY)'),
+        el('th', {}, '計價單位'),
+        el('th', { class: 'numeric' }, '最近進價 (TWD)'),
         el('th', { class: 'numeric' }, '最近售價 (TWD)'),
         el('th', {}, '操作'),
       )
@@ -198,8 +201,11 @@ export async function renderProducts(element, params) {
         stockCell,
         el('td', { class: 'numeric' }, row.avg_cost_twd == null ? '—' : twdMoney(row.avg_cost_twd)),
         el('td', { class: 'numeric' }, row.safety_stock.toString()),
-        el('td', { class: 'numeric' }, row.recent_purchase_price != null ? money(row.recent_purchase_price) : '—'),
-        el('td', { class: 'numeric' }, row.recent_sale_price != null ? money(row.recent_sale_price) : '—'),
+        el('td', {}, row.price_unit === 'set'
+          ? `set（每組 ${row.units_per_set ?? '—'} 個）`
+          : row.price_unit),
+        el('td', { class: 'numeric' }, row.recent_purchase_price != null ? twdMoney(row.recent_purchase_price) : '—'),
+        el('td', { class: 'numeric' }, row.recent_sale_price != null ? twdMoney(row.recent_sale_price) : '—'),
         el('td', {},
           el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
             el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/products/${row.id}`; } }, '詳情'),
@@ -235,8 +241,18 @@ export async function renderProducts(element, params) {
     const skuInput = el('input', { placeholder: '留空自動產生；自訂請用 3–32 字元英數與連字號，例如 OR-001' });
     const barcodeInput = el('input', { placeholder: '可選，例如 471000000001' });
     const priceUnitSelect = el('select', {},
-      el('option', { value: 'pcs' }, 'pcs（每個）')
+      el('option', { value: 'pcs' }, 'pcs（每個）'),
+      el('option', { value: 'set' }, 'set（每組）'),
+      el('option', { value: '100pcs' }, '100pcs（每百個）')
     );
+    const unitsPerSetInput = el('input', { type: 'number', min: '1', step: '1', placeholder: '例如 50' });
+    const unitsPerSetField = formField('每組數量（set 必填）', unitsPerSetInput);
+    function syncUnitsPerSetField() {
+      const isSet = priceUnitSelect.value === 'set';
+      unitsPerSetField.style.display = isSet ? '' : 'none';
+      unitsPerSetInput.required = isSet;
+    }
+    priceUnitSelect.addEventListener('change', syncUnitsPerSetField);
     const safetyInput = el('input', { type: 'number', min: '0', placeholder: '0' });
 
     const dlg = el('div', { class: 'modal-overlay', onclick: (e) => { if (e.target === dlg) dlg.remove(); } },
@@ -252,12 +268,23 @@ export async function renderProducts(element, params) {
             formField('規格（常用可選，也可自行輸入）', el('div', {}, specInput, specDatalist)),
             formField('材質', materialInput),
             formField('計價單位', priceUnitSelect),
+            unitsPerSetField,
             formField('安全庫存', safetyInput),
           )
         ),
         el('div', { class: 'modal-footer' },
           el('button', { class: 'btn btn-ghost', onclick: () => dlg.remove() }, '取消'),
           el('button', { class: 'btn btn-primary', onclick: async () => {
+            const unitsPerSetRaw = unitsPerSetInput.value.trim();
+            const unitsPerSet = unitsPerSetRaw === '' ? null : Number(unitsPerSetRaw);
+            if (priceUnitSelect.value === 'set' && !(Number.isInteger(unitsPerSet) && unitsPerSet > 0)) {
+              await alertDialog({ title: '新增失敗', message: '計價單位為 set 時，每組數量必填且須為正整數。', tone: 'error' });
+              return;
+            }
+            if (unitsPerSet != null && !(Number.isInteger(unitsPerSet) && unitsPerSet > 0)) {
+              await alertDialog({ title: '新增失敗', message: '每組數量須為正整數。', tone: 'error' });
+              return;
+            }
             try {
               await api.post('/api/products', {
                 name: nameInput.value,
@@ -266,6 +293,7 @@ export async function renderProducts(element, params) {
                 spec: specInput.value,
                 material: materialInput.value,
                 price_unit: priceUnitSelect.value,
+                units_per_set: unitsPerSet,
                 safety_stock: Number(safetyInput.value) || 0,
               });
               dlg.remove();
@@ -278,6 +306,7 @@ export async function renderProducts(element, params) {
       )
     );
     document.body.appendChild(dlg);
+    syncUnitsPerSetField();
     nameInput.focus();
   }
 
@@ -330,6 +359,9 @@ export async function renderProductDetail(element, params) {
             detailItem('規格', product.spec),
             detailItem('材質', product.material),
             detailItem('計價單位', product.price_unit),
+            ...(product.price_unit === 'set' || product.units_per_set != null
+              ? [detailItem('每組數量', product.units_per_set != null ? `${product.units_per_set} 個` : '—', true)]
+              : []),
             detailItem('安全庫存', String(product.safety_stock ?? 0), true),
             detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
             detailItem('移動平均成本 (TWD)',
@@ -341,13 +373,14 @@ export async function renderProductDetail(element, params) {
         ),
 
         sectionWithTable('歷史進價',
-          ['日期', '供應商', '數量', '單價 (CNY)', '匯率'],
+          ['日期', '供應商', '數量', '單價 (TWD)'],
           [...(history.purchases ?? [])].reverse().map((p) => [
             p.date,
             p.supplier_name,
-            { text: `${p.qty} (${p.price_unit})`, numeric: true },
-            { text: p.unit_price_cny == null ? '—' : money(p.unit_price_cny), numeric: true },
-            { text: p.exchange_rate?.toFixed(2) ?? '—', numeric: true },
+            { text: p.price_unit === 'set' && p.units_per_set
+              ? `${p.qty} (set，每組 ${p.units_per_set} 個)`
+              : `${p.qty} (${p.price_unit})`, numeric: true },
+            { text: p.unit_price_twd == null ? '—' : twdMoney(p.unit_price_twd), numeric: true },
           ]),
           '尚無進貨紀錄。'
         ),

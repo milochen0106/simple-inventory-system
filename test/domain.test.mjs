@@ -15,11 +15,16 @@ test('parseAmount rejects garbage instead of returning NaN', () => {
   assert.throws(() => parseAmountOrThrow('', '數量'), /「數量」不是有效數字/);
 });
 
-test('lineAmount handles per-piece and per-100 pricing identically', () => {
+test('lineAmount handles per-piece, per-100 and per-set pricing', () => {
   // 單價一律以「分」傳入：120元/百個 = 12000 分。
   assert.equal(lineAmount(100, 12000, '100pcs'), 12000); // 100個 × 120元/百個 = 120元
   assert.equal(lineAmount(100, 120, 'pcs'), 12000);      // 100個 × 1.20元/個 = 120元
   assert.equal(lineAmount(300, 12000, '100pcs'), 36000); // 300個 × 120元/百個 = 360元
+  // set：數量為個數，單價為每組價，須給每組內含數量（D3-T1/T2 手算）。
+  assert.equal(lineAmount(500, 1750, 'set', 50), 17500); // 500×1750÷50
+  assert.equal(lineAmount(120, 2500, 'set', 50), 6000); // 120×2500÷50
+  assert.throws(() => lineAmount(500, 1750, 'set'), /每組內含數量/);
+  assert.throws(() => lineAmount(500, 1750, 'set', 0), /每組內含數量/);
 });
 
 test('taxOf rounds half up on the document total', () => {
@@ -34,13 +39,13 @@ test('netFromGross is the inverse of taxOf within one cent', () => {
 });
 
 test('apportion sums exactly to overhead across 3 uneven lines', () => {
-  const items = [{ amountCny: 100 }, { amountCny: 100 }, { amountCny: 100 }];
+  const items = [{ amountTwd: 100 }, { amountTwd: 100 }, { amountTwd: 100 }];
   const parts = apportion(items, 100); // 100/3 除不盡
   assert.equal(parts.reduce((a, b) => a + b, 0), 100);
 });
 
 test('apportion splits evenly when every line amount is zero', () => {
-  const items = [{ amountCny: 0 }, { amountCny: 0 }, { amountCny: 0 }];
+  const items = [{ amountTwd: 0 }, { amountTwd: 0 }, { amountTwd: 0 }];
   const parts = apportion(items, 100); // 不得除以零，且總和仍須精確
   assert.equal(parts.reduce((a, b) => a + b, 0), 100);
   assert.deepEqual(parts, [33, 33, 34]); // 最後一項吸收尾差

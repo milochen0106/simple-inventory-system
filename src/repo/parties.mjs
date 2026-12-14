@@ -2,15 +2,13 @@
 // 兩張表結構相同，對外共用一支 API。表名只從下方常數取得，任何情況都不把使用者輸入拼進 SQL 的表名。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
-import { payableTwd } from '../../shared/domain.mjs';
 
 const PARTY_TABLES = Object.freeze({
   supplier: 'suppliers',
   customer: 'customers',
 });
 
-// 各類型對應的交易單據。供應商應付需在 JS 用 payableTwd 逐行精確換算，
-// 不能在 SQL 用 round(total_cny * exchange_rate)（SQLite 只能做浮點乘法）。
+// 各類型對應的交易單據。金額全台幣分，供應商應付即 purchases.total_twd。
 const PARTY_DOCS = Object.freeze({
   supplier: {
     table: 'purchases',
@@ -84,11 +82,7 @@ function emptySupplierStats() {
 }
 
 /**
- * 一次取回多個供應商的進貨與明細，於 JS 分組後用 payableTwd 計算應付。
- * 兩層 Map 僅為分組，不會對每個供應商各自查詢（避免 N+1）。
- *
- * 舊資料若沒有 purchase_items（例如直接手動 INSERT 的測試資料），
- * 以 total_cny − tax_cny 視為單一貨款列，維持原本的整張換算行為。
+ * 一次取回多個供應商的進貨單頭，於 JS 分組加總應付（total_twd，台幣分）。
  */
 function supplierStatsByParty(db, partyIds, {
   curStart, curEnd, lastStart, lastEnd,
@@ -98,42 +92,19 @@ function supplierStatsByParty(db, partyIds, {
 
   const placeholders = partyIds.map(() => '?').join(', ');
   const rows = db.prepare(`
-    select p.id as purchase_id, p.supplier_id, p.date, p.paid,
-           p.tax_cny, p.total_cny, p.exchange_rate,
-           pi.amount_cny
+    select p.supplier_id, p.date, p.paid, p.total_twd
       from purchases p
-      left join purchase_items pi on pi.purchase_id = p.id
      where p.supplier_id in (${placeholders})
-     order by p.id, pi.id
+     order by p.id
   `).all(...partyIds);
 
-  const docs = new Map();
-  for (const row of rows) {
-    let doc = docs.get(row.purchase_id);
-    if (!doc) {
-      doc = { header: row, amounts: [] };
-      docs.set(row.purchase_id, doc);
-    }
-    if (row.amount_cny != null) doc.amounts.push(Number(row.amount_cny));
-  }
-
-  for (const { header, amounts } of docs.values()) {
-    const taxCny = Number(header.tax_cny);
-    const lineAmountsCny = amounts.length
-      ? amounts
-      : [Number(header.total_cny) - taxCny];
-    const payable = payableTwd({
-      lineAmountsCny,
-      taxCny,
-      rate: Number(header.exchange_rate),
-    });
-
+  for (const header of rows) {
+    const payable = Number(header.total_twd);
     let agg = stats.get(header.supplier_id);
     if (!agg) {
       agg = emptySupplierStats();
       stats.set(header.supplier_id, agg);
     }
-
     agg.total_cents += payable;
     agg.doc_count += 1;
     if (agg.last_doc_date == null || header.date > agg.last_doc_date) {
@@ -366,7 +337,7 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
  * 取得單一供應商 / 客戶，附累計金額與單據筆數。
  *
  * total_cents / unpaid_cents 一律為台幣分：
- *   - 供應商：Σ(含稅貨款 CNY × 匯率)，不含關稅與運費。
+ *   - 供應商：Σ含稅應付 total_twd（台幣分），不含關稅與運費。
  *   - 客戶：Σ(含稅銷貨 TWD)。
  *
  * @param {import('node:sqlite').DatabaseSync} db

@@ -44,6 +44,28 @@ test('D2-T2: seedDemo creates demo data once and records ids; second call refuse
   const recorded = JSON.parse(db.prepare("select value from settings where key = 'demo_seed_ids'").get().value);
   assert.equal(recorded.products.length, 5);
 
+  // 種子進貨全台幣化（Sprint 3）：單價已換算台幣分，P4/P5 本土、其餘海外，
+  // 海外稅率強制歸零（種子傳入 0.05），原幣別僅備註欄 source_*。
+  // 驗算（分）：P1 500×34800=17400000，+關稅運費15000→總成本17415000；
+  // P2 300×66300=19890000，+運費8000→19898000；P3 200×13200=2640000，+12000→2652000；
+  // P4 本土 150×48180=7227000，稅5%=361350，含稅7588350，稅入成本+運費6000→總成本7594350；
+  // P5 本土 250×57200=14300000，稅5%=715000，含稅15015000，稅不入成本→總成本14300000；
+  // P6 50×38080=1904000，+運費3000→1907000。
+  const seedPurchases = db.prepare(`
+    select p.import_mode, p.tax_rate, p.tax_in_cost, p.subtotal_twd, p.tax_twd,
+           p.total_twd, p.total_cost_twd, p.source_currency, p.source_amount,
+           p.source_exchange_rate, pi.unit_price_twd
+      from purchases p join purchase_items pi on pi.purchase_id = p.id
+     order by p.date, p.id`).all();
+  assert.deepEqual(seedPurchases.map((r) => ({ ...r })), [
+    { import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0, subtotal_twd: 17400000, tax_twd: 0, total_twd: 17400000, total_cost_twd: 17415000, source_currency: 'CNY', source_amount: '40000.00', source_exchange_rate: '4.35', unit_price_twd: 34800 },
+    { import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0, subtotal_twd: 19890000, tax_twd: 0, total_twd: 19890000, total_cost_twd: 19898000, source_currency: 'CNY', source_amount: '45000.00', source_exchange_rate: '4.42', unit_price_twd: 66300 },
+    { import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0, subtotal_twd: 2640000, tax_twd: 0, total_twd: 2640000, total_cost_twd: 2652000, source_currency: 'CNY', source_amount: '6000.00', source_exchange_rate: '4.40', unit_price_twd: 13200 },
+    { import_mode: 'local', tax_rate: 0.05, tax_in_cost: 1, subtotal_twd: 7227000, tax_twd: 361350, total_twd: 7588350, total_cost_twd: 7594350, source_currency: 'CNY', source_amount: '16500.00', source_exchange_rate: '4.38', unit_price_twd: 48180 },
+    { import_mode: 'local', tax_rate: 0.05, tax_in_cost: 0, subtotal_twd: 14300000, tax_twd: 715000, total_twd: 15015000, total_cost_twd: 14300000, source_currency: 'CNY', source_amount: '32500.00', source_exchange_rate: '4.40', unit_price_twd: 57200 },
+    { import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0, subtotal_twd: 1904000, tax_twd: 0, total_twd: 1904000, total_cost_twd: 1907000, source_currency: 'CNY', source_amount: '4250.00', source_exchange_rate: '4.48', unit_price_twd: 38080 },
+  ]);
+
   assert.throws(() => seedDemo(db), (err) => err instanceof AppError && err.code === 'CONFLICT');
   assert.equal(count(db, 'products'), 5);
   assert.equal(count(db, 'sales'), 8);
@@ -62,9 +84,9 @@ test('D2-T2b: real data survives a server restart; no demo data is added on rest
   const productId = (await (await post('/api/products', { name: '真實商品', spec: 'R-1' })).json()).data.id;
   const supplierId = (await (await post('/api/suppliers', { name: '真實供應商', payment_type: 'monthly' })).json()).data.id;
   const purchaseRes = await post('/api/purchases', {
-    supplier_id: supplierId, date: '2026-12-02', exchange_rate: 1, tax_rate: 0,
+    supplier_id: supplierId, date: '2026-12-02', import_mode: 'overseas', tax_rate: 0,
     tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: productId, qty: 3, price_unit: 'pcs', unit_price_cny: 100 }],
+    items: [{ product_id: productId, qty: 3, price_unit: 'pcs', unit_price_twd: 100 }],
   });
   assert.equal(purchaseRes.status, 200);
   await server.close();
@@ -94,9 +116,9 @@ test('D2-T3: clearSeedData deletes only demo rows, keeps real data, and reports 
   const realProduct = createProduct(db, { name: '真實商品', spec: 'R-1' });
   const realSupplier = createParty(db, 'supplier', { name: '真實供應商' });
   createPurchase(db, {
-    supplier_id: realSupplier, date: '2026-10-01', exchange_rate: 1, tax_rate: 0,
+    supplier_id: realSupplier, date: '2026-10-01', import_mode: 'overseas', tax_rate: 0,
     tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: realProduct, qty: 3, price_unit: 'pcs', unit_price_cny: 100 }],
+    items: [{ product_id: realProduct, qty: 3, price_unit: 'pcs', unit_price_twd: 100 }],
   });
 
   const backupDir = tmpBackupDir();
@@ -154,9 +176,9 @@ test('D2-T5: clear refuses when a real document falls inside a demo party locked
   const realProduct = createProduct(db, { name: '真實商品', spec: 'R-2' });
   const realSupplier = createParty(db, 'supplier', { name: '真實供應商' });
   createPurchase(db, {
-    supplier_id: realSupplier, date: '2026-10-01', exchange_rate: 1, tax_rate: 0,
+    supplier_id: realSupplier, date: '2026-10-01', import_mode: 'overseas', tax_rate: 0,
     tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    items: [{ product_id: realProduct, qty: 5, price_unit: 'pcs', unit_price_cny: 100 }],
+    items: [{ product_id: realProduct, qty: 5, price_unit: 'pcs', unit_price_twd: 100 }],
   });
   // 真實銷貨：示範客戶台中精密工業，日期落在已開立的示範帳單期間 2026-09-26～2026-10-25。
   // 正常 API 會被期間鎖定擋下，故以直接寫入模擬「帳單開立前已存在」的真實單據。
@@ -209,7 +231,7 @@ test('demo data includes products with moving average cost from multiple purchas
   const db = openDb();
   seedDemo(db);
 
-  // O-Ring 有兩筆進貨（匯率 4.35 和 4.48），可驗證移動平均成本
+  // O-Ring 有兩筆進貨（台幣單價 34800 與 38080 分/個，備註匯率 4.35／4.48），驗證移動平均成本
   const product = db.prepare(
     'select id, name, stock_qty, avg_cost_twd from products where name = ?',
   ).get('O-Ring');
@@ -224,9 +246,12 @@ test('demo data includes products with moving average cost from multiple purchas
   `).all(product.id);
 
   const costs = landedCosts.map((r) => r.cost);
-  assert.ok(costs.length >= 2, `預期至少 2 個不同進貨成本，實際：${JSON.stringify(costs)}`);
-  assert.ok(Number(product.stock_qty) > 0, '移動平均後庫存應大於 0');
-  assert.ok(Number(product.avg_cost_twd) > 0, '移動平均成本應大於 0');
+  // 到岸成本：P1 (17400000+15000)÷500=34830；P6 (1904000+3000)÷50=38140（台幣分/個）。
+  assert.deepEqual(costs, [34830, 38140]);
+  // 庫存：500 −200(S1) +50(P6) −80(S6) = 270。
+  // 平均成本：P6 後 (300×34830 + 50×38140)÷350 = 35302.857… → halfUp 35303，銷貨不改平均。
+  assert.equal(Number(product.stock_qty), 270);
+  assert.equal(Number(product.avg_cost_twd), 35303);
 });
 
 test('demo data includes one prepaid supplier whose purchases are paid', () => {

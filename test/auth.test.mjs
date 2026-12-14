@@ -143,9 +143,10 @@ test('D1 authentication acceptance (D1-T1 to D1-T9)', async (t) => {
       customerId = (await (await post('/api/customers', { name: '成本客戶' }, adminCookie)).json()).data.id;
       productId = (await (await post('/api/products', { name: '成本商品', spec: 'C-1' }, adminCookie)).json()).data.id;
       const purchase = await post('/api/purchases', {
-        supplier_id: supplierId, date: '2026-12-02', exchange_rate: 4.35, tax_rate: 0,
+        supplier_id: supplierId, date: '2026-12-02', import_mode: 'overseas', tax_rate: 0,
         tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-        items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_cny: 8000 }],
+        // 舊 CNY 8000 分 × 匯率 4.35 = 台幣 34800 分/個。
+        items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_twd: 34800 }],
       }, adminCookie);
       assert.equal(purchase.status, 200);
       purchaseId = (await purchase.json()).data.id;
@@ -172,7 +173,7 @@ test('D1 authentication acceptance (D1-T1 to D1-T9)', async (t) => {
       assert.notEqual(product.stock_qty, null);
 
       const purchase = await (await get(`/api/purchases/${purchaseId}`, readerCookie)).json();
-      assert.equal(purchase.data.items[0].unit_price_cny, null);
+      assert.equal(purchase.data.items[0].unit_price_twd, null);
       assert.equal(purchase.data.items[0].landed_unit_cost_twd, null);
       assert.equal(purchase.data.header.total_cost_twd, null);
       assert.notEqual(purchase.data.header.doc_no, null);
@@ -185,6 +186,7 @@ test('D1 authentication acceptance (D1-T1 to D1-T9)', async (t) => {
       const dash = await (await get('/api/dashboard', readerCookie)).json();
       assert.equal(dash.data.gross_profit, null);
       assert.equal(dash.data.margin, null);
+      assert.equal(dash.data.purchases.net, null);
       assert.equal(dash.data.purchases.net_twd, null);
       assert.notEqual(dash.data.sales.net, null);
 
@@ -213,7 +215,7 @@ test('D1 authentication acceptance (D1-T1 to D1-T9)', async (t) => {
       // 同一份資料，管理者仍看到完整成本。
       const adminPurchase = await (await get(`/api/purchases/${purchaseId}`, adminCookie)).json();
       assert.ok(Number(adminPurchase.data.header.total_cost_twd) > 0);
-      assert.ok(Number(adminPurchase.data.items[0].unit_price_cny) > 0);
+      assert.ok(Number(adminPurchase.data.items[0].unit_price_twd) > 0);
     });
 
     await t.test('D1-T5: operator cannot manage users or backups; admin can', async () => {

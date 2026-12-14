@@ -23,7 +23,7 @@ test('parseAmountOrThrow parses numeric 1.005 as exactly 101 cents', () => {
   assert.equal(domain.parseAmountOrThrow(-1.005), -101);
 });
 
-test('mulHalfUp converts 50 cents at exchange rate 4.35 to 218 TWD cents', () => {
+test('mulHalfUp multiplies 50 cents by 4.35 to exactly 218 cents', () => {
   assert.equal(domain.mulHalfUp(50, 4.35), 218);
   assert.equal(domain.mulHalfUp(4.35, 50), 218);
 });
@@ -52,7 +52,7 @@ test('mulHalfUp matches exact decimal arithmetic for random amounts and rates', 
 
   for (let i = 0; i < 500; i++) {
     const amountCents = Math.floor(nextRandom() * 1_000_000_000);
-    // 匯率取三位小數的整數分子，例如 4350/1000 = 4.35。
+    // 倍率取三位小數的整數分子，例如 4350/1000 = 4.35。
     const rateThousandths = 1 + Math.floor(nextRandom() * 19999);
     const rate = rateThousandths / 1000;
     const expected = Number(halfUpDivideBigInt(
@@ -67,39 +67,50 @@ test('mulHalfUp matches exact decimal arithmetic for random amounts and rates', 
   }
 });
 
-test('purchase uses exact rate multiplication for goods and tax-in-cost', () => {
+test('purchase TWD totals are exact; overseas forces tax to zero, local tax enters cost', () => {
   const db = openDb();
-  const supplierId = createParty(db, 'supplier', { name: '匯率測試供應商' });
-  const productId = createProduct(db, { name: '匯率測試品' });
+  const supplierId = createParty(db, 'supplier', { name: '台幣測試供應商' });
+  const productId = createProduct(db, { name: '台幣測試品' });
 
-  // 50 分 × 4.35 = 217.5 → 218（浮點乘法會得到 217）。
+  // 等值台幣 fixture：舊 50 分 × 4.35 = 217.5 → 218 台幣分。
+  // 海外單即使送 tax_rate/tax_in_cost，後端強制歸零（D4-2）。
   const goodsOnly = createPurchase(db, {
     supplier_id: supplierId,
     date: '2026-12-06',
-    exchange_rate: 4.35,
-    tax_rate: 0,
-    tax_in_cost: 0,
-    customs_duty_twd: 0,
-    freight_twd: 0,
-    items: [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 50 }],
-  });
-  const goodsDoc = getPurchase(db, goodsOnly.id);
-  assert.equal(goodsDoc.header.total_cost_twd, 218);
-  assert.equal(goodsDoc.items[0].landed_unit_cost_twd, 218);
-
-  // 稅額 50 分 × 4.35 = 218，另加貨款 1000 分 × 4.35 = 4350。
-  const taxed = createPurchase(db, {
-    supplier_id: supplierId,
-    date: '2026-12-06',
-    exchange_rate: 4.35,
+    import_mode: 'overseas',
     tax_rate: 0.05,
     tax_in_cost: 1,
     customs_duty_twd: 0,
     freight_twd: 0,
-    items: [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_cny: 1000 }],
+    items: [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 218 }],
+  });
+  const goodsDoc = getPurchase(db, goodsOnly.id);
+  assert.equal(goodsDoc.header.import_mode, 'overseas');
+  assert.equal(goodsDoc.header.tax_rate, 0);
+  assert.equal(goodsDoc.header.tax_in_cost, 0);
+  assert.equal(goodsDoc.header.subtotal_twd, 218);
+  assert.equal(goodsDoc.header.tax_twd, 0);
+  assert.equal(goodsDoc.header.total_twd, 218);
+  assert.equal(goodsDoc.header.total_cost_twd, 218);
+  assert.equal(goodsDoc.items[0].landed_unit_cost_twd, 218);
+
+  // 等值台幣 fixture：舊貨款 1000 分 × 4.35 = 4350；本土稅額
+  // halfUp(4350 × 5%) = halfUp(217.5) = 218，稅入成本總成本 4350 + 218。
+  const taxed = createPurchase(db, {
+    supplier_id: supplierId,
+    date: '2026-12-06',
+    import_mode: 'local',
+    tax_rate: 0.05,
+    tax_in_cost: 1,
+    customs_duty_twd: 0,
+    freight_twd: 0,
+    items: [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 4350 }],
   });
   const taxedDoc = getPurchase(db, taxed.id);
-  assert.equal(taxedDoc.header.tax_cny, 50);
+  assert.equal(taxedDoc.header.import_mode, 'local');
+  assert.equal(taxedDoc.header.subtotal_twd, 4350);
+  assert.equal(taxedDoc.header.tax_twd, 218);
+  assert.equal(taxedDoc.header.total_twd, 4350 + 218);
   assert.equal(taxedDoc.header.total_cost_twd, 4350 + 218);
   assert.equal(taxedDoc.items[0].landed_unit_cost_twd, 4350 + 218);
 });

@@ -1,6 +1,6 @@
 // 銷貨紀錄頁與銷貨單表單（spec §8.5）。
 import { api } from '../lib/api.mjs';
-import { el, money, mount, twdMoney, createSearchableSelect, lineItemCell, confirmDialog } from '../lib/dom.mjs';
+import { el, money, twdMoney, createSearchableSelect, lineItemCell, confirmDialog } from '../lib/dom.mjs';
 import {
   lineAmount, taxOf, netFromGross, parseAmountOrThrow, qtyToMilli,
 } from '../../shared/domain.mjs';
@@ -38,7 +38,9 @@ export function buildSaleTotals(form) {
   const { tax_rate: taxRate, items = [] } = form;
 
   const lineItems = items.map((item) => {
-    const amountTwd = lineAmount(Number(item.qty), Number(item.unit_price_twd), item.price_unit);
+    const amountTwd = lineAmount(
+      Number(item.qty), Number(item.unit_price_twd), item.price_unit, item.units_per_set ?? null,
+    );
     return { ...item, amount_twd: amountTwd };
   });
 
@@ -89,6 +91,10 @@ export function validateSaleForm(form, stockMap = {}) {
       if (!Number.isFinite(price) || price < 0) {
         errors.push(`第 ${i + 1} 列單價不可為負`);
       }
+    }
+    if (item.price_unit === 'set'
+      && !(Number.isInteger(Number(item.units_per_set)) && Number(item.units_per_set) > 0)) {
+      errors.push(`第 ${i + 1} 列以 set 計價時，商品須先設定每組數量`);
     }
   }
 
@@ -325,15 +331,22 @@ export async function renderSaleForm(element, params) {
   function addItemRow(item = {}) {
     const { container: productContainer, select: productSelect, setValue: setProductValue } = createSearchableSelect(
       '搜尋並選擇商品…',
-      ...products.map((p) => el('option', { value: p.id, 'data-stock': Number(p.stock_qty ?? 0), 'data-unit': p.price_unit || 'pcs' }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`))
+      ...products.map((p) => el('option', {
+        value: p.id,
+        'data-stock': Number(p.stock_qty ?? 0),
+        'data-unit': p.price_unit || 'pcs',
+        'data-units-per-set': p.units_per_set ?? '',
+      }, `${p.name}${p.spec ? `（${p.spec}）` : ''}`))
     );
     const stockHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
     const unitSelect = el('select', {},
       el('option', { value: 'pcs' }, 'pcs（每個）'),
-      el('option', { value: 'set' }, 'set（每組）')
+      el('option', { value: 'set' }, 'set（每組）'),
+      el('option', { value: '100pcs' }, '100pcs（每百個）')
     );
+    const setHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
     const amountDisplay = el('span', { class: 'mono line-item-subtotal', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
       type: 'button',
@@ -350,7 +363,7 @@ export async function renderSaleForm(element, params) {
       lineItemCell('商品', productContainer, stockHint),
       lineItemCell('數量', qtyInput),
       lineItemCell('單價 (TWD)', priceInput),
-      lineItemCell('單位', unitSelect),
+      lineItemCell('單位', unitSelect, setHint),
       lineItemCell('小計', amountDisplay),
       el('div', { class: 'line-item-actions' }, removeBtn),
     );
@@ -360,6 +373,7 @@ export async function renderSaleForm(element, params) {
       qty: item.qty || '',
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
+      units_per_set: item.units_per_set ?? null,
     };
 
     function updateStockHint() {
@@ -372,11 +386,28 @@ export async function renderSaleForm(element, params) {
       stockHint.style.color = stock > 0 ? 'var(--muted)' : 'var(--danger)';
     }
 
+    // 每組數量取自所選商品主檔；編輯既有單且商品已不在清單時退回明細快照。
+    function refreshUnitsPerSet() {
+      const product = products.find((p) => String(p.id) === String(productSelect.value));
+      if (product) rowData.units_per_set = product.units_per_set ?? null;
+      if (unitSelect.value === 'set') {
+        setHint.textContent = rowData.units_per_set
+          ? `每組 ${rowData.units_per_set} 個，數量請填個數`
+          : '此商品未設定每組數量，請先至商品資料補填';
+        setHint.style.color = rowData.units_per_set ? 'var(--muted)' : 'var(--danger)';
+      } else {
+        setHint.textContent = '';
+      }
+    }
+
     function updateAmount() {
+      refreshUnitsPerSet();
       try {
         const qty = Number(qtyInput.value);
         const unitCents = resolveNetUnitPriceCents(priceInput.value);
-        const amt = qty > 0 ? lineAmount(qty, unitCents, unitSelect.value) : 0;
+        const amt = qty > 0
+          ? lineAmount(qty, unitCents, unitSelect.value, rowData.units_per_set ?? null)
+          : 0;
         amountDisplay.textContent = money(amt);
         rowData.amount_twd = amt;
       } catch {
@@ -443,6 +474,7 @@ export async function renderSaleForm(element, params) {
           ...it,
           qty: Number(it.qty || 0),
           unit_price_twd: resolveNetUnitPriceCents(it.unit_price_twd),
+          units_per_set: it.units_per_set ?? null,
         })),
       };
       const t = buildSaleTotals(form);
@@ -519,7 +551,10 @@ export async function renderSaleForm(element, params) {
         return;
       }
 
-      const validation = validateSaleForm(formData, stockMap);
+      const validation = validateSaleForm({
+        ...formData,
+        items: formData.items.map((item, i) => ({ ...item, units_per_set: itemsRows[i]?.units_per_set ?? null })),
+      }, stockMap);
       if (!validation.ok) {
         errorBox.textContent = '銷貨有誤：' + validation.errors.join('；');
         errorBox.style.display = 'block';
