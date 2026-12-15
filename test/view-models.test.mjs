@@ -66,7 +66,7 @@ test('buildPurchaseTotals matches the spec example exactly', () => {
   const t = buildPurchaseTotals({
     import_mode: 'overseas', tax_rate: 0, tax_in_cost: false,
     customs_duty_twd: 30000, freight_twd: 15000,
-    items: [{ qty: 500, unit_price_twd: 52200, price_unit: '100pcs' }],
+    items: [{ qty: 500, unit_price_twd: 522, price_unit: 'pcs' }],
   });
   assert.equal(t.subtotal_twd, 261000);
   assert.equal(t.total_cost_twd, 306000);
@@ -120,7 +120,7 @@ test('form accepts valid purchase', () => {
 test('buildSaleTotals computes tax on the document total', () => {
   const t = buildSaleTotals({ tax_rate: 0.05, items: [
     { qty: 500, unit_price_twd: 120, price_unit: 'pcs' },
-    { qty: 300, unit_price_twd: 12000, price_unit: '100pcs' },
+    { qty: 300, unit_price_twd: 120, price_unit: 'pcs' },
   ]});
   assert.equal(t.subtotal_twd, 96000);
   assert.equal(t.tax_twd, 4800);

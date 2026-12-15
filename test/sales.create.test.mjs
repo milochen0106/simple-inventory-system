@@ -42,7 +42,7 @@ function receiveLot(db, supplierId, productId, {
       {
         product_id: productId,
         qty,
-        price_unit: '100pcs',
+        price_unit: 'pcs',
         unit_price_twd: unitPriceTwd,
       },
     ],
@@ -59,14 +59,14 @@ function seedMovingAverageStock(db, supplierId, productId) {
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08',
     qty: 500,
-    unitPriceTwd: 52200,
+    unitPriceTwd: 522,
     overhead: 45000,
   });
   receiveLot(db, supplierId, productId, {
     date: '2026-11-18',
     qty: 300,
-    unitPriceTwd: 65250,
-    overhead: 750,
+    unitPriceTwd: 652,
+    overhead: 900,
   });
   const p = getProduct(db, productId);
   assert.equal(p.stock_qty, 800);
@@ -92,10 +92,10 @@ function count(db, table) {
 test('sale dated between purchases uses the chronological average cost', () => {
   const { db, supplierId, customerId, productId } = setup();
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-18', qty: 100, unitPriceTwd: 43500,
+    date: '2026-10-18', qty: 100, unitPriceTwd: 435,
   });
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-18', qty: 100, unitPriceTwd: 87000,
+    date: '2026-11-18', qty: 100, unitPriceTwd: 870,
   });
   const sale = createSale(db, payload(customerId, [
     { product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 800 },
@@ -179,7 +179,7 @@ test('insufficient stock blocked with CONFLICT; no partial writes (same product 
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08',
     qty: 420,
-    unitPriceTwd: 43500,
+    unitPriceTwd: 435,
   });
 
   const err = captureError(() => createSale(db, payload(customerId, [
@@ -244,13 +244,13 @@ test('computes tax on the document total (avg cost model)', () => {
   const { db, supplierId, customerId, productId } = setup();
   seedMovingAverageStock(db, supplierId, productId);
 
-  // 100pcs 報價：120 個 × 80000 分/100 個 = 96000 分。
+  // pcs 報價：120 個 × 800 分/個 = 96000 分。
   const created = createSale(db, payload(customerId, [
     {
       product_id: productId,
       qty: 120,
-      price_unit: '100pcs',
-      unit_price_twd: 80000,
+      price_unit: 'pcs',
+      unit_price_twd: 800,
     },
   ]));
 

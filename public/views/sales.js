@@ -6,6 +6,7 @@ import {
 } from '../../shared/domain.mjs';
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
+import { createSetComponentsEditor } from '../lib/set-components-editor.mjs';
 import { paymentBadge, paymentSection, taxRateSelect } from './_payments.js';
 
 /** 建立銷貨列表 API 查詢字串（純函式）。 */
@@ -48,7 +49,7 @@ export function buildSaleTotals(form) {
 
   const lineItems = items.map((item) => {
     const amountTwd = lineAmount(
-      Number(item.qty), Number(item.unit_price_twd), item.price_unit, item.units_per_set ?? null,
+      Number(item.qty), Number(item.unit_price_twd), item.price_unit,
     );
     return { ...item, amount_twd: amountTwd };
   });
@@ -93,7 +94,19 @@ export function validateSaleForm(form, stockMap = {}) {
       errors.push(`第 ${i + 1} 列數量最多只能有 3 位小數`);
       continue;
     }
-    demandByProduct.set(pid, (demandByProduct.get(pid) ?? 0) + qtyMilli);
+    if (item.price_unit === 'set') {
+      if (!item.components?.length) {
+        errors.push(`第 ${i + 1} 列 set 未定義組成零件`);
+      } else {
+        for (const c of item.components) {
+          const needMilli = (qtyMilli * qtyToMilli(Number(c.qty_per_set), '每組用量')) / 1000;
+          demandByProduct.set(c.component_product_id,
+            (demandByProduct.get(c.component_product_id) ?? 0) + needMilli);
+        }
+      }
+    } else {
+      demandByProduct.set(pid, (demandByProduct.get(pid) ?? 0) + qtyMilli);
+    }
 
     if (item.unit_price_twd !== undefined && item.unit_price_twd !== '') {
       const price = Number(item.unit_price_twd);
@@ -101,9 +114,8 @@ export function validateSaleForm(form, stockMap = {}) {
         errors.push(`第 ${i + 1} 列單價不可為負`);
       }
     }
-    if (item.price_unit === 'set'
-      && !(Number.isInteger(Number(item.units_per_set)) && Number(item.units_per_set) > 0)) {
-      errors.push(`第 ${i + 1} 列以 set 計價時，商品須先設定每組數量`);
+    if (item.price_unit && !['pcs', 'set'].includes(item.price_unit)) {
+      errors.push(`第 ${i + 1} 列計價單位僅 pcs 或 set（100pcs 已移除）`);
     }
   }
 
@@ -367,23 +379,32 @@ export async function renderSaleForm(element, params) {
     const picker = createProductPicker({
       onSelect: (product) => {
         rowData.product_id = product?.id ?? '';
+        rowData.product_type = product?.product_type ?? 'part';
         rowData.stock_qty = product?.stock_qty ?? null;
+        rowData.buildable_qty = product?.buildable_qty ?? null;
         if (product?.price_unit) {
           unitSelect.value = product.price_unit;
           rowData.price_unit = unitSelect.value;
         }
+        if (rowData.product_type === 'set') {
+          componentsEditor.setComponents(product?.components ?? []);
+          componentsWrap.style.display = '';
+        } else {
+          componentsEditor.setComponents([]);
+          componentsWrap.style.display = 'none';
+        }
         updateStockHint();
         updateAmount();
+        if (product) resolvePriceForRow(rowData);
       },
     });
     const productContainer = picker.container;
     const stockHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
     const qtyInput = el('input', { type: 'text', placeholder: '數量' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
-    const unitSelect = el('select', {},
+    const unitSelect = el('select', { disabled: true, 'aria-label': '單位（依商品類型）' },
       el('option', { value: 'pcs' }, 'pcs（每個）'),
-      el('option', { value: 'set' }, 'set（每組）'),
-      el('option', { value: '100pcs' }, '100pcs（每百個）')
+      el('option', { value: 'set' }, 'set（每組）')
     );
     const setHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', marginTop: '2px', display: 'block' } });
     const amountDisplay = el('span', { class: 'mono line-item-subtotal', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
@@ -398,54 +419,63 @@ export async function renderSaleForm(element, params) {
       },
     }, '刪除');
 
-    const rowEl = el('div', { class: 'line-item-row' },
-      lineItemCell('商品', productContainer, stockHint),
-      lineItemCell('數量', qtyInput),
-      lineItemCell('單價 (TWD)', priceInput),
-      lineItemCell('單位', unitSelect, setHint),
-      lineItemCell('小計', amountDisplay),
-      el('div', { class: 'line-item-actions' }, removeBtn),
+    const componentsEditor = createSetComponentsEditor(item.components ?? [], {
+      onChange: () => updateAmount(),
+    });
+    const componentsWrap = el('div', {
+      style: { display: item.price_unit === 'set' ? '' : 'none', margin: '4px 0 10px' },
+    }, componentsEditor.element);
+    const rowEl = el('div', {},
+      el('div', { class: 'line-item-row' },
+        lineItemCell('商品', productContainer, stockHint),
+        lineItemCell('數量', qtyInput),
+        lineItemCell('單價 (TWD)', priceInput),
+        lineItemCell('單位', unitSelect, setHint),
+        lineItemCell('小計', amountDisplay),
+        el('div', { class: 'line-item-actions' }, removeBtn),
+      ),
+      componentsWrap,
     );
 
     const rowData = {
       product_id: item.product_id || '',
+      product_type: item.product_type || (item.price_unit === 'set' ? 'set' : 'part'),
       qty: item.qty || '',
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
-      units_per_set: item.units_per_set ?? null,
       stock_qty: item.product_stock_qty ?? null,
+      buildable_qty: item.buildable_qty ?? null,
+      componentsEditor,
+      priceInput,
+      qtyInput,
+      updateStockHint: null,
     };
 
     function updateStockHint() {
+      if (rowData.product_type === 'set') {
+        const buildable = rowData.buildable_qty;
+        stockHint.textContent = buildable != null ? `可組 ${buildable} 組` : '';
+        stockHint.style.color = buildable > 0 ? 'var(--muted)' : 'var(--danger)';
+        setHint.textContent = '數量請填組數，組成可臨時調整';
+        return;
+      }
       const pid = Number(rowData.product_id);
       const baseMilli = qtyToMilli(Number(rowData.stock_qty ?? 0), '庫存');
       const originalMilli = Number(originalQtyByProduct.get(pid) ?? 0);
       const stock = (baseMilli + originalMilli) / 1000;
       stockHint.textContent = stock > 0 ? `可出貨 ${stock} 個` : '無庫存';
       stockHint.style.color = stock > 0 ? 'var(--muted)' : 'var(--danger)';
+      setHint.textContent = '';
     }
-
-    // 每組數量取自所選商品主檔；編輯既有單且商品已不在清單時退回明細快照。
-    function refreshUnitsPerSet() {
-      const product = picker.getProduct();
-      if (product) rowData.units_per_set = product.units_per_set ?? null;
-      if (unitSelect.value === 'set') {
-        setHint.textContent = rowData.units_per_set
-          ? `每組 ${rowData.units_per_set} 個，數量請填個數`
-          : '此商品未設定每組數量，請先至商品資料補填';
-        setHint.style.color = rowData.units_per_set ? 'var(--muted)' : 'var(--danger)';
-      } else {
-        setHint.textContent = '';
-      }
-    }
+    rowData.updateStockHint = updateStockHint;
 
     function updateAmount() {
-      refreshUnitsPerSet();
+      componentsEditor.refreshWarnings(Number(qtyInput.value) || 1);
       try {
         const qty = Number(qtyInput.value);
         const unitCents = resolveNetUnitPriceCents(priceInput.value);
         const amt = qty > 0
-          ? lineAmount(qty, unitCents, unitSelect.value, rowData.units_per_set ?? null)
+          ? lineAmount(qty, unitCents, unitSelect.value)
           : 0;
         amountDisplay.textContent = money(amt);
         rowData.amount_twd = amt;
@@ -467,7 +497,7 @@ export async function renderSaleForm(element, params) {
         spec: item.product_spec ?? null,
         sku: item.product_sku ?? null,
         price_unit: item.product_price_unit || item.price_unit || 'pcs',
-        units_per_set: item.product_units_per_set ?? item.units_per_set ?? null,
+        product_type: item.product_type || (item.price_unit === 'set' ? 'set' : 'part'),
         stock_qty: item.product_stock_qty ?? null,
       });
       rowData.product_id = item.product_id;
@@ -482,6 +512,29 @@ export async function renderSaleForm(element, params) {
     itemsRows.push(rowData);
     return rowData;
   }
+
+  // SET-9：選客戶/商品自動帶入客戶別價格（無設定帶預設價），可手動覆寫。
+  async function resolvePriceForRow(row) {
+    if (!row.product_id || !customerSelect.value) return;
+    try {
+      const resolved = await api.get(
+        `/api/customer-prices/resolve?customer_id=${customerSelect.value}&product_id=${row.product_id}`,
+      );
+      if (resolved?.price_twd == null) return;
+      let cents = Number(resolved.price_twd);
+      if (taxModeSelect.value === 'gross') {
+        cents += taxOf(cents, Number(taxRateInput.value || 0));
+      }
+      row.unit_price_twd = centsToInput(cents);
+      if (row.priceInput) row.priceInput.value = row.unit_price_twd;
+      row.updateAmount?.();
+    } catch {
+      // 帶價失敗不阻擋手動輸入
+    }
+  }
+  customerSelect.addEventListener('change', () => {
+    for (const row of itemsRows) resolvePriceForRow(row);
+  });
 
   const totalsDisplay = el('div', { class: 'totals-bar' },
     totalItem('未稅', '0.00', 't-sub'),
@@ -502,7 +555,6 @@ export async function renderSaleForm(element, params) {
           ...it,
           qty: Number(it.qty || 0),
           unit_price_twd: resolveNetUnitPriceCents(it.unit_price_twd),
-          units_per_set: it.units_per_set ?? null,
         })),
       };
       const t = buildSaleTotals(form);
@@ -559,10 +611,19 @@ export async function renderSaleForm(element, params) {
       const stockMap = {};
       for (const it of itemsRows) {
         if (!it.product_id) continue;
-        stockMap[it.product_id] = (
-          qtyToMilli(Number(it.stock_qty ?? 0), '庫存')
-          + Number(originalQtyByProduct.get(Number(it.product_id)) ?? 0)
-        ) / 1000;
+        if (it.product_type === 'set') {
+          for (const c of it.componentsEditor.getComponentsWithStock()) {
+            stockMap[c.component_product_id] = (
+              qtyToMilli(Number(c.stock_qty ?? 0), '庫存')
+              + Number(originalQtyByProduct.get(c.component_product_id) ?? 0)
+            ) / 1000;
+          }
+        } else {
+          stockMap[it.product_id] = (
+            qtyToMilli(Number(it.stock_qty ?? 0), '庫存')
+            + Number(originalQtyByProduct.get(Number(it.product_id)) ?? 0)
+          ) / 1000;
+        }
       }
 
       let formData;
@@ -580,6 +641,8 @@ export async function renderSaleForm(element, params) {
             qty: Number(it.qty),
             price_unit: it.price_unit,
             unit_price_twd: resolveNetUnitPriceCents(it.unit_price_twd),
+            ...(it.product_type === 'set'
+              ? { components: it.componentsEditor.getComponents() } : {}),
           })),
         };
       } catch (err) {
@@ -588,10 +651,7 @@ export async function renderSaleForm(element, params) {
         return;
       }
 
-      const validation = validateSaleForm({
-        ...formData,
-        items: formData.items.map((item, i) => ({ ...item, units_per_set: itemsRows[i]?.units_per_set ?? null })),
-      }, stockMap);
+      const validation = validateSaleForm(formData, stockMap);
       if (!validation.ok) {
         errorBox.textContent = '銷貨有誤：' + validation.errors.join('；');
         errorBox.style.display = 'block';
@@ -688,11 +748,22 @@ export async function renderSaleForm(element, params) {
       // 以千分之一整數累加原單數量，避免 0.1 + 0.2 的浮點殘差。
       originalQtyByProduct.clear();
       for (const item of sale.items || []) {
-        originalQtyByProduct.set(
-          item.product_id,
-          (originalQtyByProduct.get(item.product_id) ?? 0)
-            + qtyToMilli(Number(item.qty), '數量'),
-        );
+        if (item.components?.length) {
+          for (const c of item.components) {
+            const milli = (qtyToMilli(Number(item.qty), '數量')
+              * qtyToMilli(Number(c.qty_per_set), '每組用量')) / 1000;
+            originalQtyByProduct.set(
+              c.component_product_id,
+              (originalQtyByProduct.get(c.component_product_id) ?? 0) + milli,
+            );
+          }
+        } else {
+          originalQtyByProduct.set(
+            item.product_id,
+            (originalQtyByProduct.get(item.product_id) ?? 0)
+              + qtyToMilli(Number(item.qty), '數量'),
+          );
+        }
       }
 
       itemsContainer.replaceChildren();

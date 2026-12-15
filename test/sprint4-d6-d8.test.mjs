@@ -85,7 +85,7 @@ test('D6: v8 indexes exist and v7 database migrates to current', () => {
     PRAGMA user_version = 7;
   `);
   migrate(db);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 10);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 11);
   assert.ok(db.prepare(
     "select name from sqlite_master where type = 'table' and name = 'idempotency_keys'",
   ).get());
@@ -119,7 +119,7 @@ test('Sprint 4 HTTP: pagination meta, 413, idempotency, large document', async (
     const customer = await (await post('/api/customers', { name: '冪等客戶' })).json();
     const setProduct = await (await post('/api/products', {
       name: '搜尋油封', spec: '27*35*5', material: 'NBR',
-      price_unit: 'set', units_per_set: 50,
+      product_type: 'part', price_unit: 'pcs',
     })).json();
     const supplierId = supplier.data.id;
     const customerId = customer.data.id;
@@ -130,8 +130,8 @@ test('Sprint 4 HTTP: pagination meta, 413, idempotency, large document', async (
       assert.equal(res.status, 200);
       const body = await res.json();
       assert.equal(body.data.length, 1);
-      assert.equal(body.data[0].units_per_set, 50);
-      assert.equal(body.data[0].price_unit, 'set');
+      assert.equal(body.data[0].product_type, 'part');
+      assert.equal(body.data[0].price_unit, 'pcs');
       assert.deepEqual(body.meta, { total: 1, page: 1, page_size: 20, total_pages: 1 });
 
       for (const bad of ['page=0', 'page_size=201', 'page=abc', 'page_size=0']) {
@@ -147,7 +147,7 @@ test('Sprint 4 HTTP: pagination meta, 413, idempotency, large document', async (
     const purchaseBody = {
       supplier_id: supplierId, date: '2026-12-03', import_mode: 'overseas',
       tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 2500,
-      items: [{ product_id: productId, qty: 500, price_unit: 'set', unit_price_twd: 1750 }],
+      items: [{ product_id: productId, qty: 500, price_unit: 'pcs', unit_price_twd: 35 }],
     };
 
     await t.test('D8-T3: idempotent purchase replay and conflict', async () => {
@@ -174,7 +174,7 @@ test('Sprint 4 HTTP: pagination meta, 413, idempotency, large document', async (
     await t.test('D8-T3: idempotent sale replay', async () => {
       const saleBody = {
         customer_id: customerId, date: '2026-12-04', tax_rate: 0.05,
-        items: [{ product_id: productId, qty: 120, price_unit: 'set', unit_price_twd: 2500 }],
+        items: [{ product_id: productId, qty: 120, price_unit: 'pcs', unit_price_twd: 50 }],
       };
       const key = 'test-key-sale-1';
       const first = await (await post('/api/sales', saleBody, { 'Idempotency-Key': key })).json();

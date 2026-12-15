@@ -3,7 +3,7 @@
 -- 規則：
 --   1. 金額一律為整數，單位為台幣「分」，避免浮點誤差。
 --   2. 日期一律為 TEXT，格式 YYYY-MM-DD。
---   3. 數量以「個」為單位；price_unit 只是報價習慣（pcs = 元/個、set = 元/組、100pcs = 元/100個）；set 換算用 units_per_set。
+--   3. Sprint 7：商品分 part（零件，pcs）／set（套件，僅銷貨、數量以組計）；set 組成見 set_components，賣 set 扣零件庫存。
 --   4. 商品庫存以 products.stock_qty（REAL）即時維護；平均成本以 products.avg_cost_twd（整數分/個）維護。
 --   5. 全部使用 IF NOT EXISTS，migrate() 可重複執行。
 --
@@ -17,9 +17,10 @@ CREATE TABLE IF NOT EXISTS products (
   name         TEXT    NOT NULL,
   spec         TEXT,
   material     TEXT,
+  product_type TEXT    NOT NULL DEFAULT 'part' CHECK (product_type IN ('part', 'set')),
   price_unit   TEXT    NOT NULL DEFAULT 'pcs'
-                       CHECK (price_unit IN ('pcs', 'set', '100pcs')),
-  units_per_set INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),  -- 每組內含數量（個）；price_unit='set' 時必填（應用層驗證）
+                       CHECK (price_unit IN ('pcs', 'set')),  -- part=pcs、set=set（與 product_type 同步，應用層維護）
+  default_sale_price_twd INTEGER CHECK (default_sale_price_twd IS NULL OR default_sale_price_twd >= 0),  -- 預設售價（分/個或分/組）
   safety_stock REAL    NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
   stock_qty    REAL    NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
   avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
@@ -104,8 +105,7 @@ CREATE TABLE IF NOT EXISTS purchase_items (
   product_id           INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
   qty                  REAL    NOT NULL CHECK (qty > 0),          -- 數量（個）
   price_unit           TEXT    NOT NULL DEFAULT 'pcs'
-                               CHECK (price_unit IN ('pcs', 'set', '100pcs')),
-  units_per_set        INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),  -- set 快照（D3）
+                               CHECK (price_unit IN ('pcs')),  -- 進貨只能進零件（Sprint 7 SET-8）
   unit_price_twd       INTEGER NOT NULL,                            -- 未稅單價（台幣分，依 price_unit）
   amount_twd           INTEGER NOT NULL,                            -- 未稅小計（台幣分）
   landed_unit_cost_twd INTEGER NOT NULL,                            -- 分攤後每「個」成本（台幣分）
@@ -139,8 +139,7 @@ CREATE TABLE IF NOT EXISTS sale_items (
   product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
   qty            REAL    NOT NULL CHECK (qty > 0),
   price_unit     TEXT    NOT NULL DEFAULT 'pcs'
-                         CHECK (price_unit IN ('pcs', 'set', '100pcs')),
-  units_per_set  INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),  -- set 快照（D3）
+                         CHECK (price_unit IN ('pcs', 'set')),  -- set 明細 qty 為組數，組成快照見 sale_item_components
   unit_price_twd INTEGER NOT NULL,                                  -- 未稅單價（台幣分，依 price_unit）
   amount_twd     INTEGER NOT NULL,                                  -- 未稅小計（台幣分）
   cost_twd       INTEGER NOT NULL DEFAULT 0,                        -- 本行成本（台幣分）
@@ -319,10 +318,9 @@ CREATE TABLE IF NOT EXISTS return_items (
   id             INTEGER PRIMARY KEY AUTOINCREMENT,
   return_id      INTEGER NOT NULL REFERENCES returns (id) ON DELETE CASCADE,
   product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
-  qty            REAL    NOT NULL CHECK (qty > 0),  -- 數量（個）
+  qty            REAL    NOT NULL CHECK (qty > 0),  -- 數量（part 為個、set 為組）
   price_unit     TEXT    NOT NULL DEFAULT 'pcs'
-                     CHECK (price_unit IN ('pcs', 'set', '100pcs')),
-  units_per_set  INTEGER CHECK (units_per_set IS NULL OR units_per_set > 0),
+                     CHECK (price_unit IN ('pcs', 'set')),
   unit_price_twd INTEGER NOT NULL,  -- 未稅單價（分，依 price_unit）
   amount_twd     INTEGER NOT NULL,  -- 未稅小計（分）
   unit_cost_twd  INTEGER NOT NULL DEFAULT 0,  -- 每「個」成本快照（分）
@@ -334,3 +332,51 @@ CREATE INDEX IF NOT EXISTS idx_returns_party ON returns (type, party_id, date);
 CREATE INDEX IF NOT EXISTS idx_returns_original ON returns (type, original_doc_id);
 CREATE INDEX IF NOT EXISTS idx_return_items_product_id ON return_items (product_id);
 CREATE INDEX IF NOT EXISTS idx_return_items_return_id ON return_items (return_id);
+
+-- Sprint 7（SCHEMA v11）：set 套件組成、銷貨／退貨組成快照、客戶別價格。
+CREATE TABLE IF NOT EXISTS set_components (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  set_product_id       INTEGER NOT NULL REFERENCES products (id) ON DELETE CASCADE,
+  component_product_id INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  qty_per_set          REAL    NOT NULL CHECK (qty_per_set > 0),  -- 每組用量（個，支援千分位小數）
+  UNIQUE (set_product_id, component_product_id),
+  CHECK (set_product_id != component_product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_set_components_set ON set_components (set_product_id);
+CREATE INDEX IF NOT EXISTS idx_set_components_component ON set_components (component_product_id);
+
+CREATE TABLE IF NOT EXISTS sale_item_components (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  sale_item_id         INTEGER NOT NULL REFERENCES sale_items (id) ON DELETE CASCADE,
+  component_product_id INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  qty_per_set          REAL    NOT NULL CHECK (qty_per_set > 0),
+  unit_cost_twd        INTEGER NOT NULL DEFAULT 0 CHECK (unit_cost_twd >= 0),  -- 零件平均成本快照（分/個，重播更新）
+  cost_twd             INTEGER NOT NULL DEFAULT 0,  -- 本零件成本小計（分）
+  UNIQUE (sale_item_id, component_product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sale_item_components_item ON sale_item_components (sale_item_id);
+CREATE INDEX IF NOT EXISTS idx_sale_item_components_product ON sale_item_components (component_product_id);
+
+CREATE TABLE IF NOT EXISTS return_item_components (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  return_item_id       INTEGER NOT NULL REFERENCES return_items (id) ON DELETE CASCADE,
+  component_product_id INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  qty_per_set          REAL    NOT NULL CHECK (qty_per_set > 0),
+  unit_cost_twd        INTEGER NOT NULL DEFAULT 0 CHECK (unit_cost_twd >= 0),  -- 原銷貨快照成本（分/個）
+  cost_twd             INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (return_item_id, component_product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_return_item_components_item ON return_item_components (return_item_id);
+CREATE INDEX IF NOT EXISTS idx_return_item_components_product ON return_item_components (component_product_id);
+
+CREATE TABLE IF NOT EXISTS customer_prices (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id INTEGER NOT NULL REFERENCES customers (id) ON DELETE CASCADE,
+  product_id  INTEGER NOT NULL REFERENCES products (id) ON DELETE CASCADE,
+  price_twd   INTEGER NOT NULL CHECK (price_twd >= 0),  -- 售價（分，pcs 每個／set 每組）
+  created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  UNIQUE (customer_id, product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_customer_prices_customer ON customer_prices (customer_id);
+CREATE INDEX IF NOT EXISTS idx_customer_prices_product ON customer_prices (product_id);

@@ -15,7 +15,8 @@
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { decimalPlaces, lineAmount, qtyToMilli, taxOf } from '../../shared/domain.mjs';
-import { getProduct } from './products.mjs';
+import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
+import { resolveCustomerPrice } from './customer-prices.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
@@ -25,7 +26,7 @@ import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 import { assertInvoiceNoUnique, normalizeSaleInvoice } from './invoice.mjs';
 import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
 
-const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
+const PRICE_UNITS = new Set(['pcs', 'set']);
 
 // 與 src/db.mjs 的 parseDate 相同規則；該函式未匯出，這裡內嵌一份。
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -119,7 +120,7 @@ function normalizePriceUnit(value, index) {
   const unit = value ?? 'pcs';
   if (!PRICE_UNITS.has(unit)) {
     throw new AppError(
-      `第 ${index + 1} 列計價單位「${unit}」不正確，必須是 pcs（每個）、set（每組）或 100pcs（每百個）`,
+      `第 ${index + 1} 列計價單位「${unit}」不正確，必須是 pcs（零件每個）或 set（套件每組）；100pcs 已移除`,
       'BAD_REQUEST',
       { index: index + 1, price_unit: unit },
     );
@@ -139,43 +140,101 @@ function normalizePaid(value) {
 
 /**
  * 驗證並正規化明細，同時算出每列 amount_twd。
- * 驗證順序與進貨單一致：qty → unit_price_twd → price_unit → product_id 存在。
+ * Sprint 7：part 明細 qty 為個、set 明細 qty 為組；set 組成快照取
+ * 明細臨時調整（item.components）或商品主檔組成。單價未給時依
+ * 客戶別價格 → 商品預設售價帶入（SET-9），皆無則報錯要求輸入。
  */
-function normalizeItems(db, items) {
+function normalizeItems(db, items, customerId = null) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new AppError('至少需要一個品項', 'BAD_REQUEST', { items });
   }
 
-  const normalized = items.map((raw, index) => {
+  return items.map((raw, index) => {
     const item = raw ?? {};
     const qty = normalizeQty(item.qty, index);
-    const unitPrice = normalizeUnitPrice(item.unit_price_twd, index);
-    const priceUnit = normalizePriceUnit(item.price_unit, index);
     const product = getProduct(db, item.product_id);
-    // D3：set 計價以商品主檔 units_per_set 換算並快照至明細。
-    let unitsPerSet = null;
-    if (priceUnit === 'set') {
-      unitsPerSet = product.units_per_set ?? null;
-      if (!Number.isInteger(unitsPerSet) || unitsPerSet <= 0) {
+    const expectedUnit = priceUnitForType(product.product_type);
+    const priceUnit = item.price_unit != null
+      ? normalizePriceUnit(item.price_unit, index) : expectedUnit;
+    if (priceUnit !== expectedUnit) {
+      throw new AppError(
+        product.product_type === 'set'
+          ? `第 ${index + 1} 列商品「${product.name}」是 set 套件，數量請以「組」計（price_unit=set）`
+          : `第 ${index + 1} 列商品「${product.name}」是零件，數量請以「個」計（price_unit=pcs）`,
+        'BAD_REQUEST',
+        { index: index + 1, product_id: product.id, price_unit: priceUnit },
+      );
+    }
+    let unitPrice = item.unit_price_twd;
+    if (unitPrice == null) {
+      const resolved = customerId != null
+        ? resolveCustomerPrice(db, customerId, product.id)
+        : { price_twd: product.default_sale_price_twd ?? null };
+      if (resolved.price_twd == null) {
         throw new AppError(
-          `第 ${index + 1} 列商品「${product.name}」以「組」計價，但主檔未定義每組內含數量，請先於商品主檔補填 units_per_set`,
+          `第 ${index + 1} 列商品「${product.name}」未設定客戶別價格或預設售價，請輸入單價`,
           'BAD_REQUEST',
-          { index: index + 1, product_id: product.id, units_per_set: unitsPerSet },
+          { index: index + 1, product_id: product.id },
         );
       }
+      unitPrice = resolved.price_twd;
+    }
+    unitPrice = normalizeUnitPrice(unitPrice, index);
+
+    let components = [];
+    if (product.product_type === 'set') {
+      const source = item.components !== undefined
+        ? item.components
+        : product.components.map((c) => ({
+          component_product_id: c.component_product_id, qty_per_set: c.qty_per_set,
+        }));
+      components = normalizeComponents(db, source, { setProductId: product.id });
+      if (components.length === 0) {
+        throw new AppError(
+          `第 ${index + 1} 列 set「${product.name}」未定義組成零件，請先於商品主檔維護組成`,
+          'BAD_REQUEST',
+          { index: index + 1, product_id: product.id },
+        );
+      }
+      // 組成總用量須可精確表示到千分位（庫存精度）。
+      for (const c of components) {
+        const total = qtyToMilli(qty, '數量') * qtyToMilli(c.qty_per_set, '每組用量');
+        if (total % 1000 !== 0) {
+          throw new AppError(
+            `第 ${index + 1} 列 set 組成總用量超出千分位精度，請調整組數或每組用量`,
+            'BAD_REQUEST',
+            { index: index + 1, component_product_id: c.component_product_id },
+          );
+        }
+      }
+    } else if (item.components?.length) {
+      throw new AppError(
+        `第 ${index + 1} 列商品「${product.name}」是零件，不可設定 set 組成`,
+        'BAD_REQUEST',
+        { index: index + 1, product_id: product.id },
+      );
     }
     return {
       product_id: product.id,
+      product_type: product.product_type,
       qty,
       price_unit: priceUnit,
-      units_per_set: unitsPerSet,
       unit_price_twd: unitPrice,
-      amount_twd: lineAmount(qty, unitPrice, priceUnit, unitsPerSet),
+      amount_twd: lineAmount(qty, unitPrice, priceUnit),
+      components,
       note: optionalText(item.note),
     };
   });
+}
 
-  return normalized;
+/** 明細涉及的庫存商品 id（part 本身＋set 組成零件）。 */
+export function saleItemStockProductIds(items) {
+  const ids = [];
+  for (const item of items) {
+    if (item.components?.length) ids.push(...item.components.map((c) => c.component_product_id));
+    else ids.push(item.product_id);
+  }
+  return ids;
 }
 
 /**
@@ -206,21 +265,23 @@ export function availableStock(db, productId) {
 function issueItems(db, saleId, items) {
   const insertItem = db.prepare(
     `insert into sale_items
-       (sale_id, product_id, qty, price_unit, units_per_set, unit_price_twd, amount_twd, cost_twd, note)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd, note)
+     values (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const insertComponent = db.prepare(
+    `insert into sale_item_components
+       (sale_item_id, component_product_id, qty_per_set, unit_cost_twd, cost_twd)
+     values (?, ?, ?, 0, 0)`,
   );
   for (const item of items) {
-    insertItem.run(
-      saleId,
-      item.product_id,
-      item.qty,
-      item.price_unit,
-      item.units_per_set ?? null,
-      item.unit_price_twd,
-      item.amount_twd,
-      0,
-      item.note,
+    const result = insertItem.run(
+      saleId, item.product_id, item.qty, item.price_unit,
+      item.unit_price_twd, item.amount_twd, 0, item.note,
     );
+    const saleItemId = Number(result.lastInsertRowid);
+    for (const c of item.components ?? []) {
+      insertComponent.run(saleItemId, c.component_product_id, c.qty_per_set);
+    }
   }
 }
 
@@ -237,10 +298,10 @@ export function createSale(db, payload = {}) {
   const data = payload ?? {};
 
   return tx(db, () => {
-    const items = normalizeItems(db, data.items);
+    const customer = getParty(db, 'customer', data.customer_id);
+    const items = normalizeItems(db, data.items, customer.id);
     const taxRate = normalizeTaxRate(data.tax_rate);
     const date = normalizeDate(data.date);
-    const customer = getParty(db, 'customer', data.customer_id);
 
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
     assertPeriodUnlocked(db, 'customer', customer.id, date);
@@ -281,7 +342,7 @@ export function createSale(db, payload = {}) {
     if ((data.paid === 1 || data.paid === true) && total > 0) {
       addPayment(db, 'sale', id, { amount_twd: total, paid_date: date, note: data.payment_note ?? '建立時已收款' });
     }
-    rebuildInventory(db, items.map((item) => item.product_id));
+    rebuildInventory(db, saleItemStockProductIds(items));
     writeAudit(db, { action: 'create', table: 'sales', recordId: id, after: getSale(db, id) });
 
     return { id, doc_no: docNo };
@@ -292,11 +353,12 @@ export function createSale(db, payload = {}) {
 /** F2：發票已開立（issued）後鎖定金額相關欄位，僅允許備註與發票作廢標記。 */
 function assertIssuedInvoiceEditable(header, { customerId, date, taxRate, invoice, replacement, currentItems }) {
   if (header.invoice_status !== 'issued') return;
-  const itemsChanged = replacement != null && JSON.stringify(replacement.map((i) => [
-    i.product_id, i.qty, i.price_unit, i.units_per_set ?? null, i.unit_price_twd, i.note ?? null,
-  ])) !== JSON.stringify(currentItems.map((i) => [
-    i.product_id, i.qty, i.price_unit, i.units_per_set ?? null, i.unit_price_twd, i.note ?? null,
-  ]));
+  const shape = (i) => [
+    i.product_id, i.qty, i.price_unit, i.unit_price_twd, i.note ?? null,
+    (i.components ?? []).map((c) => [c.component_product_id, c.qty_per_set]),
+  ];
+  const itemsChanged = replacement != null
+    && JSON.stringify(replacement.map(shape)) !== JSON.stringify(currentItems.map(shape));
   const changed = customerId !== header.customer_id
     || date !== header.date
     || taxRate !== Number(header.tax_rate)
@@ -372,7 +434,7 @@ export function updateSale(db, id, payload = {}) {
     let paidAt = header.paid_at;
 
     const itemsProvided = data.items !== undefined;
-    const replacement = itemsProvided ? normalizeItems(db, data.items) : null;
+    const replacement = itemsProvided ? normalizeItems(db, data.items, customer.id) : null;
     if (itemsProvided) assertReturnsWithinItems(db, 'sales_return', id, replacement);
     assertIssuedInvoiceEditable(header, {
       customerId: customer.id, date, taxRate, invoice, replacement, currentItems: current.items,
@@ -436,8 +498,8 @@ export function updateSale(db, id, payload = {}) {
     } else syncDocPayment(db, 'sale', id);
     if (itemsProvided || date !== header.date) {
       rebuildInventory(db, [
-        ...current.items.map((item) => item.product_id),
-        ...(replacement ?? current.items).map((item) => item.product_id),
+        ...saleItemStockProductIds(current.items),
+        ...saleItemStockProductIds(replacement ?? current.items),
       ]);
     }
     writeAudit(db, { action: 'update', table: 'sales', recordId: id, before, after: getSale(db, id) });
@@ -466,7 +528,7 @@ export function deleteSale(db, id) {
     // Task 8：期間鎖定（刪除時檢查單據所在日期）。
     assertPeriodUnlocked(db, 'customer', before.header.customer_id, before.header.date);
 
-    const productIds = before.items.map((item) => item.product_id);
+    const productIds = saleItemStockProductIds(before.items);
 
     writeAudit(db, {
       action: 'delete',
@@ -617,12 +679,22 @@ export function getSale(db, id) {
   }
 
   const items = db.prepare(
-    `select si.*, p.name as product_name, p.spec as product_spec, p.sku as product_sku, p.price_unit as product_price_unit, p.units_per_set as product_units_per_set, p.stock_qty as product_stock_qty
+    `select si.*, p.name as product_name, p.spec as product_spec, p.sku as product_sku,
+            p.product_type, p.price_unit as product_price_unit, p.stock_qty as product_stock_qty
        from sale_items si
        join products p on p.id = si.product_id
       where si.sale_id = ?
       order by si.id`,
-  ).all(id);
+  ).all(id).map((item) => ({
+    ...item,
+    components: db.prepare(`
+      select sic.*, cp.name as component_name, cp.spec as component_spec, cp.sku as component_sku,
+             cp.stock_qty as component_stock_qty
+        from sale_item_components sic
+        join products cp on cp.id = sic.component_product_id
+       where sic.sale_item_id = ? order by sic.id
+    `).all(item.id),
+  }));
 
   return { header, items };
 }

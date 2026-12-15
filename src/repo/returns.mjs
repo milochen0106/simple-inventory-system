@@ -4,7 +4,7 @@
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { decimalPlaces, divHalfUp, lineAmount, qtyToMilli, taxOf } from '../../shared/domain.mjs';
-import { getProduct } from './products.mjs';
+import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
@@ -18,7 +18,7 @@ const TYPES = {
   purchase_return: { partyKind: 'supplier', docTable: 'purchases', itemTable: 'purchase_items', partyColumn: 'supplier_id', paymentType: 'purchase', label: '進貨退貨' },
 };
 const SETTLEMENTS = new Set(['offset', 'refund', 'pending']);
-const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
+const PRICE_UNITS = new Set(['pcs', 'set']);
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 function optionalText(value) {
@@ -104,24 +104,29 @@ function normalizeItems(db, cfg, items, original) {
     const originalTotals = original ? originalProductTotals(db, cfg, original.id, product.id) : null;
     const originalLine = originalTotals?.rows[0] ?? null;
 
-    const priceUnit = item.price_unit ?? originalLine?.price_unit ?? 'pcs';
+    // SET-5/SET-8：進貨退貨只能退零件；銷貨退貨可退 set（組）並回補組成零件。
+    if (cfg.paymentType === 'purchase' && product.product_type === 'set') {
+      throw new AppError(
+        `第 ${index + 1} 列商品「${product.name}」是 set 套件，不可進貨退貨；請改退其組成零件`,
+        'BAD_REQUEST',
+        { index: index + 1, product_id: product.id, product_type: 'set' },
+      );
+    }
+    const expectedUnit = priceUnitForType(product.product_type);
+    const priceUnit = item.price_unit ?? originalLine?.price_unit ?? expectedUnit;
     if (!PRICE_UNITS.has(priceUnit)) {
       throw new AppError(
-        `第 ${index + 1} 列計價單位「${priceUnit}」不正確，必須是 pcs、set 或 100pcs`,
+        `第 ${index + 1} 列計價單位「${priceUnit}」不正確，必須是 pcs 或 set；100pcs 已移除`,
         'BAD_REQUEST',
         { index: index + 1, price_unit: priceUnit },
       );
     }
-    let unitsPerSet = null;
-    if (priceUnit === 'set') {
-      unitsPerSet = item.units_per_set ?? originalLine?.units_per_set ?? product.units_per_set ?? null;
-      if (!Number.isInteger(unitsPerSet) || unitsPerSet <= 0) {
-        throw new AppError(
-          `第 ${index + 1} 列商品「${product.name}」以「組」計價，但未定義每組內含數量`,
-          'BAD_REQUEST',
-          { index: index + 1, product_id: product.id },
-        );
-      }
+    if (priceUnit !== expectedUnit) {
+      throw new AppError(
+        `第 ${index + 1} 列商品「${product.name}」計價單位應為 ${expectedUnit}`,
+        'BAD_REQUEST',
+        { index: index + 1, product_id: product.id, price_unit: priceUnit },
+      );
     }
     const unitPrice = item.unit_price_twd ?? originalLine?.unit_price_twd;
     if (typeof unitPrice !== 'number' || !Number.isInteger(unitPrice) || unitPrice < 0) {
@@ -132,30 +137,120 @@ function normalizeItems(db, cfg, items, original) {
       );
     }
 
-    // 成本快照：銷貨退貨連結原單時用原銷貨成本（總成本÷總數量），
-    // 其餘（無連結銷貨退貨、進貨退貨）用目前平均成本；進貨退貨重播時會再校正。
-    let unitCost = Number(product.avg_cost_twd ?? 0);
-    if (cfg.paymentType === 'sale' && originalTotals && originalTotals.qtyMilli > 0) {
-      unitCost = divHalfUp(originalTotals.costTwd, originalTotals.qtyMilli / 1000);
-    }
     const qtyMilli = qtyToMilli(qty, '數量');
-    const costTwd = Math.round((qtyMilli * unitCost) / 1000);
+    let components = [];
+    let unitCost;
+    let costTwd;
+    if (product.product_type === 'set') {
+      // 組成快照：明細指定 > 原銷貨單快照（聚合）> 目前主檔組成。
+      if (item.components !== undefined) {
+        const normalized = normalizeComponents(db, item.components, { setProductId: product.id });
+        components = normalized.map((c) => {
+          const comp = getProduct(db, c.component_product_id);
+          return { ...c, unit_cost_twd: Number(comp.avg_cost_twd ?? 0) };
+        });
+      } else if (originalTotals) {
+        components = originalSetComponents(db, originalTotals);
+      } else {
+        components = product.components.map((c) => ({
+          component_product_id: c.component_product_id,
+          qty_per_set: c.qty_per_set,
+          unit_cost_twd: Number(c.component_avg_cost_twd ?? 0),
+        }));
+      }
+      if (components.length === 0) {
+        throw new AppError(
+          `第 ${index + 1} 列 set「${product.name}」未定義組成零件，無法退貨回補`,
+          'BAD_REQUEST',
+          { index: index + 1, product_id: product.id },
+        );
+      }
+      for (const c of components) {
+        if ((qtyMilli * qtyToMilli(c.qty_per_set, '每組用量')) % 1000 !== 0) {
+          throw new AppError(
+            `第 ${index + 1} 列 set 組成總用量超出千分位精度，請調整組數或每組用量`,
+            'BAD_REQUEST',
+            { index: index + 1, component_product_id: c.component_product_id },
+          );
+        }
+        c.cost_twd = Math.round((qtyMilli * qtyToMilli(c.qty_per_set, '每組用量') / 1000) * c.unit_cost_twd / 1000);
+      }
+      costTwd = components.reduce((sum, c) => sum + c.cost_twd, 0);
+      unitCost = divHalfUp(costTwd, qty);
+    } else {
+      // 成本快照：銷貨退貨連結原單時用原銷貨成本（總成本÷總數量），
+      // 其餘（無連結銷貨退貨、進貨退貨）用目前平均成本；進貨退貨重播時會再校正。
+      unitCost = Number(product.avg_cost_twd ?? 0);
+      if (cfg.paymentType === 'sale' && originalTotals && originalTotals.qtyMilli > 0) {
+        unitCost = divHalfUp(originalTotals.costTwd, originalTotals.qtyMilli / 1000);
+      }
+      costTwd = Math.round((qtyMilli * unitCost) / 1000);
+    }
 
     return {
       product_id: product.id,
       product_name: product.name,
+      product_type: product.product_type,
       qty,
       qty_milli: qtyMilli,
       price_unit: priceUnit,
-      units_per_set: unitsPerSet,
       unit_price_twd: unitPrice,
-      amount_twd: lineAmount(qty, unitPrice, priceUnit, unitsPerSet),
+      amount_twd: lineAmount(qty, unitPrice, priceUnit),
       unit_cost_twd: unitCost,
       cost_twd: costTwd,
+      components,
       note: optionalText(item.note),
       original_qty_milli: originalTotals?.qtyMilli ?? null,
     };
   });
+}
+
+/**
+ * 原銷貨 set 明細的組成快照聚合：每組用量 = 零件總用量 ÷ 原單總組數，
+ * 零件成本 = 原快照加權平均。單一明細時即原快照原樣。
+ */
+function originalSetComponents(db, originalTotals) {
+  const byComponent = new Map();
+  for (const row of originalTotals.rows) {
+    const comps = db.prepare(
+      'select * from sale_item_components where sale_item_id = ? order by id',
+    ).all(row.id);
+    for (const c of comps) {
+      const entry = byComponent.get(c.component_product_id) ?? {
+        component_product_id: c.component_product_id, totalMilli: 0, costTwd: 0,
+      };
+      entry.totalMilli += (qtyToMilli(Number(row.qty), '數量')
+        * qtyToMilli(Number(c.qty_per_set), '每組用量')) / 1000;
+      entry.costTwd += Number(c.cost_twd);
+      byComponent.set(c.component_product_id, entry);
+    }
+  }
+  return [...byComponent.values()].map((entry) => {
+    const qtyPerSetMilli = (entry.totalMilli * 1000) / originalTotals.qtyMilli;
+    if (!Number.isInteger(qtyPerSetMilli)) {
+      throw new AppError(
+        '原銷貨單 set 組成不一致，無法自動聚合退貨組成，請於退貨明細指定 components',
+        'BAD_REQUEST',
+        { component_product_id: entry.component_product_id },
+      );
+    }
+    return {
+      component_product_id: entry.component_product_id,
+      qty_per_set: qtyPerSetMilli / 1000,
+      unit_cost_twd: entry.totalMilli > 0
+        ? divHalfUp(entry.costTwd, entry.totalMilli / 1000) : 0,
+    };
+  });
+}
+
+/** 退貨明細涉及的庫存商品 id。 */
+export function returnItemStockProductIds(items) {
+  const ids = [];
+  for (const item of items) {
+    if (item.components?.length) ids.push(...item.components.map((c) => c.component_product_id));
+    else ids.push(item.product_id);
+  }
+  return ids;
 }
 
 /** 連結原單時累計退貨數量不得超過原單數量（跨退貨單、同單多列合併）。 */
@@ -273,16 +368,25 @@ export function createReturn(db, payload = {}) {
     const id = Number(result.lastInsertRowid);
     const insertItem = db.prepare(`
       insert into return_items
-        (return_id, product_id, qty, price_unit, units_per_set, unit_price_twd,
+        (return_id, product_id, qty, price_unit, unit_price_twd,
          amount_twd, unit_cost_twd, cost_twd, note)
-      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertComponent = db.prepare(`
+      insert into return_item_components
+        (return_item_id, component_product_id, qty_per_set, unit_cost_twd, cost_twd)
+      values (?, ?, ?, ?, ?)
     `);
     for (const item of items) {
-      insertItem.run(id, item.product_id, item.qty, item.price_unit, item.units_per_set,
+      const result = insertItem.run(id, item.product_id, item.qty, item.price_unit,
         item.unit_price_twd, item.amount_twd, item.unit_cost_twd, item.cost_twd, item.note);
+      const returnItemId = Number(result.lastInsertRowid);
+      for (const c of item.components ?? []) {
+        insertComponent.run(returnItemId, c.component_product_id, c.qty_per_set, c.unit_cost_twd, c.cost_twd);
+      }
     }
 
-    rebuildInventory(db, items.map((item) => item.product_id));
+    rebuildInventory(db, returnItemStockProductIds(items));
 
     // 結算沖抵：在原單建立付款紀錄，超出未付餘額部分留待處理金額。
     let offsetAmount = 0;
@@ -332,12 +436,21 @@ export function getReturn(db, id) {
   if (!header) throw new AppError(`找不到退貨單（id：${id}）`, 'NOT_FOUND', { id });
   const items = db.prepare(`
     select ri.*, p.name as product_name, p.spec as product_spec, p.sku as product_sku,
-           p.stock_qty as product_stock_qty
+           p.product_type, p.stock_qty as product_stock_qty
       from return_items ri
       join products p on p.id = ri.product_id
      where ri.return_id = ?
      order by ri.id
-  `).all(id);
+  `).all(id).map((item) => ({
+    ...item,
+    components: db.prepare(`
+      select ric.*, cp.name as component_name, cp.spec as component_spec, cp.sku as component_sku,
+             cp.stock_qty as component_stock_qty
+        from return_item_components ric
+        join products cp on cp.id = ric.component_product_id
+       where ric.return_item_id = ? order by ric.id
+    `).all(item.id),
+  }));
   return { header, items };
 }
 
@@ -432,7 +545,7 @@ export function deleteReturn(db, id) {
       if (payment) deletePayment(db, payment.id);
     }
     writeAudit(db, { action: 'delete', table: 'returns', recordId: id, before, after: null });
-    const productIds = before.items.map((item) => item.product_id);
+    const productIds = returnItemStockProductIds(before.items);
     db.prepare('delete from returns where id = ?').run(id);
     rebuildInventory(db, productIds);
   });

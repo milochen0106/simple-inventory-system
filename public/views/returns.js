@@ -176,7 +176,7 @@ export async function renderReturnForm(element) {
         const qty = Number(row.qty || 0);
         const unitCents = row.unit_price_twd === '' || row.unit_price_twd == null
           ? 0 : parseAmountOrThrow(String(row.unit_price_twd), '單價');
-        subtotal += qty > 0 ? lineAmount(qty, unitCents, row.price_unit, row.units_per_set ?? null) : 0;
+        subtotal += qty > 0 ? lineAmount(qty, unitCents, row.price_unit) : 0;
       }
       const tax = taxOf(subtotal, Number(taxRateInput.value || 0));
       setTotal('t-sub', twdMoney(subtotal));
@@ -191,20 +191,29 @@ export async function renderReturnForm(element) {
     const picker = createProductPicker({
       onSelect: (product) => {
         rowData.product_id = product?.id ?? '';
+        rowData.product_type = product?.product_type ?? 'part';
         if (product?.price_unit) {
           unitSelect.value = product.price_unit;
           rowData.price_unit = unitSelect.value;
         }
-        rowData.units_per_set = product?.units_per_set ?? rowData.units_per_set ?? null;
+        if (typeSelect.value === 'purchase_return' && rowData.product_type === 'set') {
+          setHint.textContent = 'set 套件不可進貨退貨，請改退組成零件';
+          setHint.style.color = 'var(--danger)';
+        } else if (rowData.product_type === 'set') {
+          setHint.textContent = `退組回補組成：${product?.component_summary || '依原單快照'}（數量填組數）`;
+          setHint.style.color = 'var(--muted)';
+        } else {
+          setHint.textContent = '';
+        }
         updateAmount();
       },
     });
     const qtyInput = el('input', { type: 'text', placeholder: '退貨數量' });
     const priceInput = el('input', { type: 'text', placeholder: '未稅單價 (TWD)' });
-    const unitSelect = el('select', {},
+    const setHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', display: 'block' } });
+    const unitSelect = el('select', { disabled: true, 'aria-label': '單位（依商品類型）' },
       el('option', { value: 'pcs' }, 'pcs（每個）'),
-      el('option', { value: 'set' }, 'set（每組）'),
-      el('option', { value: '100pcs' }, '100pcs（每百個）'));
+      el('option', { value: 'set' }, 'set（每組）'));
     const amountDisplay = el('span', { class: 'mono line-item-subtotal', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
       type: 'button', class: 'btn btn-danger btn-sm',
@@ -219,7 +228,7 @@ export async function renderReturnForm(element) {
       lineItemCell('商品', picker.container),
       lineItemCell('退貨數量', qtyInput),
       lineItemCell('未稅單價 (TWD)', priceInput),
-      lineItemCell('單位', unitSelect),
+      lineItemCell('單位', unitSelect, setHint),
       lineItemCell('小計', amountDisplay),
       el('div', { class: 'line-item-actions' }, removeBtn));
     const rowData = {
@@ -227,13 +236,13 @@ export async function renderReturnForm(element) {
       qty: item.qty ?? '',
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
-      units_per_set: item.units_per_set ?? null,
+      product_type: item.product_type || (item.price_unit === 'set' ? 'set' : 'part'),
     };
     function updateAmount() {
       try {
         const qty = Number(qtyInput.value);
         const unitCents = priceInput.value === '' ? 0 : parseAmountOrThrow(priceInput.value, '單價');
-        const amt = qty > 0 ? lineAmount(qty, unitCents, unitSelect.value, rowData.units_per_set ?? null) : 0;
+        const amt = qty > 0 ? lineAmount(qty, unitCents, unitSelect.value) : 0;
         amountDisplay.textContent = money(amt);
       } catch {
         amountDisplay.textContent = '—';
@@ -251,7 +260,7 @@ export async function renderReturnForm(element) {
         spec: item.product_spec ?? null,
         sku: item.product_sku ?? null,
         price_unit: item.product_price_unit || item.price_unit || 'pcs',
-        units_per_set: item.product_units_per_set ?? item.units_per_set ?? null,
+        product_type: item.product_type || (item.price_unit === 'set' ? 'set' : 'part'),
         stock_qty: item.product_stock_qty ?? null,
       });
       rowData.product_id = item.product_id;
@@ -259,6 +268,11 @@ export async function renderReturnForm(element) {
     if (item.qty != null) qtyInput.value = item.qty;
     if (rowData.unit_price_twd !== '') priceInput.value = rowData.unit_price_twd;
     unitSelect.value = rowData.price_unit;
+    if (rowData.product_type === 'set' && item.components?.length) {
+      setHint.textContent = '退組回補組成：'
+        + item.components.map((c) => `${c.component_name}×${c.qty_per_set}`).join('、')
+        + '（數量填組數）';
+    }
     itemsContainer.appendChild(rowEl);
     itemsRows.push(rowData);
     updateAmount();
@@ -492,12 +506,17 @@ export async function renderReturnDetail(element, params) {
         el('thead', {}, el('tr', {},
           el('th', {}, '商品'), el('th', { class: 'numeric' }, '數量'),
           el('th', { class: 'numeric' }, '未稅單價'), el('th', {}, '單位'),
+          el('th', {}, '組成快照'),
           el('th', { class: 'numeric' }, '未稅小計'))),
         el('tbody', {}, ...(detail.items || []).map((item) => el('tr', {},
           el('td', {}, item.product_spec ? `${item.product_name}（${item.product_spec}）` : item.product_name),
           el('td', { class: 'numeric' }, String(item.qty)),
           el('td', { class: 'numeric' }, item.unit_price_twd == null ? '—' : twdMoney(item.unit_price_twd)),
           el('td', {}, item.price_unit),
+          el('td', { style: { fontSize: '12px', color: 'var(--muted)' } },
+            item.components?.length
+              ? item.components.map((c) => `${c.component_name}×${c.qty_per_set}`).join('、')
+              : '—'),
           el('td', { class: 'numeric' }, item.amount_twd == null ? '—' : twdMoney(item.amount_twd)))))))),
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '折讓單回填（會計開立後）'),

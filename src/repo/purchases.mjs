@@ -25,7 +25,7 @@ import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 import { assertInvoiceNoUnique, normalizePurchaseInvoice } from './invoice.mjs';
 import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
 
-const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
+const PRICE_UNITS = new Set(['pcs']);
 
 // 與 src/db.mjs 的 parseDate 相同規則；該函式未匯出，這裡內嵌一份。
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -103,7 +103,7 @@ function normalizePriceUnit(value, index) {
   const unit = value ?? 'pcs';
   if (!PRICE_UNITS.has(unit)) {
     throw new AppError(
-      `第 ${index + 1} 列計價單位「${unit}」不正確，必須是 pcs（每個）、set（每組）或 100pcs（每百個）`,
+      `第 ${index + 1} 列進貨計價單位「${unit}」不正確，進貨只能進零件（pcs）；set 套件不可進貨，100pcs 已移除`,
       'BAD_REQUEST',
       { index: index + 1, price_unit: unit },
     );
@@ -126,26 +126,21 @@ function normalizeItems(db, items) {
     const unitPrice = normalizeUnitPrice(item.unit_price_twd, index);
     const priceUnit = normalizePriceUnit(item.price_unit, index);
     const product = getProduct(db, item.product_id);
-    // D3：set 計價以商品主檔 units_per_set 換算並快照至明細。
-    let unitsPerSet = null;
-    if (priceUnit === 'set') {
-      unitsPerSet = product.units_per_set ?? null;
-      if (!Number.isInteger(unitsPerSet) || unitsPerSet <= 0) {
-        throw new AppError(
-          `第 ${index + 1} 列商品「${product.name}」以「組」計價，但主檔未定義每組內含數量，請先於商品主檔補填 units_per_set`,
-          'BAD_REQUEST',
-          { index: index + 1, product_id: product.id, units_per_set: unitsPerSet },
-        );
-      }
+    // SET-8：進貨只能進零件，set 套件回 400。
+    if (product.product_type === 'set') {
+      throw new AppError(
+        `第 ${index + 1} 列商品「${product.name}」是 set 套件，不可進貨；請改進其組成零件`,
+        'BAD_REQUEST',
+        { index: index + 1, product_id: product.id, product_type: 'set' },
+      );
     }
 
     return {
       product_id: product.id,
       qty,
       price_unit: priceUnit,
-      units_per_set: unitsPerSet,
       unit_price_twd: unitPrice,
-      amount_twd: lineAmount(qty, unitPrice, priceUnit, unitsPerSet),
+      amount_twd: lineAmount(qty, unitPrice, priceUnit),
       note: optionalText(item.note),
     };
   });
@@ -269,8 +264,8 @@ function computeTotals(items, {
 function insertItemsAndApplyStock(db, purchaseId, items, shares) {
   const insertItem = db.prepare(
     `insert into purchase_items
-       (purchase_id, product_id, qty, price_unit, units_per_set, unit_price_twd, amount_twd, landed_unit_cost_twd, note)
-     values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_twd, note)
+     values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   items.forEach((item, index) => {
     const landedUnitCost = divHalfUp(item.amount_twd + shares[index], item.qty);
@@ -280,7 +275,6 @@ function insertItemsAndApplyStock(db, purchaseId, items, shares) {
       item.product_id,
       item.qty,
       item.price_unit,
-      item.units_per_set ?? null,
       item.unit_price_twd,
       item.amount_twd,
       landedUnitCost,
@@ -415,7 +409,6 @@ function purchaseCostShape({
       item.product_id,
       item.qty,
       item.price_unit,
-      item.units_per_set ?? null,
       item.unit_price_twd,
       item.amount_twd,
     ]),
@@ -771,7 +764,7 @@ export function getPurchase(db, id) {
   }
 
   const items = db.prepare(
-    `select pi.*, pr.name as product_name, pr.spec as product_spec, pr.sku as product_sku, pr.price_unit as product_price_unit, pr.units_per_set as product_units_per_set, pr.stock_qty as product_stock_qty
+    `select pi.*, pr.name as product_name, pr.spec as product_spec, pr.sku as product_sku, pr.product_type, pr.price_unit as product_price_unit, pr.stock_qty as product_stock_qty
        from purchase_items pi
        join products pr on pr.id = pi.product_id
       where pi.purchase_id = ?

@@ -166,7 +166,7 @@ test('creates purchase, computes totals and updates product stock/avg', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 }],
+      [{ product_id: productId, qty: 500, price_unit: 'pcs', unit_price_twd: 522 }],
       { customs_duty_twd: 30000, freight_twd: 15000 },
     ),
   );
@@ -206,7 +206,7 @@ test('creates purchase, computes totals and updates product stock/avg', () => {
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 }],
+      [{ product_id: productId, qty: 500, price_unit: 'pcs', unit_price_twd: 522 }],
       { import_mode: 'local', tax_rate: 0.05, tax_in_cost: 1 },
     ),
   );
@@ -232,8 +232,8 @@ test('apportions overhead across two lines and yields correct landed cost', () =
     basePayload(
       supplierId,
       [
-        { product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 },
-        { product_id: productId2, qty: 1000, price_unit: '100pcs', unit_price_twd: 17400 },
+        { product_id: productId, qty: 500, price_unit: 'pcs', unit_price_twd: 522 },
+        { product_id: productId2, qty: 1000, price_unit: 'pcs', unit_price_twd: 174 },
       ],
       { customs_duty_twd: 30000, freight_twd: 15000 },
     ),

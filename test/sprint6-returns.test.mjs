@@ -369,7 +369,7 @@ test('TAX-T1 tax id checksum validation and legacy tolerance', () => {
   assert.equal(fixed.tax_id, '22099131');
 });
 
-test('migration v9 to v10 adds returns and invoice columns idempotently', () => {
+test('migration v9 to current adds returns and invoice columns idempotently', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sprint6-migrate-'));
   try {
     const file = join(dir, 'app.db');
@@ -399,7 +399,7 @@ test('migration v9 to v10 adds returns and invoice columns idempotently', () => 
     raw.close();
 
     const migrated = openDb(file);
-    assert.equal(Number(migrated.prepare('PRAGMA user_version').get().user_version), 10);
+    assert.equal(Number(migrated.prepare('PRAGMA user_version').get().user_version), 11);
     assert.equal(Number(migrated.prepare('select count(*) as c from purchases').get().c), 1);
     assert.ok(migrated.prepare("select name from sqlite_master where type = 'table' and name = 'returns'").get());
     const saleCols = migrated.prepare('PRAGMA table_info(sales)').all().map((row) => row.name);
@@ -407,7 +407,7 @@ test('migration v9 to v10 adds returns and invoice columns idempotently', () => 
     migrated.close();
 
     const again = openDb(file);
-    assert.equal(Number(again.prepare('PRAGMA user_version').get().user_version), 10);
+    assert.equal(Number(again.prepare('PRAGMA user_version').get().user_version), 11);
     again.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -13,7 +13,7 @@ export async function render(element) {
   try {
     const adjustments = await api.get('/api/inventory-adjustments');
     // D6：商品搜尋選取（含停用商品），不全載入。
-    const picker = createProductPicker({ includeInactive: true });
+    const picker = createProductPicker({ includeInactive: true, productType: 'part' });
     const qty = el('input', { type: 'number', step: 'any', required: true, 'aria-label': '數量變化' });
     const cost = el('input', { type: 'number', min: '0', step: '1', 'aria-label': '增加庫存單位成本（分）' });
     const date = el('input', { type: 'text', required: true, inputmode: 'numeric', pattern: '\\d{4}-\\d{2}-\\d{2}', placeholder: 'YYYY-MM-DD', value: todayLocal(), 'aria-label': '調整日期（YYYY-MM-DD）' });

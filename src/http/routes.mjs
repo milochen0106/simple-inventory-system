@@ -111,9 +111,9 @@ function csvRows(db, r, type, parsed) {
         if (type === 'products') {
           const safety = Number(row.safety_stock || 0);
           if (!Number.isFinite(safety) || safety < 0) throw new Error('安全庫存必須是大於或等於 0 的數字');
-          if (row.price_unit && !['pcs', 'set', '100pcs'].includes(row.price_unit)) throw new Error('計價單位需為 pcs、set 或 100pcs');
-          if (row.units_per_set != null && row.units_per_set !== '' && !(Number.isInteger(Number(row.units_per_set)) && Number(row.units_per_set) > 0)) throw new Error('每組內含數量須為正整數');
-          if (row.price_unit === 'set' && !(Number(row.units_per_set) > 0)) throw new Error('以 set 計價的商品必須填寫 units_per_set（每組內含數量）');
+          if (row.price_unit && !['pcs', 'set'].includes(row.price_unit)) throw new Error('計價單位需為 pcs 或 set（100pcs 已移除）');
+          if (row.product_type && !['part', 'set'].includes(row.product_type)) throw new Error('商品類型 product_type 需為 part 或 set');
+          if (row.default_sale_price_twd != null && row.default_sale_price_twd !== '' && !(Number.isInteger(Number(row.default_sale_price_twd)) && Number(row.default_sale_price_twd) >= 0)) throw new Error('預設售價 default_sale_price_twd 須為非負整數分');
         }
         let duplicate;
         if (type === 'products') {
@@ -172,9 +172,19 @@ function csvRows(db, r, type, parsed) {
         if (productRows.length !== 1) throw new Error(`商品「${row.product_name}」規格/材質有重複主檔`);
         if (!/^\d{4}-\d{2}-\d{2}$/.test(row.date ?? '')) throw new Error(`第 ${row._row} 列日期格式錯誤`);
         if (type === 'purchases' && row.import_mode && !['overseas', 'local'].includes(row.import_mode)) throw new Error('進貨模式 import_mode 須為 overseas 或 local');
-        if ((row.price_unit || 'pcs') === 'set') {
-          const prod = db.prepare('select name, units_per_set from products where id = ?').get(product.id);
-          if (!(Number(prod?.units_per_set) > 0)) throw new Error(`商品「${prod?.name ?? row.product_name}」以 set 計價，但主檔未定義每組內含數量`);
+        const unit = row.price_unit || 'pcs';
+        if (!['pcs', 'set'].includes(unit)) throw new Error(`第 ${row._row} 列計價單位「${unit}」不正確，僅 pcs 或 set（100pcs 已移除）`);
+        const prod = db.prepare('select name, product_type from products where id = ?').get(product.id);
+        if (type === 'purchases' && (unit !== 'pcs' || prod?.product_type === 'set')) {
+          throw new Error(`商品「${prod?.name ?? row.product_name}」是 set 套件或非 pcs，進貨只能進零件（pcs）`);
+        }
+        if (type === 'sales') {
+          const expected = prod?.product_type === 'set' ? 'set' : 'pcs';
+          if (unit !== expected) throw new Error(`商品「${prod?.name ?? row.product_name}」計價單位應為 ${expected}`);
+          if (prod?.product_type === 'set') {
+            const count = Number(db.prepare('select count(*) as c from set_components where set_product_id = ?').get(product.id).c);
+            if (count === 0) throw new Error(`set「${prod.name}」未定義組成零件，請先於商品主檔維護組成`);
+          }
         }
         const num = Number(row.unit_price_twd);
         if (!Number.isInteger(num) || num < 0) throw new Error(`第 ${row._row} 列單價須為非負整數分`);
@@ -372,6 +382,7 @@ const COST_FIELDS = new Set([
   'avg_cost_twd', 'unit_price_twd', 'amount_twd', 'landed_unit_cost_twd',
   'customs_duty_twd', 'freight_twd', 'total_cost_twd',
   'cost_twd', 'recent_purchase_price', 'profit_cents',
+  'unit_cost_twd', 'component_avg_cost_twd',
 ]);
 
 /**
@@ -449,6 +460,7 @@ export function createRoutes({ router, repo, db }) {
     const result = r.listProducts(db, {
       q: q.q ?? '',
       material: q.material ?? '',
+      product_type: q.product_type ?? '',
       low: q.low === 'true',
       includeInactive: q.includeInactive === 'true',
       sort: q.sort ?? '',
@@ -467,8 +479,10 @@ export function createRoutes({ router, repo, db }) {
       name: body.name,
       spec: body.spec,
       material: body.material,
+      product_type: body.product_type,
       price_unit: body.price_unit,
-      units_per_set: body.units_per_set,
+      default_sale_price_twd: body.default_sale_price_twd,
+      components: body.components,
       safety_stock: body.safety_stock,
       note: body.note,
       sku: body.sku,
@@ -624,6 +638,48 @@ export function createRoutes({ router, repo, db }) {
     r.deleteParty(db, 'customer', Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
   });
+
+  // ---------- 客戶別價格（Sprint 7 SET-9） ----------
+  router.add('GET', '/api/customer-prices', async (req, res) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    sendJson(res, 200, {
+      data: r.listCustomerPrices(db, {
+        customer_id: q.customer_id ? Number(q.customer_id) : null,
+        product_id: q.product_id ? Number(q.product_id) : null,
+      }),
+    });
+  });
+
+  router.add('GET', '/api/customer-prices/resolve', async (req, res) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    if (!q.customer_id || !q.product_id) {
+      throw new AppError('請提供 customer_id 與 product_id。', 'BAD_REQUEST');
+    }
+    sendJson(res, 200, { data: r.resolveCustomerPrice(db, Number(q.customer_id), Number(q.product_id)) });
+  });
+
+  router.add('POST', '/api/customer-prices', async (req, res) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, { data: r.upsertCustomerPrice(db, body) });
+  });
+
+  router.add('DELETE', '/api/customer-prices/:id', async (req, res, params) => {
+    sendJson(res, 200, { data: r.deleteCustomerPrice(db, Number(params.id)) });
+  });
+
+  // ---------- 遷移刪除清單（Sprint 7 SET-11，供核對） ----------
+  router.add('GET', '/api/migrations/v11/deletions', async (req, res) => {
+    const row = db.prepare(
+      "select value from settings where key = 'migration_v11_deletion_list'",
+    ).get();
+    if (!row) {
+      sendJson(res, 200, { data: null });
+      return;
+    }
+    let data = null;
+    try { data = JSON.parse(row.value); } catch { data = null; }
+    sendJson(res, 200, { data });
+  }, { roles: ['admin', 'operator'] });
 
   // ---------- 進貨 ----------
   router.add('GET', '/api/purchases', async (req, res, params) => {
@@ -1043,7 +1099,7 @@ export function createRoutes({ router, repo, db }) {
 
     if (type === 'products') {
       const rows = r.listProducts(db, { includeInactive: true });
-      csv = toCsv(rows, ['id', 'sku', 'barcode', 'name', 'spec', 'material', 'price_unit', 'units_per_set', 'safety_stock', 'note', 'is_active']);
+      csv = toCsv(rows, ['id', 'sku', 'barcode', 'name', 'spec', 'material', 'product_type', 'price_unit', 'default_sale_price_twd', 'component_summary', 'buildable_qty', 'safety_stock', 'note', 'is_active']);
       filename = '進銷存-商品.csv';
     } else if (type === 'suppliers') {
       const rows = r.listParties(db, 'supplier', { includeInactive: true });
@@ -1109,7 +1165,7 @@ export function createRoutes({ router, repo, db }) {
           try {
             tx(db, () => {
             if (type === 'products') {
-              const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, price_unit: row.price_unit || 'pcs', units_per_set: row.units_per_set ? Number(row.units_per_set) : null, safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null });
+              const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, product_type: row.product_type || undefined, price_unit: row.price_unit || undefined, default_sale_price_twd: row.default_sale_price_twd ? Number(row.default_sale_price_twd) : null, safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null });
               if (row.is_active != null && row.is_active !== '') r.updateProduct(db, id, { is_active: Number(row.is_active) });
             } else {
               const kind = type === 'suppliers' ? 'supplier' : 'customer';

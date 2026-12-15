@@ -15,16 +15,14 @@ test('parseAmount rejects garbage instead of returning NaN', () => {
   assert.throws(() => parseAmountOrThrow('', '數量'), /「數量」不是有效數字/);
 });
 
-test('lineAmount handles per-piece, per-100 and per-set pricing', () => {
-  // 單價一律以「分」傳入：120元/百個 = 12000 分。
-  assert.equal(lineAmount(100, 12000, '100pcs'), 12000); // 100個 × 120元/百個 = 120元
+test('lineAmount handles per-piece and per-set pricing; 100pcs removed', () => {
   assert.equal(lineAmount(100, 120, 'pcs'), 12000);      // 100個 × 1.20元/個 = 120元
-  assert.equal(lineAmount(300, 12000, '100pcs'), 36000); // 300個 × 120元/百個 = 360元
-  // set：數量為個數，單價為每組價，須給每組內含數量（D3-T1/T2 手算）。
-  assert.equal(lineAmount(500, 1750, 'set', 50), 17500); // 500×1750÷50
-  assert.equal(lineAmount(120, 2500, 'set', 50), 6000); // 120×2500÷50
-  assert.throws(() => lineAmount(500, 1750, 'set'), /每組內含數量/);
-  assert.throws(() => lineAmount(500, 1750, 'set', 0), /每組內含數量/);
+  assert.equal(lineAmount(300, 120, 'pcs'), 36000);      // 300個 × 120分/個
+  // set：數量為組數，單價為每組價（Sprint 7）。
+  assert.equal(lineAmount(10, 1750, 'set'), 17500); // 10組 × 1750分/組
+  assert.equal(lineAmount(3, 50000, 'set'), 150000); // 3組 × 50000分/組
+  assert.throws(() => lineAmount(100, 12000, '100pcs'), /不支援/);
+  assert.throws(() => lineAmount(100, 120, 'box'), /不支援/);
 });
 
 test('taxOf rounds half up on the document total', () => {

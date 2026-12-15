@@ -23,7 +23,7 @@ export function seedBenchDb(db, {
       insCustomer.run(`客戶-${i}`);
     }
     const insProduct = db.prepare(
-      `insert into products (name, spec, material, price_unit, units_per_set,
+      `insert into products (name, spec, material, product_type, price_unit,
          safety_stock, stock_qty, avg_cost_twd, sku, barcode, norm_key)
        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
@@ -32,7 +32,7 @@ export function seedBenchDb(db, {
       insProduct.run(
         `油封-${i}`, `${20 + (i % 80)}*${30 + (i % 60)}*5`,
         MATERIALS[i % MATERIALS.length],
-        isSet ? 'set' : 'pcs', isSet ? 50 : null,
+        isSet ? 'set' : 'part', isSet ? 'set' : 'pcs',
         10, i % 20 === 0 ? 5 : 500, 35,
         `SKU-${String(i).padStart(6, '0')}`, `471${String(i).padStart(10, '0')}`,
         `油封-${i}|spec-${i}|${MATERIALS[i % MATERIALS.length]}`,
@@ -44,9 +44,9 @@ export function seedBenchDb(db, {
        values (?, ?, ?, 'overseas', 0, 0, 10500, 0, 10500, 0, 0, 10500, 0)`,
     );
     const insPurchaseItem = db.prepare(
-      `insert into purchase_items (purchase_id, product_id, qty, price_unit, units_per_set,
+      `insert into purchase_items (purchase_id, product_id, qty, price_unit,
          unit_price_twd, amount_twd, landed_unit_cost_twd)
-       values (?, ?, 100, 'pcs', null, 35, 3500, 35)`,
+       values (?, ?, 100, 'pcs', 35, 3500, 35)`,
     );
     for (let i = 1; i <= purchaseCount; i++) {
       const month = String((i % 12) + 1).padStart(2, '0');
@@ -66,9 +66,9 @@ export function seedBenchDb(db, {
        values (?, ?, ?, 0.05, 3000, 150, 3150, 1050, 0)`,
     );
     const insSaleItem = db.prepare(
-      `insert into sale_items (sale_id, product_id, qty, price_unit, units_per_set,
+      `insert into sale_items (sale_id, product_id, qty, price_unit,
          unit_price_twd, amount_twd, cost_twd)
-       values (?, ?, 10, 'pcs', null, 100, 1000, 350)`,
+       values (?, ?, 10, 'pcs', 100, 1000, 350)`,
     );
     for (let i = 1; i <= saleCount; i++) {
       const month = String((i % 12) + 1).padStart(2, '0');

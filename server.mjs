@@ -26,6 +26,7 @@ import * as inventoryAdjustmentsRepo from './src/repo/inventory-adjustments.mjs'
 import * as paymentsRepo from './src/repo/payments.mjs';
 import * as returnsRepo from './src/repo/returns.mjs';
 import * as reportsRepo from './src/repo/reports.mjs';
+import * as customerPricesRepo from './src/repo/customer-prices.mjs';
 import { startAutoBackupScheduler } from './src/backup.mjs';
 import { detectSeedData } from './src/seed.mjs';
 
@@ -68,6 +69,7 @@ function createRepo(db) {
     ...paymentsRepo,
     ...returnsRepo,
     ...reportsRepo,
+    ...customerPricesRepo,
   };
 }
 

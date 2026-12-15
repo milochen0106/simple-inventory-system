@@ -47,7 +47,7 @@ function receiveLot(db, supplierId, productId, {
       {
         product_id: productId,
         qty,
-        price_unit: '100pcs',
+        price_unit: 'pcs',
         unit_price_twd: unitPriceTwd,
       },
     ],
@@ -64,14 +64,14 @@ function seedMovingAverageStock(db, supplierId, productId) {
   receiveLot(db, supplierId, productId, {
     date: '2026-10-08',
     qty: 500,
-    unitPriceTwd: 52200,
+    unitPriceTwd: 522,
     overhead: 45000,
   });
   receiveLot(db, supplierId, productId, {
     date: '2026-11-18',
     qty: 300,
-    unitPriceTwd: 65250,
-    overhead: 750,
+    unitPriceTwd: 652,
+    overhead: 900,
   });
   const p = getProduct(db, productId);
   assert.equal(p.stock_qty, 800);
@@ -107,11 +107,11 @@ function count(db, table) {
 test('sale edits and deletion replay stock after later purchases', () => {
   const { db, supplierId, customerId, productId } = setup();
   receiveLot(db, supplierId, productId, {
-    date: '2026-12-01', qty: 10, unitPriceTwd: 43500,
+    date: '2026-12-01', qty: 10, unitPriceTwd: 435,
   });
   const sale = createSale(db, salePayload(customerId, [line(productId, 2)], { date: '2026-12-02' }));
   receiveLot(db, supplierId, productId, {
-    date: '2026-12-03', qty: 10, unitPriceTwd: 87000,
+    date: '2026-12-03', qty: 10, unitPriceTwd: 870,
   });
 
   updateSale(db, sale.id, { items: [line(productId, 3)] });

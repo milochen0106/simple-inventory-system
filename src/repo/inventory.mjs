@@ -34,53 +34,94 @@ export function rebuildInventory(db, productIds) {
   const updateSaleItem = db.prepare('update sale_items set cost_twd = ? where id = ?');
   const affectedSales = new Set();
   const affectedReturns = new Set();
+  const affectedSaleItems = new Set();
+  const affectedReturnItems = new Set();
   const at = new Date().toISOString();
 
   for (const product of productRows) {
     if (!product) continue;
+    // Sprint 7：set 銷貨／銷貨退貨以組成快照逐零件移動庫存；
+    // 直接明細（part）與組成明細互斥（有組成快照者不重複計直接列）。
     const movements = db.prepare(`
       select kind, kind_order, doc_id, doc_no, date, created_at,
-             item_id, qty, unit_cost, existing_cost
+             item_id, component_id, qty, doc_qty, qty_per_set, unit_cost, existing_cost
         from (
           select 'purchase' as kind, 0 as kind_order, p.id as doc_id,
-                 p.doc_no, p.date, p.created_at, pi.id as item_id,
-                 pi.qty, pi.landed_unit_cost_twd as unit_cost, null as existing_cost
+                 p.doc_no, p.date, p.created_at, pi.id as item_id, null as component_id,
+                 pi.qty, null as doc_qty, null as qty_per_set,
+                 pi.landed_unit_cost_twd as unit_cost, null as existing_cost
             from purchases p
             join purchase_items pi on pi.purchase_id = p.id
            where pi.product_id = ?
           union all
           select 'sale' as kind, 2 as kind_order, s.id as doc_id,
-                 s.doc_no, s.date, s.created_at, si.id as item_id,
-                 si.qty, null as unit_cost, si.cost_twd as existing_cost
+                 s.doc_no, s.date, s.created_at, si.id as item_id, null as component_id,
+                 si.qty, null, null, null as unit_cost, si.cost_twd as existing_cost
             from sales s
             join sale_items si on si.sale_id = s.id
            where si.product_id = ?
+             and not exists (select 1 from sale_item_components sic where sic.sale_item_id = si.id)
+          union all
+          select 'sale' as kind, 2 as kind_order, s.id as doc_id,
+                 s.doc_no, s.date, s.created_at, si.id as item_id, sic.id as component_id,
+                 null, si.qty, sic.qty_per_set, null as unit_cost, sic.cost_twd as existing_cost
+            from sales s
+            join sale_items si on si.sale_id = s.id
+            join sale_item_components sic on sic.sale_item_id = si.id
+           where sic.component_product_id = ?
           union all
           select 'adjustment' as kind, 1 as kind_order, a.id as doc_id,
-                 a.doc_no, a.date, a.created_at, a.id as item_id,
-                 a.qty_delta as qty, a.unit_cost_twd as unit_cost, null as existing_cost
+                 a.doc_no, a.date, a.created_at, a.id as item_id, null as component_id,
+                 a.qty_delta as qty, null, null, a.unit_cost_twd as unit_cost, null as existing_cost
             from inventory_adjustments a
            where a.product_id = ?
           union all
           select r.type as kind, 3 as kind_order, r.id as doc_id,
-                 r.doc_no, r.date, r.created_at, ri.id as item_id,
-                 ri.qty, ri.unit_cost_twd as unit_cost, ri.cost_twd as existing_cost
+                 r.doc_no, r.date, r.created_at, ri.id as item_id, null as component_id,
+                 ri.qty, null, null, ri.unit_cost_twd as unit_cost, ri.cost_twd as existing_cost
             from returns r
             join return_items ri on ri.return_id = r.id
            where ri.product_id = ?
+             and not exists (select 1 from return_item_components ric where ric.return_item_id = ri.id)
+          union all
+          select r.type as kind, 3 as kind_order, r.id as doc_id,
+                 r.doc_no, r.date, r.created_at, ri.id as item_id, ric.id as component_id,
+                 null, ri.qty, ric.qty_per_set, ric.unit_cost_twd as unit_cost, ric.cost_twd as existing_cost
+            from returns r
+            join return_items ri on ri.return_id = r.id
+            join return_item_components ric on ric.return_item_id = ri.id
+           where ric.component_product_id = ?
         )
-       order by date, created_at, kind_order, doc_id, item_id
-    `).all(product.id, product.id, product.id, product.id);
+       order by date, created_at, kind_order, doc_id, item_id, component_id
+    `).all(product.id, product.id, product.id, product.id, product.id, product.id);
 
     // 庫存與平均成本全部以整數運算：stockMilli = 千分之一單位，avgCost = 分/個。
     let stockMilli = 0n;
     let avgCost = 0n;
     const checkedSales = new Set();
     for (const movement of movements) {
-      const qtyMilli = BigInt(qtyToMilli(Number(movement.qty), '數量'));
+      let qtyMilli;
+      if (movement.component_id != null) {
+        const totalMilliTimes1000 = BigInt(qtyToMilli(Number(movement.doc_qty), '數量'))
+          * BigInt(qtyToMilli(Number(movement.qty_per_set), '每組用量'));
+        if (totalMilliTimes1000 % 1000n !== 0n) {
+          throw new AppError(
+            `set 組成總用量超出千分位精度（單據 ${movement.doc_no}）：組數 × 每組用量須可精確表示到 0.001 個。`,
+            'BAD_REQUEST',
+            { doc_no: movement.doc_no },
+          );
+        }
+        qtyMilli = totalMilliTimes1000 / 1000n;
+      } else {
+        qtyMilli = BigInt(qtyToMilli(Number(movement.qty), '數量'));
+      }
 
       if (movement.kind === 'purchase' || movement.kind === 'sales_return'
         || (movement.kind === 'adjustment' && qtyMilli > 0n)) {
+        if (movement.kind === 'sales_return' && movement.component_id != null) {
+          affectedReturnItems.add(movement.item_id);
+          affectedReturns.add(movement.doc_id);
+        }
         const nextMilli = stockMilli + qtyMilli;
         const unitCost = BigInt(Number(movement.unit_cost));
         // 加權平均：roundHalfUp((stock × avg + qty × unitCost) ÷ next)
@@ -131,13 +172,20 @@ export function rebuildInventory(db, productIds) {
 
       if (!checkedSales.has(movement.doc_id)) {
         checkedSales.add(movement.doc_id);
-        const saleRows = db.prepare(
-          'select qty from sale_items where sale_id = ? and product_id = ?',
-        ).all(movement.doc_id, product.id);
-        const saleMilli = saleRows.reduce(
-          (sum, row) => sum + BigInt(qtyToMilli(Number(row.qty), '數量')),
-          0n,
-        );
+        const saleRows = db.prepare(`
+          select si.qty as qty, null as qty_per_set from sale_items si
+           where si.sale_id = ? and si.product_id = ?
+             and not exists (select 1 from sale_item_components sic where sic.sale_item_id = si.id)
+          union all
+          select si.qty, sic.qty_per_set from sale_items si
+            join sale_item_components sic on sic.sale_item_id = si.id
+           where si.sale_id = ? and sic.component_product_id = ?
+        `).all(movement.doc_id, product.id, movement.doc_id, product.id);
+        const saleMilli = saleRows.reduce((sum, row) => {
+          if (row.qty_per_set == null) return sum + BigInt(qtyToMilli(Number(row.qty), '數量'));
+          return sum + (BigInt(qtyToMilli(Number(row.qty), '數量'))
+            * BigInt(qtyToMilli(Number(row.qty_per_set), '每組用量'))) / 1000n;
+        }, 0n);
         if (stockMilli <= 0n || saleMilli > stockMilli) {
           const details = [{
             product_id: product.id,
@@ -155,13 +203,21 @@ export function rebuildInventory(db, productIds) {
         }
       }
 
-      // 銷貨成本：roundHalfUp(qtyMilli × avgCost ÷ 1000)
+      // 銷貨成本：roundHalfUp(qtyMilli × avgCost ÷ 1000)；set 逐零件快照。
       const itemCost = halfUpDivide(qtyMilli * avgCost, 1000n);
-      if (Number(itemCost) !== Number(movement.existing_cost ?? 0)) {
+      if (Number(itemCost) !== Number(movement.existing_cost ?? 0)
+        || (movement.component_id != null
+          && Number(db.prepare('select unit_cost_twd from sale_item_components where id = ?').get(movement.component_id)?.unit_cost_twd ?? -1) !== Number(avgCost))) {
         const sale = db.prepare('select customer_id, date from sales where id = ?').get(movement.doc_id);
         assertPeriodUnlocked(db, 'customer', sale.customer_id, sale.date);
-        updateSaleItem.run(Number(itemCost), movement.item_id);
+        if (movement.component_id != null) {
+          db.prepare('update sale_item_components set unit_cost_twd = ?, cost_twd = ? where id = ?')
+            .run(Number(avgCost), Number(itemCost), movement.component_id);
+        } else {
+          updateSaleItem.run(Number(itemCost), movement.item_id);
+        }
       }
+      if (movement.component_id != null) affectedSaleItems.add(movement.item_id);
       affectedSales.add(movement.doc_id);
       stockMilli -= qtyMilli;
     }
@@ -169,6 +225,18 @@ export function rebuildInventory(db, productIds) {
     updateProduct.run(milliToQty(stockMilli), Number(avgCost), at, product.id);
   }
 
+  for (const saleItemId of affectedSaleItems) {
+    db.prepare(
+      `update sale_items set cost_twd = (select coalesce(sum(cost_twd), 0)
+         from sale_item_components where sale_item_id = ?) where id = ?`,
+    ).run(saleItemId, saleItemId);
+  }
+  for (const returnItemId of affectedReturnItems) {
+    db.prepare(
+      `update return_items set cost_twd = (select coalesce(sum(cost_twd), 0)
+         from return_item_components where return_item_id = ?) where id = ?`,
+    ).run(returnItemId, returnItemId);
+  }
   const updateSale = db.prepare(`
     update sales
        set cost_twd = (select coalesce(sum(cost_twd), 0) from sale_items where sale_id = ?)
