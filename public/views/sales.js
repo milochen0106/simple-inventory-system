@@ -43,6 +43,50 @@ export function saleRowClass() {
   return 'row-sale';
 }
 
+/** 整數分 → 輸入欄位字串（元，去掉多餘小數 0）。 */
+function centsToInputText(cents) {
+  if (cents == null) return '';
+  const n = Math.trunc(Number(cents));
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  const whole = Math.floor(abs / 100);
+  const frac = String(abs % 100).padStart(2, '0').replace(/0+$/, '');
+  return frac ? `${sign}${whole}.${frac}` : `${sign}${whole}`;
+}
+
+/** 該列是否應由系統自動帶價（編輯既有單或手動覆寫者不算）。 */
+export function shouldAutoPrice(row) {
+  return Boolean(row && row.product_id && row.autoPriced === true && row.priceManual !== true);
+}
+
+/** 解析結果 → 單價輸入欄位字串（依未稅／含稅模式換算）。無價回空字串。 */
+export function autoPriceInputValue(resolved, { taxMode = 'net', taxRate = 0 } = {}) {
+  if (!resolved || resolved.price_twd == null) return '';
+  let cents = Number(resolved.price_twd);
+  if (taxMode === 'gross') cents += taxOf(cents, Number(taxRate || 0));
+  return centsToInputText(cents);
+}
+
+/** 非同步帶價回應是否仍可套用（避免舊回應覆蓋新選擇或手動輸入）。 */
+export function canApplyPriceResponse({
+  seq, latestSeq, productId, rowProductId, customerId, currentCustomerId,
+} = {}) {
+  return seq === latestSeq
+    && productId !== '' && productId != null
+    && String(productId) === String(rowProductId)
+    && String(customerId) === String(currentCustomerId);
+}
+
+/** 銷貨明細已存 set 組成快照的顯示文字。 */
+export function formatSaleComponentsSnapshot(item) {
+  if (!item || item.price_unit !== 'set' || !Array.isArray(item.components) || item.components.length === 0) {
+    return '';
+  }
+  return item.components
+    .map((c) => `${c.component_name ?? `#${c.component_product_id}`}×${c.qty_per_set}`)
+    .join('、');
+}
+
 /** 由表單資料算出銷貨總金額（稅對單據總額計算）。 */
 export function buildSaleTotals(form) {
   const { tax_rate: taxRate, items = [] } = form;
@@ -99,7 +143,28 @@ export function validateSaleForm(form, stockMap = {}) {
         errors.push(`第 ${i + 1} 列 set 未定義組成零件`);
       } else {
         for (const c of item.components) {
-          const needMilli = (qtyMilli * qtyToMilli(Number(c.qty_per_set), '每組用量')) / 1000;
+          const qps = Number(c.qty_per_set);
+          if (!Number.isFinite(qps) || qps <= 0) {
+            errors.push(`第 ${i + 1} 列 set 組成每組用量必須大於 0 且最多 3 位小數`);
+            continue;
+          }
+          let qpsMilli;
+          try {
+            qpsMilli = qtyToMilli(qps, '每組用量');
+          } catch {
+            errors.push(`第 ${i + 1} 列 set 組成每組用量必須大於 0 且最多 3 位小數`);
+            continue;
+          }
+          if (!c.component_product_id) {
+            errors.push(`第 ${i + 1} 列 set 組成零件不正確`);
+            continue;
+          }
+          const totalTimes1000 = qtyMilli * qpsMilli;
+          if (totalTimes1000 % 1000 !== 0) {
+            errors.push(`第 ${i + 1} 列 set 組成總用量超出千分位精度`);
+            continue;
+          }
+          const needMilli = totalTimes1000 / 1000;
           demandByProduct.set(c.component_product_id,
             (demandByProduct.get(c.component_product_id) ?? 0) + needMilli);
         }
@@ -335,8 +400,7 @@ export async function renderSaleForm(element, params) {
   }
 
   function centsToInput(cents) {
-    if (cents == null) return '';
-    return (Number(cents) / 100).toFixed(2).replace(/\.?0+$/, '');
+    return centsToInputText(cents);
   }
 
   const _now = new Date();
@@ -382,6 +446,8 @@ export async function renderSaleForm(element, params) {
         rowData.product_type = product?.product_type ?? 'part';
         rowData.stock_qty = product?.stock_qty ?? null;
         rowData.buildable_qty = product?.buildable_qty ?? null;
+        rowData.autoPriced = Boolean(product);
+        rowData.priceManual = false;
         if (product?.price_unit) {
           unitSelect.value = product.price_unit;
           rowData.price_unit = unitSelect.value;
@@ -395,7 +461,7 @@ export async function renderSaleForm(element, params) {
         }
         updateStockHint();
         updateAmount();
-        if (product) resolvePriceForRow(rowData);
+        if (product && shouldAutoPrice(rowData)) resolvePriceForRow(rowData);
       },
     });
     const productContainer = picker.container;
@@ -422,9 +488,14 @@ export async function renderSaleForm(element, params) {
     const componentsEditor = createSetComponentsEditor(item.components ?? [], {
       onChange: () => updateAmount(),
     });
+    const savedSnapshotText = formatSaleComponentsSnapshot(item);
+    const snapshotHint = savedSnapshotText
+      ? el('div', { style: { fontSize: '11px', color: 'var(--muted)', marginBottom: '6px' } },
+        `原單已存組成快照：${savedSnapshotText}`)
+      : null;
     const componentsWrap = el('div', {
       style: { display: item.price_unit === 'set' ? '' : 'none', margin: '4px 0 10px' },
-    }, componentsEditor.element);
+    }, ...(snapshotHint ? [snapshotHint] : []), componentsEditor.element);
     const rowEl = el('div', {},
       el('div', { class: 'line-item-row' },
         lineItemCell('商品', productContainer, stockHint),
@@ -449,6 +520,10 @@ export async function renderSaleForm(element, params) {
       priceInput,
       qtyInput,
       updateStockHint: null,
+      // 既有單載入不自動覆寫單價；使用者在 picker 重新選商品才視為自動帶價。
+      autoPriced: false,
+      priceManual: false,
+      _priceSeq: 0,
     };
 
     function updateStockHint() {
@@ -487,7 +562,11 @@ export async function renderSaleForm(element, params) {
     rowData.updateAmount = updateAmount;
 
     qtyInput.addEventListener('input', (e) => { rowData.qty = e.target.value; updateAmount(); });
-    priceInput.addEventListener('input', (e) => { rowData.unit_price_twd = e.target.value; updateAmount(); });
+    priceInput.addEventListener('input', (e) => {
+      rowData.unit_price_twd = e.target.value;
+      rowData.priceManual = true;
+      updateAmount();
+    });
     unitSelect.addEventListener('change', (e) => { rowData.price_unit = e.target.value; updateAmount(); });
 
     if (item.product_id) {
@@ -514,27 +593,49 @@ export async function renderSaleForm(element, params) {
   }
 
   // SET-9：選客戶/商品自動帶入客戶別價格（無設定帶預設價），可手動覆寫。
+  // 查無價時清空欄位；以 request token 與 product/customer 一致性避免舊回應覆蓋。
   async function resolvePriceForRow(row) {
-    if (!row.product_id || !customerSelect.value) return;
+    if (!shouldAutoPrice(row) || !row.product_id || !customerSelect.value) return;
+    const productId = row.product_id;
+    const customerId = customerSelect.value;
+    const seq = (row._priceSeq ?? 0) + 1;
+    row._priceSeq = seq;
     try {
       const resolved = await api.get(
-        `/api/customer-prices/resolve?customer_id=${customerSelect.value}&product_id=${row.product_id}`,
+        `/api/customer-prices/resolve?customer_id=${encodeURIComponent(customerId)}&product_id=${encodeURIComponent(productId)}`,
       );
-      if (resolved?.price_twd == null) return;
-      let cents = Number(resolved.price_twd);
-      if (taxModeSelect.value === 'gross') {
-        cents += taxOf(cents, Number(taxRateInput.value || 0));
-      }
-      row.unit_price_twd = centsToInput(cents);
-      if (row.priceInput) row.priceInput.value = row.unit_price_twd;
+      if (!canApplyPriceResponse({
+        seq,
+        latestSeq: row._priceSeq,
+        productId,
+        rowProductId: row.product_id,
+        customerId,
+        currentCustomerId: customerSelect.value,
+      })) return;
+      if (!shouldAutoPrice(row)) return;
+      const value = autoPriceInputValue(resolved, {
+        taxMode: taxModeSelect.value,
+        taxRate: taxRateInput.value,
+      });
+      row.unit_price_twd = value;
+      if (row.priceInput) row.priceInput.value = value;
       row.updateAmount?.();
     } catch {
       // 帶價失敗不阻擋手動輸入
     }
   }
   customerSelect.addEventListener('change', () => {
-    for (const row of itemsRows) resolvePriceForRow(row);
+    for (const row of itemsRows) {
+      if (shouldAutoPrice(row)) resolvePriceForRow(row);
+    }
   });
+  function repriceForTaxChange() {
+    for (const row of itemsRows) {
+      row.updateAmount?.();
+      if (shouldAutoPrice(row)) resolvePriceForRow(row);
+    }
+    updateTotals();
+  }
 
   const totalsDisplay = el('div', { class: 'totals-bar' },
     totalItem('未稅', '0.00', 't-sub'),
@@ -566,14 +667,8 @@ export async function renderSaleForm(element, params) {
     }
   }
 
-  taxRateInput.addEventListener('input', () => {
-    for (const r of itemsRows) r.updateAmount?.();
-    updateTotals();
-  });
-  taxModeSelect.addEventListener('change', () => {
-    for (const r of itemsRows) r.updateAmount?.();
-    updateTotals();
-  });
+  taxRateInput.addEventListener('input', repriceForTaxChange);
+  taxModeSelect.addEventListener('change', repriceForTaxChange);
 
   const deleteBtn = !isNew && isAdmin ? el('button', {
     type: 'button',

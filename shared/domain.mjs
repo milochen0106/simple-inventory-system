@@ -149,7 +149,7 @@ export function divHalfUp(a, b) {
 }
 
 /** 精確 (a × b) ÷ divisor，最後才 half-up（避免先乘後除的二次捨入）。 */
-function mulDivHalfUp(a, b, divisor) {
+export function mulDivHalfUp(a, b, divisor) {
   if (!Number.isSafeInteger(divisor) || divisor <= 0) {
     throw new AppError('「除數」不是有效數字');
   }

@@ -470,14 +470,14 @@ export async function render(element, params) {
         el('details', {},
           el('summary', {}, '匯入格式說明'),
           el('pre', { style: { marginTop: '8px', fontSize: '12px', background: 'var(--surface-alt)', padding: '8px', borderRadius: 'var(--radius)', overflowX: 'auto' } },
-            'products: name, spec, material, product_type, price_unit, default_sale_price_twd, safety_stock, note, is_active\n' +
+            'products: name, sku, barcode, spec, material, product_type, price_unit, default_sale_price_twd, components, safety_stock, note, is_active\n' +
             'suppliers: name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active\n' +
             'customers: name, contact, phone, mobile, fax, address, tax_id, note, is_active\n' +
             'purchases: doc_no, date, supplier_name, import_mode, tax_rate, tax_in_cost, customs_duty_twd, freight_twd, paid, paid_amount_twd, supplier_invoice_no, supplier_invoice_date, note, source_currency, source_amount, source_exchange_rate, product_name, product_spec, product_material, product_sku, qty, price_unit, unit_price_twd, item_note\n' +
             'sales: doc_no, date, customer_name, tax_rate, paid, paid_amount_twd, invoice_no, invoice_date, invoice_status, note, product_name, product_spec, product_material, product_sku, qty, price_unit, unit_price_twd, item_note\n' +
             '第一列為標題；交易單每列一品項、同一 doc_no 多列合併；金額為整數「分」（台幣），商品/往來對象名稱需完全相符；重複來源單號會略過。UTF-8 編碼。\n' +
             '進貨 import_mode 為 overseas（海外，稅率強制 0）或 local（本土）；source_currency/source_amount/source_exchange_rate 為原幣別備註（選填，三欄全填或全空，不影響金額計算）。\n' +
-            'product_type 為 part（零件，pcs）或 set（套件）；set 組成請於商品詳情維護，銷貨數量填「組」、單價為每組台幣價；進貨只能進零件（pcs）。100pcs 已移除，出現將列入錯誤報告。'
+            'product_type 為 part（零件，pcs）或 set（套件）；set 組成可用 components 欄填「SKU:每組用量;SKU:每組用量」（分號分隔，零件列可排在 set 之後，每組用量最多 3 位小數），或於商品詳情維護；零件不可填 components。銷貨數量填「組」、單價為每組台幣價；進貨只能進零件（pcs）。100pcs 已移除，出現將列入錯誤報告。'
           ),
         ),
       ),

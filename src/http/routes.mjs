@@ -16,6 +16,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { decimalPlaces } from '../../shared/domain.mjs';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
 function csvField(value) {
@@ -91,6 +92,50 @@ function parseCsvText(text) {
 }
 
 const CSV_TYPES = new Set(['products', 'suppliers', 'customers', 'purchases', 'sales']);
+
+/**
+ * 解析 products CSV 的 components 欄位（set 組成）：`SKU:每組用量;SKU:每組用量`。
+ * 回傳 { entries } 或 { error }。
+ */
+function parseCsvComponents(raw) {
+  const text = raw == null ? '' : String(raw).trim();
+  if (!text) return { entries: [] };
+  const entries = [];
+  const seen = new Set();
+  for (const segment of text.split(';')) {
+    const part = segment.trim();
+    if (!part) continue;
+    const sep = part.indexOf(':');
+    if (sep <= 0 || sep === part.length - 1) {
+      return { error: `set 組成「${part}」格式錯誤，應為 SKU:每組用量（多個以分號分隔）` };
+    }
+    const sku = part.slice(0, sep).trim().toUpperCase();
+    const qtyText = part.slice(sep + 1).trim();
+    if (!/^[A-Z0-9-]{3,32}$/.test(sku)) {
+      return { error: `set 組成 SKU「${sku}」格式不正確` };
+    }
+    if (!/^(\d+(\.\d+)?|\.\d+)$/.test(qtyText)) {
+      return { error: `set 組成「${part}」每組用量不是有效數字` };
+    }
+    const qty = Number(qtyText);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return { error: `set 組成「${part}」每組用量必須大於 0` };
+    }
+    if (decimalPlaces(qty, '每組用量') > 3) {
+      return { error: `set 組成「${part}」每組用量最多只能有 3 位小數` };
+    }
+    if (seen.has(sku)) {
+      return { error: `set 組成零件 SKU「${sku}」重複，請合併用量` };
+    }
+    seen.add(sku);
+    entries.push({ sku, qty_per_set: qty });
+  }
+  if (entries.length === 0) {
+    return { error: 'set 組成格式錯誤，應為 SKU:每組用量（多個以分號分隔）' };
+  }
+  return { entries };
+}
+
 function csvRows(db, r, type, parsed) {
   const out = [];
   if (!CSV_TYPES.has(type)) throw new AppError('不支援的資料類型。', 'BAD_REQUEST');
@@ -114,6 +159,10 @@ function csvRows(db, r, type, parsed) {
           if (row.price_unit && !['pcs', 'set'].includes(row.price_unit)) throw new Error('計價單位需為 pcs 或 set（100pcs 已移除）');
           if (row.product_type && !['part', 'set'].includes(row.product_type)) throw new Error('商品類型 product_type 需為 part 或 set');
           if (row.default_sale_price_twd != null && row.default_sale_price_twd !== '' && !(Number.isInteger(Number(row.default_sale_price_twd)) && Number(row.default_sale_price_twd) >= 0)) throw new Error('預設售價 default_sale_price_twd 須為非負整數分');
+          if (row.components && typeof row.components === 'string' && row.components.trim()) {
+            const rowType = row.product_type || (row.price_unit === 'set' ? 'set' : 'part');
+            if (rowType !== 'set') throw new Error('零件（part）不可設定 set 組成');
+          }
         }
         let duplicate;
         if (type === 'products') {
@@ -129,6 +178,42 @@ function csvRows(db, r, type, parsed) {
         seen.add(key);
         out.push({ row: index + 2, status: duplicate || repeatedInFile ? 'skip' : 'ready', reason: duplicate || repeatedInFile ? '自然鍵重複，略過' : '', data: row });
       } catch (err) { out.push({ row: index + 2, status: 'error', reason: err.message }); }
+    }
+    if (type === 'products') {
+      // 第二階段：驗證 set 組成（SKU 可指向 DB 既有零件或同檔其他列，包含排在 set 後面的零件列）。
+      const typeBySku = new Map();
+      for (const p of db.prepare('select sku, product_type from products where sku is not null').all()) {
+        typeBySku.set(String(p.sku).toUpperCase(), p.product_type);
+      }
+      for (const item of out) {
+        if (item.status !== 'ready') continue;
+        const sku = typeof item.data.sku === 'string' && item.data.sku.trim() ? item.data.sku.trim().toUpperCase() : '';
+        const rowType = item.data.product_type || (item.data.price_unit === 'set' ? 'set' : 'part');
+        if (sku && !typeBySku.has(sku)) typeBySku.set(sku, rowType);
+      }
+      for (const item of out) {
+        if (item.status !== 'ready') continue;
+        const rawComponents = item.data.components;
+        if (rawComponents == null || String(rawComponents).trim() === '') continue;
+        try {
+          const ownSku = typeof item.data.sku === 'string' && item.data.sku.trim() ? item.data.sku.trim().toUpperCase() : '';
+          const parsedComponents = parseCsvComponents(rawComponents);
+          if (parsedComponents.error) throw new Error(parsedComponents.error);
+          for (const c of parsedComponents.entries) {
+            if (ownSku && c.sku === ownSku) {
+              throw new Error('set 組成不可包含 set 本身');
+            }
+            const targetType = typeBySku.get(c.sku);
+            if (!targetType) throw new Error(`找不到組成零件 SKU「${c.sku}」`);
+            if (targetType !== 'part') {
+              throw new Error(`組成零件 SKU「${c.sku}」是 set 套件，組成只能包含零件（part）`);
+            }
+          }
+        } catch (err) {
+          item.status = 'error';
+          item.reason = err.message;
+        }
+      }
     }
     return out;
   }
@@ -1098,8 +1183,13 @@ export function createRoutes({ router, repo, db }) {
     let filename = '';
 
     if (type === 'products') {
-      const rows = r.listProducts(db, { includeInactive: true });
-      csv = toCsv(rows, ['id', 'sku', 'barcode', 'name', 'spec', 'material', 'product_type', 'price_unit', 'default_sale_price_twd', 'component_summary', 'buildable_qty', 'safety_stock', 'note', 'is_active']);
+      const rows = r.listProducts(db, { includeInactive: true }).map((p) => ({
+        ...p,
+        components: p.product_type === 'set'
+          ? (p.components ?? []).map((c) => `${c.component_sku}:${c.qty_per_set}`).join(';')
+          : '',
+      }));
+      csv = toCsv(rows, ['id', 'sku', 'barcode', 'name', 'spec', 'material', 'product_type', 'price_unit', 'default_sale_price_twd', 'components', 'component_summary', 'buildable_qty', 'safety_stock', 'note', 'is_active']);
       filename = '進銷存-商品.csv';
     } else if (type === 'suppliers') {
       const rows = r.listParties(db, 'supplier', { includeInactive: true });
@@ -1159,19 +1249,51 @@ export function createRoutes({ router, repo, db }) {
       }
     }
     tx(db, () => {
-      if (['products', 'suppliers', 'customers'].includes(type)) {
+      if (type === 'products') {
+        // 兩階段：先建立全部商品，再套用 set 組成（零件列可能排在 set 後面）。
+        const createdIds = new Map();
+        for (const item of readyRows) {
+          const row = parsed.rows[item.row - 2];
+          try {
+            let id;
+            tx(db, () => {
+              id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, product_type: row.product_type || undefined, price_unit: row.price_unit || undefined, default_sale_price_twd: row.default_sale_price_twd ? Number(row.default_sale_price_twd) : null, safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null });
+              if (row.is_active != null && row.is_active !== '') r.updateProduct(db, id, { is_active: Number(row.is_active) });
+            });
+            createdIds.set(item.row, id);
+            imported.push(item.row);
+          } catch (err) { errors.push({ row: item.row, status: 'error', reason: err.message }); }
+        }
+        for (const item of readyRows) {
+          const row = parsed.rows[item.row - 2];
+          const rawComponents = row.components == null ? '' : String(row.components).trim();
+          const id = createdIds.get(item.row);
+          if (!rawComponents || !id) continue;
+          try {
+            const parsedComponents = parseCsvComponents(rawComponents);
+            if (parsedComponents.error) throw new Error(parsedComponents.error);
+            const components = parsedComponents.entries.map((c) => {
+              const found = db.prepare('select id from products where sku = ?').get(c.sku);
+              if (!found) throw new Error(`找不到組成零件 SKU「${c.sku}」`);
+              return { component_product_id: found.id, qty_per_set: c.qty_per_set };
+            });
+            tx(db, () => r.updateProduct(db, id, { components }));
+          } catch (err) {
+            // 組成套用失敗：移除剛建立的 set，避免留下半套資料。
+            try { r.deleteProduct(db, id); } catch { /* 已不存在 */ }
+            const idx = imported.indexOf(item.row);
+            if (idx >= 0) imported.splice(idx, 1);
+            errors.push({ row: item.row, status: 'error', reason: err.message });
+          }
+        }
+      } else if (['suppliers', 'customers'].includes(type)) {
         for (const item of readyRows) {
           const row = parsed.rows[item.row - 2];
           try {
             tx(db, () => {
-            if (type === 'products') {
-              const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, product_type: row.product_type || undefined, price_unit: row.price_unit || undefined, default_sale_price_twd: row.default_sale_price_twd ? Number(row.default_sale_price_twd) : null, safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null });
-              if (row.is_active != null && row.is_active !== '') r.updateProduct(db, id, { is_active: Number(row.is_active) });
-            } else {
               const kind = type === 'suppliers' ? 'supplier' : 'customer';
               const id = r.createParty(db, kind, { ...row, name: row.name, payment_type: row.payment_type || 'monthly' });
               if (row.is_active != null && row.is_active !== '') r.updateParty(db, kind, id, { is_active: Number(row.is_active) });
-            }
             });
             imported.push(item.row);
           } catch (err) { errors.push({ row: item.row, status: 'error', reason: err.message }); }

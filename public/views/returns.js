@@ -21,6 +21,19 @@ export function buildReturnListQuery({ q = '', type = '', from = '', to = '', pa
   return qs.toString();
 }
 
+/** 退貨明細依類型檢查：進貨退貨不可包含 set 套件（純函式）。 */
+export function validateReturnRowsForType(type, rows = []) {
+  const errors = [];
+  if (type === 'purchase_return') {
+    rows.forEach((row, index) => {
+      if (row && row.product_id && row.product_type === 'set') {
+        errors.push(`第 ${index + 1} 列為 set 套件，進貨退貨不可退 set，請改退組成零件`);
+      }
+    });
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 function formGroup(label, control, style = {}) {
   return el('div', { class: 'form-group', style }, el('label', {}, label), control);
 }
@@ -189,6 +202,7 @@ export async function renderReturnForm(element) {
 
   function addItemRow(item = {}) {
     const picker = createProductPicker({
+      productType: typeSelect.value === 'purchase_return' ? 'part' : '',
       onSelect: (product) => {
         rowData.product_id = product?.id ?? '';
         rowData.product_type = product?.product_type ?? 'part';
@@ -196,15 +210,7 @@ export async function renderReturnForm(element) {
           unitSelect.value = product.price_unit;
           rowData.price_unit = unitSelect.value;
         }
-        if (typeSelect.value === 'purchase_return' && rowData.product_type === 'set') {
-          setHint.textContent = 'set 套件不可進貨退貨，請改退組成零件';
-          setHint.style.color = 'var(--danger)';
-        } else if (rowData.product_type === 'set') {
-          setHint.textContent = `退組回補組成：${product?.component_summary || '依原單快照'}（數量填組數）`;
-          setHint.style.color = 'var(--muted)';
-        } else {
-          setHint.textContent = '';
-        }
+        updateTypeHint(product);
         updateAmount();
       },
     });
@@ -237,7 +243,25 @@ export async function renderReturnForm(element) {
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: item.price_unit || 'pcs',
       product_type: item.product_type || (item.price_unit === 'set' ? 'set' : 'part'),
+      picker,
+      savedComponents: item.components ?? [],
+      updateTypeHint: null,
     };
+    function updateTypeHint(product = null) {
+      if (typeSelect.value === 'purchase_return' && rowData.product_type === 'set') {
+        setHint.textContent = 'set 套件不可進貨退貨，請改退組成零件';
+        setHint.style.color = 'var(--danger)';
+      } else if (rowData.product_type === 'set') {
+        const snapshot = rowData.savedComponents?.length
+          ? rowData.savedComponents.map((c) => `${c.component_name}×${c.qty_per_set}`).join('、')
+          : '';
+        setHint.textContent = `退組回補組成：${snapshot || product?.component_summary || '依原單快照'}（數量填組數）`;
+        setHint.style.color = 'var(--muted)';
+      } else {
+        setHint.textContent = '';
+      }
+    }
+    rowData.updateTypeHint = updateTypeHint;
     function updateAmount() {
       try {
         const qty = Number(qtyInput.value);
@@ -268,11 +292,7 @@ export async function renderReturnForm(element) {
     if (item.qty != null) qtyInput.value = item.qty;
     if (rowData.unit_price_twd !== '') priceInput.value = rowData.unit_price_twd;
     unitSelect.value = rowData.price_unit;
-    if (rowData.product_type === 'set' && item.components?.length) {
-      setHint.textContent = '退組回補組成：'
-        + item.components.map((c) => `${c.component_name}×${c.qty_per_set}`).join('、')
-        + '（數量填組數）';
-    }
+    updateTypeHint();
     itemsContainer.appendChild(rowEl);
     itemsRows.push(rowData);
     updateAmount();
@@ -339,6 +359,12 @@ export async function renderReturnForm(element) {
       e.preventDefault();
       if (submitting) return;
       errorBox.style.display = 'none';
+      const rowCheck = validateReturnRowsForType(typeSelect.value, itemsRows);
+      if (!rowCheck.ok) {
+        errorBox.textContent = rowCheck.errors.join('；');
+        errorBox.style.display = 'block';
+        return;
+      }
       let payload;
       try {
         payload = {
@@ -413,7 +439,14 @@ export async function renderReturnForm(element) {
       el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { location.hash = '#/returns'; } }, '取消'),
       submitBtn));
 
-  typeSelect.addEventListener('change', refreshParties);
+  typeSelect.addEventListener('change', () => {
+    refreshParties();
+    const pickerType = typeSelect.value === 'purchase_return' ? 'part' : '';
+    for (const row of itemsRows) {
+      row.picker?.setProductType(pickerType);
+      row.updateTypeHint?.();
+    }
+  });
   partySelect.addEventListener('change', loadOriginalDocs);
   taxRateInput.addEventListener('input', updateTotals);
   element.replaceChildren(formEl);

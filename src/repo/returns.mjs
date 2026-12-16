@@ -3,7 +3,7 @@
 // 折讓證明單由會計開立，ERP 只回填 allowance_no / allowance_date 勾稽。
 import { AppError } from '../errors.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
-import { decimalPlaces, divHalfUp, lineAmount, qtyToMilli, taxOf } from '../../shared/domain.mjs';
+import { decimalPlaces, divHalfUp, lineAmount, mulDivHalfUp, mulHalfUp, qtyToMilli, taxOf } from '../../shared/domain.mjs';
 import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
@@ -166,14 +166,16 @@ function normalizeItems(db, cfg, items, original) {
         );
       }
       for (const c of components) {
-        if ((qtyMilli * qtyToMilli(c.qty_per_set, '每組用量')) % 1000 !== 0) {
+        const totalTimes1000 = qtyMilli * qtyToMilli(c.qty_per_set, '每組用量');
+        if (totalTimes1000 % 1000 !== 0) {
           throw new AppError(
             `第 ${index + 1} 列 set 組成總用量超出千分位精度，請調整組數或每組用量`,
             'BAD_REQUEST',
             { index: index + 1, component_product_id: c.component_product_id },
           );
         }
-        c.cost_twd = Math.round((qtyMilli * qtyToMilli(c.qty_per_set, '每組用量') / 1000) * c.unit_cost_twd / 1000);
+        // totalMilli 為千分之一單位，成本 = totalMilli × unit_cost_twd ÷ 1000（精確 half-up）
+        c.cost_twd = mulDivHalfUp(totalTimes1000 / 1000, c.unit_cost_twd, 1000);
       }
       costTwd = components.reduce((sum, c) => sum + c.cost_twd, 0);
       unitCost = divHalfUp(costTwd, qty);
@@ -184,7 +186,7 @@ function normalizeItems(db, cfg, items, original) {
       if (cfg.paymentType === 'sale' && originalTotals && originalTotals.qtyMilli > 0) {
         unitCost = divHalfUp(originalTotals.costTwd, originalTotals.qtyMilli / 1000);
       }
-      costTwd = Math.round((qtyMilli * unitCost) / 1000);
+      costTwd = mulHalfUp(qty, unitCost);
     }
 
     return {

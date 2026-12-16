@@ -6,6 +6,15 @@ import { parseAmountOrThrow } from '../../shared/domain.mjs';
 import { createSetComponentsEditor } from '../lib/set-components-editor.mjs';
 import { createPager } from '../lib/pager.mjs';
 
+/** set 套件是否尚未定義任何組成零件（純函式）。 */
+export function isSetMissingComponents(product) {
+  return Boolean(
+    product
+    && product.product_type === 'set'
+    && (!Array.isArray(product.components) || product.components.length === 0),
+  );
+}
+
 /** 建立商品列表 API 查詢字串（純函式）。 */
 export function buildProductListQuery({
   q = '',
@@ -372,6 +381,15 @@ export async function renderProductDetail(element, params) {
     const activeBadge = product.is_active
       ? el('span', { class: 'badge badge-ok' }, '啟用中')
       : el('span', { class: 'badge badge-muted' }, '已停用');
+    const defaultPriceValue = el('span', {},
+      product.default_sale_price_twd != null ? twdMoney(product.default_sale_price_twd) : '未設定');
+    const componentSummaryValue = el('span', {},
+      product.component_summary
+        ? product.component_summary
+        : el('span', { style: { color: 'var(--danger)', fontWeight: '600' } }, '未定義組成'));
+    const buildableQtyValue = el('span', {
+      style: (product.buildable_qty ?? 0) === 0 ? { color: 'var(--danger)' } : {},
+    }, `${product.buildable_qty ?? 0} 組`);
 
     element.replaceChildren(
       el('div', { class: 'section' },
@@ -391,10 +409,10 @@ export async function renderProductDetail(element, params) {
             detailItem('材質', product.material),
             detailItem('商品類型', isSet ? 'set 套件（每組）' : '零件（pcs，每個）'),
             ...(isSet
-              ? [detailItem('組成', product.component_summary || '未定義組成'),
-                 detailItem('目前可組數', `${product.buildable_qty ?? 0} 組`, true, (product.buildable_qty ?? 0) === 0)]
+              ? [detailItem('組成', componentSummaryValue),
+                 detailItem('目前可組數', buildableQtyValue, true)]
               : []),
-            detailItem('預設售價 (TWD)', product.default_sale_price_twd != null ? twdMoney(product.default_sale_price_twd) : '未設定', true),
+            detailItem('預設售價 (TWD)', defaultPriceValue, true),
             ...(isSet ? [] : [
               detailItem('安全庫存', String(product.safety_stock ?? 0), true),
               detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
@@ -407,7 +425,22 @@ export async function renderProductDetail(element, params) {
           )
         ),
 
-        maintenanceSection(product, customers, customerPrices, () => renderProductDetail(element, params)),
+        maintenanceSection(product, customers, customerPrices, {
+          onDefaultPriceChange: (cents) => {
+            product.default_sale_price_twd = cents;
+            defaultPriceValue.textContent = cents != null ? twdMoney(cents) : '未設定';
+          },
+          onComponentsChange: (components, summary, buildableQty) => {
+            product.components = components;
+            product.component_summary = summary;
+            product.buildable_qty = buildableQty ?? 0;
+            componentSummaryValue.replaceChildren(summary
+              ? document.createTextNode(summary)
+              : el('span', { style: { color: 'var(--danger)', fontWeight: '600' } }, '未定義組成'));
+            buildableQtyValue.textContent = `${product.buildable_qty} 組`;
+            buildableQtyValue.style.color = product.buildable_qty === 0 ? 'var(--danger)' : '';
+          },
+        }),
 
         sectionWithTable('歷史進價',
           ['日期', '供應商', '數量', '單價 (TWD)'],
@@ -456,8 +489,8 @@ export async function renderProductDetail(element, params) {
   }
 }
 
-/** 商品維護：預設售價、set 組成、客戶別價格（SET-2/SET-9）。 */
-function maintenanceSection(product, customers, customerPrices, reload) {
+/** 商品維護：預設售價、set 組成、客戶別價格（SET-2/SET-9）。成功後局部更新，不整頁重繪。 */
+function maintenanceSection(product, customers, customerPrices, { onDefaultPriceChange = () => {}, onComponentsChange = () => {} } = {}) {
   const isSet = product.product_type === 'set';
   const centsToInput = (cents) => (cents == null ? '' : String(Number(cents) / 100));
   const defaultPriceInput = el('input', {
@@ -467,48 +500,114 @@ function maintenanceSection(product, customers, customerPrices, reload) {
   const editor = isSet ? createSetComponentsEditor(product.components ?? []) : null;
   if (editor) editor.refreshWarnings(1);
 
-  const customerSelect = el('select', { style: { minWidth: '180px' } },
-    ...customers.map((c) => el('option', { value: String(c.id) }, c.name)));
+  const statusEl = el('span', { role: 'status', style: { fontSize: '12px', color: 'var(--ok, #1b7f4b)' } });
+  let statusTimer = null;
+  function showStatus(message) {
+    statusEl.textContent = message;
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => { statusEl.textContent = ''; }, 4000);
+  }
+
+  const missingWarning = isSet
+    ? el('div', { class: 'field-error', style: { display: 'none' } },
+      'set 套件尚未設定組成零件，請於下方新增至少一個零件後儲存。')
+    : null;
+  function syncComponentWarning() {
+    if (!missingWarning) return;
+    const components = editor.getComponents().filter((c) => c.qty_per_set > 0);
+    missingWarning.style.display = isSetMissingComponents({ product_type: 'set', components }) ? 'block' : 'none';
+  }
+  if (editor) {
+    editor.element.addEventListener('input', syncComponentWarning);
+    editor.element.addEventListener('click', syncComponentWarning);
+    syncComponentWarning();
+  }
+
+  const customerSelect = el('select', { style: { minWidth: '180px' }, disabled: customers.length === 0 },
+    ...(customers.length > 0
+      ? customers.map((c) => el('option', { value: String(c.id) }, c.name))
+      : [el('option', { value: '' }, '尚無客戶，請先建立客戶')]));
   const customerPriceInput = el('input', {
     type: 'text', placeholder: `售價 TWD（${isSet ? '每組' : '每個'}）`, style: { width: '180px' },
   });
 
-  async function run(action, failTitle) {
+  let prices = [...customerPrices];
+
+  async function run(action, failTitle, successMessage) {
     try {
       await action();
-      await reload();
+      if (successMessage) showStatus(successMessage);
+      return true;
     } catch (err) {
       await alertDialog({ title: failTitle, message: err.message || failTitle, tone: 'error' });
+      return false;
     }
   }
 
-  const priceRows = customerPrices.map((row) => el('tr', {},
-    el('td', {}, row.customer_name),
-    el('td', { class: 'numeric' }, twdMoney(row.price_twd)),
-    el('td', {}, el('button', {
-      class: 'btn btn-danger btn-sm',
-      onclick: async () => {
-        const ok = await confirmDialog({
-          title: '刪除客戶別價格',
-          message: `刪除「${row.customer_name}」對此商品的客戶別價格？`,
-          confirmText: '確認刪除', danger: true,
-        });
-        if (ok) run(() => api.del(`/api/customer-prices/${row.id}`), '刪除失敗');
-      },
-    }, '刪除'))));
+  const pricesWrap = el('div', {});
+
+  async function reloadPrices() {
+    try {
+      prices = await api.get(`/api/customer-prices?product_id=${product.id}`);
+    } catch {
+      // 重新查詢失敗時保留原本畫面
+    }
+    renderPriceTable();
+  }
+
+  function renderPriceTable() {
+    if (prices.length === 0) {
+      pricesWrap.replaceChildren(
+        el('div', { style: { fontSize: '13px', color: 'var(--muted)' } }, '尚未設定客戶別價格，銷貨帶入預設售價。'),
+      );
+      return;
+    }
+    const rows = prices.map((row) => el('tr', {},
+      el('td', {}, row.customer_name),
+      el('td', { class: 'numeric' }, twdMoney(row.price_twd)),
+      el('td', {}, el('button', {
+        class: 'btn btn-danger btn-sm',
+        onclick: async () => {
+          const ok = await confirmDialog({
+            title: '刪除客戶別價格',
+            message: `刪除「${row.customer_name}」對此商品的客戶別價格？`,
+            confirmText: '確認刪除', danger: true,
+          });
+          if (!ok) return;
+          await run(async () => {
+            await api.del(`/api/customer-prices/${row.id}`);
+            await reloadPrices();
+          }, '刪除失敗', '已刪除客戶別價格');
+        },
+      }, '刪除'))));
+    pricesWrap.replaceChildren(
+      el('div', { class: 'table-wrap' }, el('table', {},
+        el('thead', {}, el('tr', {},
+          el('th', {}, '客戶'), el('th', { class: 'numeric' }, '售價 (TWD)'), el('th', {}, '操作'))),
+        el('tbody', {}, ...rows))),
+    );
+  }
+  renderPriceTable();
 
   return el('section', { class: 'section' },
-    el('div', { class: 'section-header' }, el('h3', { class: 'section-title' }, '售價與組成維護')),
+    el('div', { class: 'section-header' },
+      el('h3', { class: 'section-title' }, '售價與組成維護'),
+      statusEl),
     el('div', { class: 'card card-pad', style: { display: 'flex', flexDirection: 'column', gap: '16px' } },
+      missingWarning,
       el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
         el('span', { style: { fontWeight: '600' } }, '預設售價'),
         defaultPriceInput,
         el('button', {
           class: 'btn btn-primary btn-sm',
-          onclick: () => run(() => api.put(`/api/products/${product.id}`, {
-            default_sale_price_twd: defaultPriceInput.value.trim() === ''
-              ? null : parseAmountOrThrow(defaultPriceInput.value.trim(), '預設售價'),
-          }), '儲存失敗'),
+          onclick: async () => {
+            await run(async () => {
+              const cents = defaultPriceInput.value.trim() === ''
+                ? null : parseAmountOrThrow(defaultPriceInput.value.trim(), '預設售價');
+              await api.put(`/api/products/${product.id}`, { default_sale_price_twd: cents });
+              onDefaultPriceChange(cents);
+            }, '儲存失敗', '已儲存預設售價');
+          },
         }, '儲存預設售價'),
       ),
       ...(isSet ? [
@@ -516,9 +615,16 @@ function maintenanceSection(product, customers, customerPrices, reload) {
         el('div', {},
           el('button', {
             class: 'btn btn-primary btn-sm',
-            onclick: () => run(() => api.put(`/api/products/${product.id}`, {
-              components: editor.getComponents(),
-            }), '儲存組成失敗'),
+            onclick: async () => {
+              await run(async () => {
+                await api.put(`/api/products/${product.id}`, {
+                  components: editor.getComponents(),
+                });
+                const updated = await api.get(`/api/products/${product.id}`);
+                onComponentsChange(updated.components ?? [], updated.component_summary ?? '', updated.buildable_qty ?? 0);
+                syncComponentWarning();
+              }, '儲存組成失敗', '已儲存 set 組成');
+            },
           }, '儲存 set 組成'),
           el('span', { style: { marginLeft: '10px', fontSize: '12px', color: 'var(--muted)' } },
             '修改組成不影響已開立銷貨單的快照'),
@@ -527,22 +633,25 @@ function maintenanceSection(product, customers, customerPrices, reload) {
       el('div', {},
         el('div', { style: { fontWeight: '600', marginBottom: '8px' } },
           `客戶別價格（${isSet ? '每組' : '每個'}，銷貨自動帶入）`),
-        priceRows.length
-          ? el('div', { class: 'table-wrap' }, el('table', {},
-            el('thead', {}, el('tr', {},
-              el('th', {}, '客戶'), el('th', { class: 'numeric' }, '售價 (TWD)'), el('th', {}, '操作'))),
-            el('tbody', {}, ...priceRows)))
-          : el('div', { style: { fontSize: '13px', color: 'var(--muted)' } }, '尚未設定客戶別價格，銷貨帶入預設售價。'),
+        pricesWrap,
         el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '10px' } },
           customerSelect,
           customerPriceInput,
           el('button', {
             class: 'btn btn-primary btn-sm',
-            onclick: () => run(() => api.post('/api/customer-prices', {
-              customer_id: Number(customerSelect.value),
-              product_id: product.id,
-              price_twd: parseAmountOrThrow(customerPriceInput.value.trim(), '客戶別售價'),
-            }), '儲存客戶別價格失敗'),
+            disabled: customers.length === 0,
+            onclick: async () => {
+              await run(async () => {
+                if (!customerSelect.value) throw new Error('請先建立客戶');
+                await api.post('/api/customer-prices', {
+                  customer_id: Number(customerSelect.value),
+                  product_id: product.id,
+                  price_twd: parseAmountOrThrow(customerPriceInput.value.trim(), '客戶別售價'),
+                });
+                customerPriceInput.value = '';
+                await reloadPrices();
+              }, '儲存客戶別價格失敗', '已儲存客戶別價格');
+            },
           }, '新增／更新客戶別價格'),
         ),
       ),
