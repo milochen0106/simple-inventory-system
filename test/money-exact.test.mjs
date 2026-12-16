@@ -218,10 +218,9 @@ test('lineAmount matches an integer reference for all price units and decimal qu
   const unitPrices = [1, 7, 50, 2995, 12000, 999999];
   const quantitiesHundredths = [1, 5, 23, 50, 99, 100, 101, 150, 230, 999, 1000];
 
-  for (const priceUnit of ['pcs', 'set', '100pcs']) {
-    // set 須給每組內含數量：此處每組 50 個，除數即 50（D3）。
-    const unitsPerSet = priceUnit === 'set' ? 50 : null;
-    const divisor = priceUnit === '100pcs' ? 100 : (unitsPerSet ?? 1);
+  for (const priceUnit of ['pcs', 'set']) {
+    // Sprint 7：pcs 數量為個、set 數量為組，金額皆 qty × 單價。
+    const divisor = 1;
     for (const quantityHundredths of quantitiesHundredths) {
       const qty = quantityHundredths / 100;
       for (const unitPrice of unitPrices) {
@@ -230,7 +229,7 @@ test('lineAmount matches an integer reference for all price units and decimal qu
           BigInt(100 * divisor),
         ));
         assert.equal(
-          domain.lineAmount(qty, unitPrice, priceUnit, unitsPerSet),
+          domain.lineAmount(qty, unitPrice, priceUnit),
           expected,
           `qty=${qty} unitPrice=${unitPrice} priceUnit=${priceUnit}`,
         );
@@ -240,10 +239,10 @@ test('lineAmount matches an integer reference for all price units and decimal qu
 
   // 指定案例：2.3 × 2995 = 6888.5 → 6889。
   assert.equal(domain.lineAmount(2.3, 2995), 6889);
-  // set 指定案例（D3-T1/T2）：500×1750÷50 = 17500；120×2500÷50 = 6000。
-  assert.equal(domain.lineAmount(500, 1750, 'set', 50), 17500);
-  assert.equal(domain.lineAmount(120, 2500, 'set', 50), 6000);
-  assert.throws(() => domain.lineAmount(500, 1750, 'set'), /每組內含數量/);
+  // set 指定案例：10組×1750 = 17500；3組×50000 = 150000。
+  assert.equal(domain.lineAmount(10, 1750, 'set'), 17500);
+  assert.equal(domain.lineAmount(3, 50000, 'set'), 150000);
+  assert.throws(() => domain.lineAmount(100, 12000, '100pcs'), /不支援/);
 });
 
 test('supplier statement TWD equals gross (218) without conversion', () => {

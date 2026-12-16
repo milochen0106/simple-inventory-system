@@ -13,14 +13,15 @@
 // （409 PRODUCT_DUPLICATE），資料庫唯一索引為最後防線。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
-import { normalizeProductKey } from '../../shared/domain.mjs';
+import { decimalPlaces, normalizeProductKey, qtyToMilli } from '../../shared/domain.mjs';
 
 // 供 HTTP 層（CSV 匯入）經 repo 物件取用。
 export { normalizeProductKey };
 import { rebuildInventory } from './inventory.mjs';
 import { pagedQuery } from './pagination.mjs';
 
-const PRICE_UNITS = new Set(['pcs', 'set', '100pcs']);
+const PRICE_UNITS = new Set(['pcs', 'set']);
+const PRODUCT_TYPES = new Set(['part', 'set']);
 const SKU_PATTERN = /^[A-Z0-9-]{3,32}$/;
 
 /**
@@ -61,8 +62,12 @@ export function generateSku(db) {
  * 有紀錄者 SKU 不可變更（D7），刪除亦受限。
  */
 export function hasTransactionHistory(db, productId) {
-  for (const table of ['purchase_items', 'sale_items', 'inventory_adjustments']) {
+  for (const table of ['purchase_items', 'sale_items', 'inventory_adjustments', 'return_items']) {
     const row = db.prepare(`select count(*) as c from ${table} where product_id = ?`).get(productId);
+    if (Number(row.c) > 0) return true;
+  }
+  for (const table of ['sale_item_components', 'return_item_components']) {
+    const row = db.prepare(`select count(*) as c from ${table} where component_product_id = ?`).get(productId);
     if (Number(row.c) > 0) return true;
   }
   return false;
@@ -120,7 +125,7 @@ function normalizePriceUnit(value) {
   const unit = value ?? 'pcs';
   if (!PRICE_UNITS.has(unit)) {
     throw new AppError(
-      `計價單位「${unit}」不正確，必須是 pcs（每個）或 100pcs（每百個）`,
+      `計價單位「${unit}」不正確，必須是 pcs（零件每個）或 set（套件每組）；100pcs 已移除`,
       'BAD_REQUEST',
       { price_unit: unit },
     );
@@ -129,30 +134,140 @@ function normalizePriceUnit(value) {
 }
 
 /**
- * 每組內含數量（D3）：NULL/空字串回 null；其餘須為正整數。
- * price_unit='set' 時必填，由呼叫端以 requireUnitsPerSet 檢查。
+ * 商品類型（SET-1）：part 零件／set 套件。相容舊 price_unit 寫法：
+ * price_unit='set' → set、'pcs' → part；兩者同時給且不一致回 400。
  */
-export function normalizeUnitsPerSet(value) {
-  if (value == null || value === '') return null;
-  const n = typeof value === 'string' ? Number(value) : value;
-  if (!Number.isInteger(n) || n <= 0) {
+export function normalizeProductType(data = {}, fallback = 'part') {
+  let type = data.product_type ?? null;
+  if (type != null && !PRODUCT_TYPES.has(type)) {
     throw new AppError(
-      '「每組內含數量」必須是大於 0 的整數（個）',
+      `商品類型「${type}」不正確，必須是 part（零件）或 set（套件）`,
       'BAD_REQUEST',
-      { units_per_set: value },
+      { product_type: type },
     );
   }
-  return n;
+  if (data.price_unit != null) {
+    const unit = normalizePriceUnit(data.price_unit);
+    const fromUnit = unit === 'set' ? 'set' : 'part';
+    if (type != null && type !== fromUnit) {
+      throw new AppError(
+        `商品類型「${type}」與計價單位「${unit}」不一致（part=pcs、set=set）`,
+        'BAD_REQUEST',
+        { product_type: type, price_unit: unit },
+      );
+    }
+    type = fromUnit;
+  }
+  return type ?? fallback;
 }
 
-function assertUnitsPerSetForUnit(priceUnit, unitsPerSet, name) {
-  if (priceUnit === 'set' && unitsPerSet == null) {
-    throw new AppError(
-      `商品「${name}」以「組」計價，必須填寫每組內含數量（個）`,
-      'BAD_REQUEST',
-      { price_unit: priceUnit, units_per_set: unitsPerSet },
-    );
+export function priceUnitForType(productType) {
+  return productType === 'set' ? 'set' : 'pcs';
+}
+
+function normalizeDefaultSalePrice(value) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new AppError('預設售價必須是大於或等於 0 的整數（分）或留空', 'BAD_REQUEST', { default_sale_price_twd: value });
   }
+  return value;
+}
+
+/**
+ * 驗證 set 組成清單（SET-2）：零件必須是 part、不可含 set 本身或另一 set、
+ * 不可重複、每組用量為正數且最多 3 位小數。回傳正規化陣列（依輸入順序）。
+ */
+export function normalizeComponents(db, components, { setProductId = null } = {}) {
+  if (!Array.isArray(components)) {
+    throw new AppError('set 組成必須是陣列（零件＋每組用量）', 'BAD_REQUEST', { components });
+  }
+  const seen = new Set();
+  return components.map((raw, index) => {
+    const item = raw ?? {};
+    const componentId = Number(item.component_product_id ?? item.product_id);
+    if (!Number.isInteger(componentId) || componentId <= 0) {
+      throw new AppError(`組成第 ${index + 1} 列請選擇有效零件`, 'BAD_REQUEST', { index: index + 1 });
+    }
+    if (setProductId != null && componentId === Number(setProductId)) {
+      throw new AppError('set 組成不可包含 set 本身', 'BAD_REQUEST', { component_product_id: componentId });
+    }
+    if (seen.has(componentId)) {
+      throw new AppError('set 組成零件不可重複，請合併用量', 'BAD_REQUEST', { component_product_id: componentId });
+    }
+    seen.add(componentId);
+    const qty = item.qty_per_set ?? item.qty;
+    if (typeof qty !== 'number' || !Number.isFinite(qty) || qty <= 0 || decimalPlaces(qty) > 3) {
+      throw new AppError(
+        `組成第 ${index + 1} 列每組用量必須是大於 0 且最多 3 位小數的數字`,
+        'BAD_REQUEST',
+        { index: index + 1, qty_per_set: qty },
+      );
+    }
+    const component = db.prepare('select id, name, product_type from products where id = ?').get(componentId);
+    if (!component) {
+      throw new AppError(`找不到組成零件（id：${componentId}）`, 'NOT_FOUND', { component_product_id: componentId });
+    }
+    if (component.product_type !== 'part') {
+      throw new AppError(
+        `組成零件「${component.name}」是 set 套件，組成只能包含零件（part），不可巢狀`,
+        'BAD_REQUEST',
+        { component_product_id: componentId },
+      );
+    }
+    return { component_product_id: componentId, qty_per_set: qty };
+  });
+}
+
+/** set 商品的組成（含零件庫存/成本），part 回空陣列。 */
+export function getSetComponents(db, setProductId) {
+  return db.prepare(`
+    select sc.id, sc.set_product_id, sc.component_product_id, sc.qty_per_set,
+           p.name as component_name, p.spec as component_spec, p.sku as component_sku,
+           p.stock_qty as component_stock_qty, p.avg_cost_twd as component_avg_cost_twd,
+           p.is_active as component_is_active
+      from set_components sc
+      join products p on p.id = sc.component_product_id
+     where sc.set_product_id = ?
+     order by sc.id
+  `).all(setProductId).map((row) => ({
+    ...row,
+    qty_per_set: Number(row.qty_per_set),
+    component_stock_qty: Number(row.component_stock_qty),
+    component_avg_cost_twd: Number(row.component_avg_cost_twd),
+    // 該零件單獨可支應組數（千分位整數除法，向下取整）
+    buildable_by_component: Math.floor(
+      qtyToMilli(Number(row.component_stock_qty), '庫存') / qtyToMilli(Number(row.qty_per_set), '每組用量'),
+    ),
+  }));
+}
+
+/** 可組數 = min(零件庫存 ÷ 每組用量) 向下取整；無組成回 0。 */
+export function buildableQty(components) {
+  if (!components?.length) return 0;
+  return Math.min(...components.map((c) => c.buildable_by_component));
+}
+
+/** 商品列補上 set 組成/摘要/可組數（SET-3）；part 組成為空、可組數 null。 */
+export function enrichProduct(db, row) {
+  if (!row) return row;
+  if (row.product_type !== 'set') {
+    return { ...row, components: [], component_summary: '', buildable_qty: null };
+  }
+  const components = getSetComponents(db, row.id);
+  return {
+    ...row,
+    components,
+    component_summary: components.map((c) => `${c.component_name}×${c.qty_per_set}`).join('、'),
+    buildable_qty: buildableQty(components),
+  };
+}
+
+function replaceSetComponents(db, setProductId, components) {
+  db.prepare('delete from set_components where set_product_id = ?').run(setProductId);
+  const insert = db.prepare(
+    'insert into set_components (set_product_id, component_product_id, qty_per_set) values (?, ?, ?)',
+  );
+  for (const c of components) insert.run(setProductId, c.component_product_id, c.qty_per_set);
 }
 
 function normalizeSafetyStock(value) {
@@ -218,6 +333,7 @@ const PRODUCT_SORT = Object.freeze({
 export function listProducts(db, {
   q = '',
   material = '',
+  product_type = '',
   low = false,
   includeInactive = false,
   sort = '',
@@ -235,6 +351,14 @@ export function listProducts(db, {
     params.push(material);
   }
 
+  if (product_type) {
+    if (!PRODUCT_TYPES.has(product_type)) {
+      throw new AppError(`商品類型「${product_type}」不正確，必須是 part 或 set`, 'BAD_REQUEST', { product_type });
+    }
+    where.push('p.product_type = ?');
+    params.push(product_type);
+  }
+
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     // 空白分詞、跨欄 AND：「油封 TC」應同時命中品名「油封」與規格「TC …」，
@@ -247,7 +371,7 @@ export function listProducts(db, {
   }
 
   if (low) {
-    where.push('p.stock_qty < p.safety_stock');
+    where.push("p.product_type = 'part' and p.stock_qty < p.safety_stock");
   }
 
   // 當 stock_qty = 0 時，標記為「缺貨」而非僅顯示 0
@@ -261,10 +385,13 @@ export function listProducts(db, {
 
   const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
   const sql = `${productSelect()}${whereSql} order by ${orderBy}`;
-  return pagedQuery(db, {
+  const result = pagedQuery(db, {
     countSql: `select count(*) as c from products p${whereSql}`,
     sql, params, page, pageSize: page_size,
   });
+  // pagedQuery 無分頁參數時回傳陣列（CSV 匯出等舊呼叫端），有分頁時回 {rows,...}。
+  if (Array.isArray(result)) return result.map((row) => enrichProduct(db, row));
+  return { ...result, rows: result.rows.map((row) => enrichProduct(db, row)) };
 }
 
 /**
@@ -278,7 +405,7 @@ export function getProduct(db, id) {
   if (!row) {
     throw new AppError(`找不到商品（id：${id}）`, 'NOT_FOUND', { id });
   }
-  return row;
+  return enrichProduct(db, row);
 }
 
 /** 以 SKU 精確查找商品；找不到丟 NOT_FOUND。 */
@@ -289,47 +416,48 @@ export function getProductBySku(db, sku) {
   if (!row) {
     throw new AppError(`找不到 SKU 為「${normalized}」的商品`, 'NOT_FOUND', { sku: normalized });
   }
-  return row;
+  return enrichProduct(db, row);
 }
 
 /**
  * 新增商品，回傳新 id。SKU 留空時自動產生（D7-T4）。
+ * set 套件可同時帶 components 組成清單（SET-2）；set 不建庫存。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{ name: string, spec?: string|null, material?: string|null,
- *           price_unit?: 'pcs'|'set'|'100pcs', units_per_set?: number|null, safety_stock?: number, note?: string|null,
+ *           product_type?: 'part'|'set', price_unit?: 'pcs'|'set',
+ *           default_sale_price_twd?: number|null,
+ *           components?: Array<{component_product_id:number, qty_per_set:number}>,
+ *           safety_stock?: number, note?: string|null,
  *           sku?: string|null, barcode?: string|null }} data
  */
 export function createProduct(db, data = {}) {
   const name = requireName(data.name);
   const spec = optionalText(data.spec);
   const material = optionalText(data.material);
-  const priceUnit = normalizePriceUnit(data.price_unit);
-  const unitsPerSet = normalizeUnitsPerSet(data.units_per_set);
-  assertUnitsPerSetForUnit(priceUnit, unitsPerSet, name);
-  const safetyStock = normalizeSafetyStock(data.safety_stock);
+  const productType = normalizeProductType(data);
+  const defaultSalePrice = normalizeDefaultSalePrice(data.default_sale_price_twd);
+  const safetyStock = productType === 'set' ? 0 : normalizeSafetyStock(data.safety_stock);
   const sku = normalizeSku(data.sku);
   const barcode = normalizeBarcode(data.barcode);
+  if (productType === 'part' && data.components?.length) {
+    throw new AppError('零件（part）不可設定 set 組成', 'BAD_REQUEST', { product_type: productType });
+  }
 
   return tx(db, () => {
+    const components = productType === 'set' && data.components !== undefined
+      ? normalizeComponents(db, data.components) : [];
     const finalSku = sku ?? generateSku(db);
     const normKey = assertNoDuplicate(db, { name, spec, material, sku: finalSku, barcode });
     const result = db.prepare(
-      `insert into products (name, spec, material, price_unit, units_per_set, safety_stock, note, is_active, sku, barcode, norm_key)
-            values (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      `insert into products (name, spec, material, product_type, price_unit, default_sale_price_twd, safety_stock, note, is_active, sku, barcode, norm_key)
+            values (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
     ).run(
-      name,
-      spec,
-      material,
-      priceUnit,
-      unitsPerSet,
-      safetyStock,
-      optionalText(data.note),
-      finalSku,
-      barcode,
-      normKey,
+      name, spec, material, productType, priceUnitForType(productType),
+      defaultSalePrice, safetyStock, optionalText(data.note), finalSku, barcode, normKey,
     );
     const id = Number(result.lastInsertRowid);
+    if (components.length) replaceSetComponents(db, id, components);
     writeAudit(db, { action: 'create', table: 'products', recordId: id, after: getProduct(db, id) });
     return id;
   });
@@ -398,32 +526,40 @@ export function updateProduct(db, id, data = {}) {
       params.push(nextBarcode);
     }
   }
-  // D12：有交易紀錄後 price_unit / units_per_set 不可變更（比照 SKU）。
-  const nextPriceUnit = Object.hasOwn(data, 'price_unit')
-    ? normalizePriceUnit(data.price_unit) : before.price_unit;
-  const nextUnitsPerSet = Object.hasOwn(data, 'units_per_set')
-    ? normalizeUnitsPerSet(data.units_per_set) : (before.units_per_set ?? null);
-  if (nextPriceUnit !== before.price_unit || nextUnitsPerSet !== (before.units_per_set ?? null)) {
-    if (hasTransactionHistory(db, id)) {
+  // Sprint 7：商品類型有交易紀錄或庫存後不可變更（比照 SKU / D12）；
+  // 組成清單可隨時修改（銷貨快照不受影響）。
+  const typeProvided = Object.hasOwn(data, 'product_type') || Object.hasOwn(data, 'price_unit');
+  const nextType = typeProvided ? normalizeProductType(data, before.product_type) : before.product_type;
+  if (nextType !== before.product_type) {
+    if (hasTransactionHistory(db, id) || Number(before.stock_qty) !== 0) {
       throw new AppError(
-        `商品「${before.name}」已有交易紀錄，計價單位與每組內含數量不可變更。`,
+        `商品「${before.name}」已有交易紀錄或庫存，商品類型不可變更。`,
         'CONFLICT',
-        { id, price_unit: before.price_unit, units_per_set: before.units_per_set ?? null },
+        { id, product_type: before.product_type },
       );
     }
-    assertUnitsPerSetForUnit(nextPriceUnit, nextUnitsPerSet, nextName);
-    if (Object.hasOwn(data, 'price_unit')) {
-      sets.push('price_unit = ?');
-      params.push(nextPriceUnit);
+    if (nextType === 'part') {
+      // set 轉 part：組成一併清除。
+      db.prepare('delete from set_components where set_product_id = ?').run(id);
     }
-    if (Object.hasOwn(data, 'units_per_set')) {
-      sets.push('units_per_set = ?');
-      params.push(nextUnitsPerSet);
-    }
-  } else if (Object.hasOwn(data, 'price_unit') || Object.hasOwn(data, 'units_per_set')) {
-    assertUnitsPerSetForUnit(nextPriceUnit, nextUnitsPerSet, nextName);
+    sets.push('product_type = ?', 'price_unit = ?');
+    params.push(nextType, priceUnitForType(nextType));
+    if (nextType === 'set') { sets.push('safety_stock = 0', 'stock_qty = 0', 'avg_cost_twd = 0'); }
   }
-  if (Object.hasOwn(data, 'safety_stock')) {
+  if (Object.hasOwn(data, 'components')) {
+    if (nextType !== 'set') {
+      throw new AppError('零件（part）不可設定 set 組成', 'BAD_REQUEST', { product_type: nextType });
+    }
+    replaceSetComponents(db, id, normalizeComponents(db, data.components, { setProductId: id }));
+    // 組成變更也要進稽核：確保 sets 非空走更新路徑。
+    if (!sets.includes('updated_at = ?')) { /* 由下方統一補 */ }
+    sets.push('note = note');
+  }
+  if (Object.hasOwn(data, 'default_sale_price_twd')) {
+    sets.push('default_sale_price_twd = ?');
+    params.push(normalizeDefaultSalePrice(data.default_sale_price_twd));
+  }
+  if (Object.hasOwn(data, 'safety_stock') && nextType !== 'set') {
     sets.push('safety_stock = ?');
     params.push(normalizeSafetyStock(data.safety_stock));
   }
@@ -478,6 +614,30 @@ export function deleteProduct(db, id) {
       throw new AppError('此商品已有庫存調整紀錄，不能刪除，請改為停用', 'CONFLICT', { id });
     }
 
+    const returnRefs = Number(
+      db.prepare('select count(*) as c from return_items where product_id = ?').get(id).c,
+    );
+    if (returnRefs > 0) {
+      throw new AppError('此商品已有退貨紀錄，不能刪除，請改為停用', 'CONFLICT', { id });
+    }
+    const componentRefs = db.prepare(
+      `select p.name from set_components sc join products p on p.id = sc.set_product_id
+        where sc.component_product_id = ? order by p.id limit 1`,
+    ).get(id);
+    if (componentRefs) {
+      throw new AppError(
+        `此零件是 set「${componentRefs.name}」的組成，不能刪除，請先自組成移除或改為停用`,
+        'CONFLICT', { id },
+      );
+    }
+    const snapshotRefs = Number(db.prepare(
+      `select (select count(*) from sale_item_components where component_product_id = ?)
+            + (select count(*) from return_item_components where component_product_id = ?) as c`,
+    ).get(id, id).c);
+    if (snapshotRefs > 0) {
+      throw new AppError('此零件已有 set 銷貨／退貨組成快照紀錄，不能刪除，請改為停用', 'CONFLICT', { id });
+    }
+
     db.prepare('delete from products where id = ?').run(id);
     writeAudit(db, { action: 'delete', table: 'products', recordId: id, before, after: null });
   });
@@ -528,6 +688,9 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
   return tx(db, () => {
     const master = getProduct(db, masterId);
     const merged = uniqueDuplicates.map((id) => getProduct(db, id));
+    if (master.product_type !== 'part' || merged.some((d) => d.product_type !== 'part')) {
+      throw new AppError('set 套件不可合併，請先調整組成或停用。', 'BAD_REQUEST', { master_id: masterId });
+    }
     for (const dup of merged) {
       if (dup.norm_key !== master.norm_key) {
         throw new AppError(
@@ -546,7 +709,7 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
     }));
 
     for (const dup of merged) {
-      for (const table of ['purchase_items', 'sale_items', 'inventory_adjustments']) {
+      for (const table of ['purchase_items', 'sale_items', 'inventory_adjustments', 'return_items']) {
         db.prepare(`update ${table} set product_id = ? where product_id = ?`).run(masterId, dup.id);
       }
       const note = dup.note

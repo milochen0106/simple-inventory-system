@@ -216,29 +216,19 @@ export function parseAmount(input, label = '數值') {
 }
 
 /**
- * 單行金額（分）。qty 一律為基本單位「個」。
- * priceUnit='pcs' 表示單價為「每個」；'set' 表示單價為「每組」（須給 unitsPerSet）；
- * '100pcs' 表示單價為「每 100 個」。
- * @param {number} qty 數量（個，可為小數）
- * @param {number} unitPriceCents 單價（分，依 priceUnit）
- * @param {'pcs'|'set'|'100pcs'} [priceUnit='pcs']
- * @param {number|null} [unitsPerSet] 每組內含數量（個，正整數）；priceUnit='set' 時必填
+ * 單行金額（分）。Sprint 7：qty 依商品類型計——part 為個（pcs）、set 為組（set），
+ * 單價皆為每單位售價，金額 = qty × 單價。100pcs 已移除。
+ * @param {number} qty 數量（個或組，可為小數）
+ * @param {number} unitPriceCents 單價（分/個或分/組）
+ * @param {'pcs'|'set'} [priceUnit='pcs']
  * @returns {number} 分
  */
-export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs', unitsPerSet = null) {
-  if (priceUnit !== 'pcs' && priceUnit !== 'set' && priceUnit !== '100pcs') {
-    throw new AppError(`「計價單位」不支援：${priceUnit}`);
+export function lineAmount(qty, unitPriceCents, priceUnit = 'pcs') {
+  if (priceUnit !== 'pcs' && priceUnit !== 'set') {
+    throw new AppError(`「計價單位」不支援：${priceUnit}（僅 pcs 或 set）`);
   }
-  let divisor = 1;
-  if (priceUnit === '100pcs') divisor = 100;
-  if (priceUnit === 'set') {
-    if (!Number.isInteger(unitsPerSet) || unitsPerSet <= 0) {
-      throw new AppError('以「組」計價時必須定義每組內含數量（正整數）');
-    }
-    divisor = unitsPerSet;
-  }
-  // 精確 (qty × 單價) ÷ divisor，最後才 half-up：2.3 × 2995 = 6888.5 → 6889。
-  return mulDivHalfUp(qty, unitPriceCents, divisor);
+  // 精確 qty × 單價，最後才 half-up：2.3 × 2995 = 6888.5 → 6889。
+  return mulDivHalfUp(qty, unitPriceCents, 1);
 }
 
 /**

@@ -143,7 +143,7 @@ test('createProduct validates name, price_unit and safety_stock', () => {
   const db = openDb();
 
   assert.throws(() => newProduct(db, { name: '   ' }), /品名不可空白/);
-  assert.throws(() => newProduct(db, { price_unit: 'box' }), /pcs|100pcs/);
+  assert.throws(() => newProduct(db, { price_unit: 'box' }), /pcs|set/);
   assert.throws(() => newProduct(db, { safety_stock: -1 }), /安全庫存/);
   assert.throws(() => newProduct(db, { safety_stock: Number.NaN }), /安全庫存/);
 });

@@ -21,41 +21,39 @@ function setup() {
   return { db, supplierId, customerId };
 }
 
-test('D3-T1/T2/T3: set purchase, split sale, mixed units match hand calculation', () => {
+test('D3-T1/T2/T3: part purchase/sale in pcs match hand calculation (Sprint 7 model)', () => {
   const { db, supplierId, customerId } = setup();
-  const productId = createProduct(db, {
-    name: 'O-Ring', spec: '20*2.4', price_unit: 'set', units_per_set: 50,
-  });
+  const productId = createProduct(db, { name: 'O-Ring', spec: '20*2.4', price_unit: 'pcs' });
 
-  // T1：500 個（=10 組）× NT$17.50/組，運費 2500 分
+  // T1：500 個 × 35 分/個，運費 2500 分 → amount 17500、landed 40
   const p1 = createPurchase(db, {
     supplier_id: supplierId, date: '2026-12-01', import_mode: 'overseas',
     customs_duty_twd: 0, freight_twd: 2500,
-    items: [{ product_id: productId, qty: 500, price_unit: 'set', unit_price_twd: 1750 }],
+    items: [{ product_id: productId, qty: 500, price_unit: 'pcs', unit_price_twd: 35 }],
   });
   const doc1 = getPurchase(db, p1.id);
   assert.equal(doc1.items[0].amount_twd, 17500);
-  assert.equal(doc1.items[0].units_per_set, 50);
+  assert.equal(doc1.items[0].price_unit, 'pcs');
   assert.equal(doc1.items[0].landed_unit_cost_twd, 40);
   let product = getProduct(db, productId);
   assert.equal(product.stock_qty, 500);
   assert.equal(product.avg_cost_twd, 40);
 
-  // T2：拆零出貨 120 個 × NT$25.00/組，稅率 5%
+  // T2：出貨 120 個 × 50 分/個，稅率 5%
   const s1 = createSale(db, {
     customer_id: customerId, date: '2026-12-02', tax_rate: 0.05,
-    items: [{ product_id: productId, qty: 120, price_unit: 'set', unit_price_twd: 2500 }],
+    items: [{ product_id: productId, qty: 120, price_unit: 'pcs', unit_price_twd: 50 }],
   });
   const sale1 = getSale(db, s1.id);
   assert.equal(sale1.items[0].amount_twd, 6000);
-  assert.equal(sale1.items[0].units_per_set, 50);
+  assert.equal(sale1.items[0].price_unit, 'pcs');
   assert.equal(sale1.header.tax_twd, 300);
   assert.equal(sale1.header.total_twd, 6300);
   assert.equal(sale1.header.cost_twd, 4800);
   product = getProduct(db, productId);
   assert.equal(product.stock_qty, 380);
 
-  // T3：散裝進貨 200 個 × 30 分，再以 100pcs 售 100 個 × NT$45.00/100pcs
+  // T3：散裝進貨 200 個 × 30 分，再售 100 個 × 45 分/個
   createPurchase(db, {
     supplier_id: supplierId, date: '2026-12-03', import_mode: 'local',
     tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
@@ -66,59 +64,74 @@ test('D3-T1/T2/T3: set purchase, split sale, mixed units match hand calculation'
   assert.equal(product.avg_cost_twd, 37); // halfUp((380*40+200*30)/580)
   const s2 = createSale(db, {
     customer_id: customerId, date: '2026-12-04', tax_rate: 0.05,
-    items: [{ product_id: productId, qty: 100, price_unit: '100pcs', unit_price_twd: 4500 }],
+    items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_twd: 45 }],
   });
   const sale2 = getSale(db, s2.id);
   assert.equal(sale2.items[0].amount_twd, 4500);
-  assert.equal(sale2.items[0].units_per_set, null);
+  assert.equal(sale2.items[0].price_unit, 'pcs');
   assert.equal(sale2.header.cost_twd, 3700);
   product = getProduct(db, productId);
   assert.equal(product.stock_qty, 480);
   db.close();
 });
 
-test('D3-T4: set without units_per_set rejected; price_unit/units locked after transactions', () => {
-  const { db, supplierId } = setup();
-  // set 商品未填每組數量建檔 → 400
+test('D3-T4: set without components cannot sell; type locked after transactions', () => {
+  const { db, supplierId, customerId } = setup();
+  const partId = createProduct(db, { name: '零件A', price_unit: 'pcs' });
+  createPurchase(db, {
+    supplier_id: supplierId, date: '2026-12-01',
+    items: [{ product_id: partId, qty: 100, price_unit: 'pcs', unit_price_twd: 10 }],
+  });
+  // set 未定義組成可建檔，但銷貨擋下
+  const emptySetId = createProduct(db, { name: '空套件', product_type: 'set' });
   assert.throws(
-    () => createProduct(db, { name: '無組數', price_unit: 'set' }),
-    (err) => err.code === 'BAD_REQUEST' && /每組內含數量/.test(err.message),
+    () => createSale(db, {
+      customer_id: customerId, date: '2026-12-02',
+      items: [{ product_id: emptySetId, qty: 1, price_unit: 'set', unit_price_twd: 1000 }],
+    }),
+    (err) => err.code === 'BAD_REQUEST' && /未定義組成/.test(err.message),
   );
-  // 非正整數 → 400
+  // 組成用量非正數 → 400
   assert.throws(
-    () => createProduct(db, { name: '小數組', price_unit: 'set', units_per_set: 2.5 }),
+    () => createProduct(db, {
+      name: '壞套件', product_type: 'set',
+      components: [{ component_product_id: partId, qty_per_set: 0 }],
+    }),
     (err) => err.code === 'BAD_REQUEST',
   );
-  // 商品未定義每組數量卻以 set 建單 → 400 且無資料寫入
-  const plainId = createProduct(db, { name: '散裝品', price_unit: 'pcs' });
+  // set 不可進貨 → 400 且無資料寫入
   assert.throws(
     () => createPurchase(db, {
       supplier_id: supplierId, date: '2026-12-01',
-      items: [{ product_id: plainId, qty: 10, price_unit: 'set', unit_price_twd: 1000 }],
+      items: [{ product_id: emptySetId, qty: 10, price_unit: 'pcs', unit_price_twd: 1000 }],
     }),
-    (err) => err.code === 'BAD_REQUEST' && /units_per_set/.test(err.message),
+    (err) => err.code === 'BAD_REQUEST' && /不可進貨/.test(err.message),
   );
-  assert.equal(db.prepare('select count(*) c from purchases').get().c, 0);
+  assert.equal(db.prepare('select count(*) c from purchases').get().c, 1);
 
-  // 無交易紀錄可改 price_unit/units_per_set
-  updateProduct(db, plainId, { price_unit: 'set', units_per_set: 20 });
-  assert.equal(getProduct(db, plainId).units_per_set, 20);
+  // 無交易紀錄可改類型並設定組成
+  const plainId = createProduct(db, { name: '散裝品', price_unit: 'pcs' });
+  updateProduct(db, plainId, {
+    product_type: 'set',
+    components: [{ component_product_id: partId, qty_per_set: 20 }],
+  });
+  assert.equal(getProduct(db, plainId).components[0].qty_per_set, 20);
 
-  // 有交易後改 price_unit 或 units_per_set → 409
-  createPurchase(db, {
-    supplier_id: supplierId, date: '2026-12-01',
-    items: [{ product_id: plainId, qty: 100, price_unit: 'set', unit_price_twd: 1000 }],
+  // 賣 set 後改類型 → 409
+  createSale(db, {
+    customer_id: customerId, date: '2026-12-02',
+    items: [{ product_id: plainId, qty: 1, price_unit: 'set', unit_price_twd: 1000 }],
   });
   assert.throws(
-    () => updateProduct(db, plainId, { units_per_set: 25 }),
+    () => updateProduct(db, plainId, { product_type: 'part' }),
     (err) => err.code === 'CONFLICT',
   );
   assert.throws(
     () => updateProduct(db, plainId, { price_unit: 'pcs' }),
     (err) => err.code === 'CONFLICT',
   );
-  // 同值更新不擋
-  updateProduct(db, plainId, { price_unit: 'set', units_per_set: 20, note: 'ok' });
+  // 同值更新不擋；組成仍可修改（快照不受影響）
+  updateProduct(db, plainId, { product_type: 'set', note: 'ok' });
   db.close();
 });
 
@@ -334,7 +347,7 @@ test('M-T1: v6 migration converts amounts, aborts on set without units, resumes 
     fix.close();
 
     const db = openDb(file);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 10);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 11);
     const purchase = db.prepare('select * from purchases where id = 1').get();
     assert.equal(purchase.import_mode, 'overseas');
     assert.equal(purchase.subtotal_twd, 43500); // halfUp(10000 × 4.35)
@@ -347,7 +360,7 @@ test('M-T1: v6 migration converts amounts, aborts on set without units, resumes 
     assert.equal(item.unit_price_twd, 4350);
     assert.equal(item.amount_twd, 43500);
     assert.equal(item.landed_unit_cost_twd, 4350);
-    assert.equal(db.prepare('select units_per_set from products where id = 2').get().units_per_set, 50);
+    assert.equal(db.prepare('select product_type from products where id = 2').get().product_type, 'part'); // 舊 set 商品轉 part（Sprint 7）
     assert.equal(db.prepare("select count(*) c from settings where key = 'default_exchange_rate'").get().c, 0);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     // 遷移前備份已自動產生

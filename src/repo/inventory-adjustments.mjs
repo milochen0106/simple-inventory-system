@@ -133,7 +133,10 @@ export function createInventoryAdjustment(db, payload = {}) {
   const data = normalize(payload ?? {});
   try {
     return tx(db, () => {
-      getProduct(db, data.product_id);
+      const product = getProduct(db, data.product_id);
+      if (product.product_type === 'set') {
+        throw new AppError(`set 套件「${product.name}」不建庫存，不可庫存調整；請調整其組成零件`, 'BAD_REQUEST', { product_id: data.product_id });
+      }
       // D5：交易內、寫入前檢查調整日期期間（不論是否改變平均成本，負調整亦同）。
       assertAdjustmentPeriodUnlocked(db, data.date);
       const docNo = nextDocNo(db, 'adjustment', data.date);
@@ -173,7 +176,10 @@ export function updateInventoryAdjustment(db, id, payload = {}) {
       // D5：雙向檢查原日期與新日期的期間。
       assertAdjustmentPeriodUnlocked(db, before.date);
       assertAdjustmentPeriodUnlocked(db, next.date);
-      getProduct(db, next.product_id);
+      const nextProduct = getProduct(db, next.product_id);
+      if (nextProduct.product_type === 'set') {
+        throw new AppError(`set 套件「${nextProduct.name}」不建庫存，不可庫存調整；請調整其組成零件`, 'BAD_REQUEST', { product_id: next.product_id });
+      }
     db.prepare(`
       update inventory_adjustments
          set product_id = ?, date = ?, qty_delta = ?, unit_cost_twd = ?, reason = ?, note = ?, updated_at = ?

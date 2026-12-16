@@ -37,18 +37,18 @@ function receiveLot(db, supplierId, productId, { date, qty, unitPriceTwd, overhe
     tax_in_cost: 0,
     customs_duty_twd: overhead,
     freight_twd: 0,
-    items: [{ product_id: productId, qty, price_unit: '100pcs', unit_price_twd: unitPriceTwd }],
+    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_twd: unitPriceTwd }],
   });
 }
 
 /** 兩批次：A 2026-10-08 500個 @612、B 2026-11-18 300個 @655。 */
 function twoLots(db, supplierId, productId) {
-  // 舊 CNY 單價 × 匯率 4.35 等值換算：12000×4.35=52200、15000×4.35=65250（台幣分/100pcs）。
+  // pcs 單價：A 522 分/個、B 652 分/個＋overhead 900 → landed 612／655。
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-08', qty: 500, unitPriceTwd: 52200, overhead: 45000,
+    date: '2026-10-08', qty: 500, unitPriceTwd: 522, overhead: 45000,
   });
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-18', qty: 300, unitPriceTwd: 65250, overhead: 750,
+    date: '2026-11-18', qty: 300, unitPriceTwd: 652, overhead: 900,
   });
 }
 
@@ -129,8 +129,8 @@ test('supplier preview carries TWD amounts per row without exchange rate', () =>
   const purchase = createPurchase(db, {
     supplier_id: supplierId, date: '2026-12-03', import_mode: 'overseas',
     tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0,
-    // 舊 CNY 12000 分/100pcs × 4.35 = 台幣 52200 分/100pcs。
-    items: [{ product_id: productId, qty: 500, price_unit: '100pcs', unit_price_twd: 52200 }],
+    // 500 個 × 522 分/個 = 261000 分。
+    items: [{ product_id: productId, qty: 500, price_unit: 'pcs', unit_price_twd: 522 }],
   });
 
   const { header, rows, totals } = previewStatement(db, {
@@ -140,7 +140,7 @@ test('supplier preview carries TWD amounts per row without exchange rate', () =>
   assert.equal(header.party.id, supplierId);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].doc_no, purchase.doc_no);
-  // net = 500 × 52200 ÷ 100 = 261,000（台幣分），tax = 0，gross = net。
+  // net = 500 × 522 = 261,000（台幣分），tax = 0，gross = net。
   assert.equal(rows[0].net, 261000);
   assert.equal(rows[0].tax, 0);
   assert.equal(rows[0].gross, 261000);

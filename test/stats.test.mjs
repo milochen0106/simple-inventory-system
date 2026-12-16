@@ -21,13 +21,12 @@ function setup() {
   return { db, supplierId, customerId, productId };
 }
 
-// unitPriceTwd 為台幣分/100pcs；舊 CNY 單價已 × 匯率 4.35 等值換算
-// （12000×4.35=52200、15000×4.35=65250）。
+// unitPriceTwd 為台幣分/個（pcs）。
 function receiveLot(db, supplierId, productId, { date, qty, unitPriceTwd, overhead = 0 }) {
   return createPurchase(db, {
     supplier_id: supplierId, date, import_mode: 'overseas',
     tax_rate: 0, tax_in_cost: 0, customs_duty_twd: overhead, freight_twd: 0,
-    items: [{ product_id: productId, qty, price_unit: '100pcs', unit_price_twd: unitPriceTwd }],
+    items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_twd: unitPriceTwd }],
   });
 }
 
@@ -40,7 +39,7 @@ test('dashboard uses the 26-25 accounting period, not the calendar month', () =>
 
   // 需要庫存才能銷貨：先進一筆批次。
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-15', qty: 1000, unitPriceTwd: 52200, overhead: 0,
+    date: '2026-10-15', qty: 1000, unitPriceTwd: 522, overhead: 0,
   });
 
   // 11/28 屬於 12/03 的期（11/26~12/25）；10/20 屬於上一期（10/26~11/25）。
@@ -79,9 +78,9 @@ test('dashboard returns zeroes on an empty database without throwing', () => {
 test('dashboard computes gross_profit and margin from allocations', () => {
   const { db, supplierId, customerId, productId } = setup();
 
-  // 進貨：500 個 @52200 台幣分/100pcs（舊 CNY 12000×4.35），overhead 45000 → unit_cost 612
+  // 進貨：500 個 @522 分/個，overhead 45000 → unit_cost 612
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-28', qty: 500, unitPriceTwd: 52200, overhead: 45000,
+    date: '2026-11-28', qty: 500, unitPriceTwd: 522, overhead: 45000,
   });
 
   // 銷貨 120 個 @800 分/個，稅率 0 → net 96000，成本 120×612 = 73440
@@ -91,7 +90,7 @@ test('dashboard computes gross_profit and margin from allocations', () => {
   });
 
   const d = dashboard(db, '2026-12-03');
-  // 進貨小計 net = 500×52200÷100 = 261000；總成本 net_twd = 261000 + 45000 開銷 = 306000
+  // 進貨小計 net = 500×522 = 261000；總成本 net_twd = 261000 + 45000 開銷 = 306000
   assert.equal(d.purchases.net, 261000);
   assert.equal(d.purchases.net_twd, 306000);
   assert.equal(d.purchases.count, 1);
@@ -105,10 +104,10 @@ test('productHistory returns purchase/sale rows with moving-average model', () =
   const { db, supplierId, customerId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-08', qty: 500, unitPriceTwd: 52200, overhead: 45000,
+    date: '2026-10-08', qty: 500, unitPriceTwd: 522, overhead: 45000,
   });
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-18', qty: 300, unitPriceTwd: 65250, overhead: 750,
+    date: '2026-11-18', qty: 300, unitPriceTwd: 652, overhead: 900,
   });
   createSale(db, {
     customer_id: customerId, date: '2026-11-28', tax_rate: 0,
@@ -128,7 +127,7 @@ test('productHistory sales include per-sale profit from allocations', () => {
   const { db, supplierId, customerId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-08', qty: 500, unitPriceTwd: 52200, overhead: 45000,
+    date: '2026-10-08', qty: 500, unitPriceTwd: 522, overhead: 45000,
   });
   const sale = createSale(db, {
     customer_id: customerId, date: '2026-11-28', tax_rate: 0,
@@ -150,13 +149,13 @@ test('productHistory purchases include TWD unit price and unit cost, no exchange
   const { db, supplierId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
-    date: '2026-10-08', qty: 500, unitPriceTwd: 52200, overhead: 45000,
+    date: '2026-10-08', qty: 500, unitPriceTwd: 522, overhead: 45000,
   });
 
   const h = productHistory(db, productId);
   assert.equal(h.purchases.length, 1);
   assert.equal(h.purchases[0].exchange_rate, undefined);
-  assert.equal(h.purchases[0].unit_price_twd, 52200);
+  assert.equal(h.purchases[0].unit_price_twd, 522);
   // 到岸成本 (261000 + 45000) ÷ 500 = 612 分/個
   assert.equal(h.purchases[0].unit_cost_twd, 612);
   assert.equal(h.purchases[0].supplier_name, '義烏供應商');
@@ -176,13 +175,13 @@ test('partyLedger totals reconcile with getParty totals', () => {
   const { db, supplierId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-28', qty: 500, unitPriceTwd: 52200, overhead: 45000,
+    date: '2026-11-28', qty: 500, unitPriceTwd: 522, overhead: 45000,
   });
 
   const ledger = partyLedger(db, 'supplier', supplierId);
   const party = getParty(db, 'supplier', supplierId);
 
-  // 應付 = 500 × 52200 ÷ 100 = 261000（台幣分，舊 CNY 60000×4.35 等值）
+  // 應付 = 500 × 522 = 261000（台幣分）
   assert.equal(ledger.rows[0].currency, 'TWD');
   assert.equal(ledger.rows[0].rate, undefined);
   assert.equal(ledger.rows[0].twd, ledger.rows[0].gross);
@@ -200,7 +199,7 @@ test('partyLedger customer rows with date filter', () => {
   const { db, supplierId, customerId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-20', qty: 1000, unitPriceTwd: 52200, overhead: 0,
+    date: '2026-11-20', qty: 1000, unitPriceTwd: 522, overhead: 0,
   });
 
   createSale(db, {
@@ -228,7 +227,7 @@ test('partyLedger returns rows newest first by date desc, id desc', () => {
   const { db, supplierId, customerId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-20', qty: 1000, unitPriceTwd: 52200, overhead: 0,
+    date: '2026-11-20', qty: 1000, unitPriceTwd: 522, overhead: 0,
   });
 
   createSale(db, {
@@ -261,10 +260,10 @@ test('partyLedger supplier returns rows newest first by date desc, id desc', () 
   const { db, supplierId, productId } = setup();
 
   receiveLot(db, supplierId, productId, {
-    date: '2026-11-20', qty: 100, unitPriceTwd: 52200, overhead: 0,
+    date: '2026-11-20', qty: 100, unitPriceTwd: 522, overhead: 0,
   });
   receiveLot(db, supplierId, productId, {
-    date: '2026-12-05', qty: 100, unitPriceTwd: 52200, overhead: 0,
+    date: '2026-12-05', qty: 100, unitPriceTwd: 522, overhead: 0,
   });
 
   const ledger = partyLedger(db, 'supplier', supplierId);

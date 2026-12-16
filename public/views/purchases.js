@@ -47,11 +47,11 @@ export function purchaseRowClass() {
 /**
  * 由表單資料算出進貨總金額與各列成本（純函式，可測；全台幣分）。
  * 輸入：{ import_mode, tax_rate, tax_in_cost, customs_duty_twd, freight_twd,
- *         items: [{ qty, price_unit, unit_price_twd, units_per_set }] }
+ *         items: [{ qty, price_unit: 'pcs', unit_price_twd }] }
  * 輸出：{ subtotal_twd, tax_twd, total_twd, total_cost_twd, lines }
  *       lines[i] 含 amount_twd 與 landed_unit_cost_twd（每「個」到岸成本）。
  * 海外模式強制 tax_rate = 0、tax_in_cost = 0（比照後端 D4-2 正規化）。
- * set 明細金額 = qty × unit_price_twd ÷ units_per_set（lineAmount half-up）。
+ * 進貨只能進零件（pcs），金額 = qty × unit_price_twd（lineAmount half-up）。
  */
 export function buildPurchaseTotals(form) {
   const { tax_rate: taxRate, tax_in_cost: taxInCost,
@@ -63,7 +63,7 @@ export function buildPurchaseTotals(form) {
   const lineItems = items.map((item) => ({
     ...item,
     amount_twd: lineAmount(
-      Number(item.qty), Number(item.unit_price_twd), item.price_unit, item.units_per_set ?? null,
+      Number(item.qty), Number(item.unit_price_twd), item.price_unit,
     ),
   }));
 
@@ -143,11 +143,8 @@ export function validatePurchaseForm(form) {
       if (!Number.isFinite(priceTwd) || priceTwd < 0) {
         errors[`${prefix}.unit_price_twd`] = '單價不可為負';
       }
-      if (!['pcs', 'set', '100pcs'].includes(item.price_unit)) {
-        errors[`${prefix}.price_unit`] = '計價單位不正確';
-      } else if (item.price_unit === 'set'
-        && !(Number.isInteger(Number(item.units_per_set)) && Number(item.units_per_set) > 0)) {
-        errors[`${prefix}.units_per_set`] = '以 set 計價時，商品須先設定每組數量';
+      if (item.price_unit !== 'pcs') {
+        errors[`${prefix}.price_unit`] = '進貨只能進零件（pcs），set 套件不可進貨';
       }
     });
   }
@@ -435,12 +432,11 @@ export async function renderPurchaseForm(element, params) {
 
   function addItemRow(item = {}) {
     const picker = createProductPicker({
+      productType: 'part',
       onSelect: (product) => {
         rowData.product_id = product?.id ?? '';
-        if (product?.price_unit) {
-          unitSelect.value = product.price_unit;
-          rowData.price_unit = unitSelect.value;
-        }
+        unitSelect.value = 'pcs';
+        rowData.price_unit = 'pcs';
         updateAmount();
       },
     });
@@ -448,10 +444,8 @@ export async function renderPurchaseForm(element, params) {
     const qtyInput = el('input', { type: 'text', placeholder: '數量（個）' });
     const priceInput = el('input', { type: 'text', placeholder: '單價 (TWD)' });
     const setHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', lineHeight: '1.5' } }, '');
-    const unitSelect = el('select', {},
-      el('option', { value: 'pcs' }, 'pcs（每個）'),
-      el('option', { value: 'set' }, 'set（每組）'),
-      el('option', { value: '100pcs' }, '100pcs（每百個）')
+    const unitSelect = el('select', { disabled: true, 'aria-label': '單位（進貨固定 pcs）' },
+      el('option', { value: 'pcs' }, 'pcs（每個）')
     );
     const amountDisplay = el('span', { class: 'mono line-item-subtotal', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
@@ -469,7 +463,7 @@ export async function renderPurchaseForm(element, params) {
       lineItemCell('商品', productContainer),
       lineItemCell('數量', qtyInput),
       lineItemCell('單價 (TWD)', priceInput),
-      lineItemCell('換算提示', setHint),
+      lineItemCell('提示', setHint),
       lineItemCell('單位', unitSelect),
       lineItemCell('小計 (TWD)', amountDisplay),
       el('div', { class: 'line-item-actions' }, removeBtn),
@@ -479,8 +473,7 @@ export async function renderPurchaseForm(element, params) {
       product_id: item.product_id || '',
       qty: item.qty || '',
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
-      price_unit: item.price_unit || 'pcs',
-      units_per_set: item.units_per_set ?? null,
+      price_unit: 'pcs',
       priceInput,
     };
 
@@ -488,18 +481,9 @@ export async function renderPurchaseForm(element, params) {
       return picker.getProduct();
     }
 
-    // 每組數量取自所選商品主檔；編輯既有單且商品已不在清單時退回明細快照。
     function refreshUnitsPerSet() {
-      const product = selectedProduct();
-      if (product) rowData.units_per_set = product.units_per_set ?? null;
-      if (unitSelect.value === 'set') {
-        setHint.textContent = rowData.units_per_set
-          ? `每組 ${rowData.units_per_set} 個，數量請填個數`
-          : '此商品未設定每組數量，請先至商品資料補填';
-        setHint.style.color = rowData.units_per_set ? 'var(--muted)' : 'var(--danger)';
-      } else {
-        setHint.textContent = '';
-      }
+      setHint.textContent = '進貨只進零件，數量填個數';
+      setHint.style.color = 'var(--muted)';
     }
 
     if (item.product_id) {
@@ -508,15 +492,14 @@ export async function renderPurchaseForm(element, params) {
         name: item.product_name || `商品 #${item.product_id}`,
         spec: item.product_spec ?? null,
         sku: item.product_sku ?? null,
-        price_unit: item.product_price_unit || item.price_unit || 'pcs',
-        units_per_set: item.product_units_per_set ?? item.units_per_set ?? null,
+        price_unit: 'pcs', product_type: 'part',
         stock_qty: item.product_stock_qty ?? null,
       });
       rowData.product_id = item.product_id;
     }
     if (item.qty != null) qtyInput.value = item.qty;
     if (rowData.unit_price_twd !== '') priceInput.value = rowData.unit_price_twd;
-    unitSelect.value = item.price_unit || rowData.price_unit || 'pcs';
+    unitSelect.value = 'pcs';
     rowData.price_unit = unitSelect.value;
     refreshUnitsPerSet();
 
@@ -527,7 +510,7 @@ export async function renderPurchaseForm(element, params) {
         let amtTwd = 0;
         if (qty > 0 && priceInput.value !== '') {
           const priceCents = parseAmountOrThrow(priceInput.value, '單價');
-          amtTwd = lineAmount(qty, priceCents, unitSelect.value, rowData.units_per_set ?? null);
+          amtTwd = lineAmount(qty, priceCents, 'pcs');
           amountDisplay.textContent = twdMoney(amtTwd);
         } else {
           amountDisplay.textContent = '0.00';
@@ -593,7 +576,6 @@ export async function renderPurchaseForm(element, params) {
           qty: Number(it.qty || 0),
           price_unit: it.price_unit,
           unit_price_twd: it.unit_price_twd === '' ? 0 : parseAmountOrThrow(String(it.unit_price_twd), '單價'),
-          units_per_set: it.units_per_set ?? null,
         })),
       });
       setTotal('t-sub', twdMoney(t.subtotal_twd));
@@ -685,11 +667,7 @@ export async function renderPurchaseForm(element, params) {
         return;
       }
 
-      // units_per_set 快照由後端自商品主檔複製，不送出；驗證時帶入前端已知值檢查 set 明細。
-      const validation = validatePurchaseForm({
-        ...formData,
-        items: formData.items.map((item, i) => ({ ...item, units_per_set: itemsRows[i]?.units_per_set ?? null })),
-      });
+      const validation = validatePurchaseForm(formData);
       if (!validation.ok) {
         errorBox.textContent = '表單有誤：' + Object.values(validation.errors).join('；');
         errorBox.style.display = 'block';

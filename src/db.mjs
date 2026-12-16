@@ -1,17 +1,17 @@
 // 資料庫核心：連線、遷移、交易、單號、稽核紀錄。
 //
 // 只用 Node.js 內建模組（node:sqlite），沒有任何 npm 依賴。
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 import { getAuthUserId } from './auth-context.mjs';
-import { mulHalfUp, normalizeProductKey } from '../shared/domain.mjs';
+import { divHalfUp, mulHalfUp, normalizeProductKey, qtyToMilli } from '../shared/domain.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -110,13 +110,14 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
     );
   }
 
-  // v5/v6 遷移前自動備份（僅檔案型資料庫；VACUUM 不可在交易內執行）。
-  if (current > 0 && current < SCHEMA_VERSION && !skipPreMigrationBackup) {
-    const mainFile = db.prepare('PRAGMA database_list').all()
-      .find((row) => row.name === 'main')?.file;
-    if (mainFile) backupBeforeMigration(db);
+  // 遷移前自動備份（僅檔案型資料庫；VACUUM 不可在交易內執行）。
+  let migrationBackupFile = null;
+  let mainFile = null;
+  if (current > 0 && current < SCHEMA_VERSION) {
+    mainFile = db.prepare('PRAGMA database_list').all()
+      .find((row) => row.name === 'main')?.file || null;
+    if (mainFile && !skipPreMigrationBackup) migrationBackupFile = backupBeforeMigration(db);
   }
-
   // v2 → v3 會重建 products 與明細表。SQLite 在 foreign_keys 啟用時
   // 不允許 DROP 被明細引用的 products，因此只在遷移交易期間關閉外鍵，
   // 並於 COMMIT 前執行 foreign_key_check 驗證所有關聯仍完整。
@@ -124,9 +125,18 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
   if (current >= 3 && current < 7) assertSetUnitsReady(db);
   if (current >= 2 && current < 9) assertStatementDocNoUnique(db);
 
+  // Sprint 7 / v11：刪除清單先於交易算出並（檔案型 DB）寫出 JSON 供核對，
+  // 交易失敗時檔案維持 status=planned，不會誤報已刪除。
+  const v11Plan = current >= 2 && current < 11
+    ? planMigrationV11(db, { fromVersion: current, backupFile: migrationBackupFile, mainFile })
+    : null;
+  if (v11Plan?.report_file) writeMigrationV11Report(v11Plan);
+
+
   const rebuildingSetUnit = current === 2;
   const rebuildingV7 = current >= 2 && current < 7;
-  if (rebuildingSetUnit || rebuildingV7) db.exec('PRAGMA foreign_keys = OFF');
+  const rebuildingV11 = current >= 2 && current < 11;
+  if (rebuildingSetUnit || rebuildingV7 || rebuildingV11) db.exec('PRAGMA foreign_keys = OFF');
   try {
     // SQLite 的 DDL 也在交易內，整份 schema 要嘛全上、要嘛全不上，
     // 避免中途失敗留下半套資料表。
@@ -159,7 +169,9 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
 
       if (current < 10) migrateV10(db);
 
-      if (rebuildingV7) {
+      if (rebuildingV11) migrateV11(db, v11Plan);
+
+      if (rebuildingV7 || rebuildingV11) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
         if (violations.length > 0) {
           throw new AppError('資料庫升級後外鍵檢查失敗，遷移已取消。', 'CONFLICT', {
@@ -173,7 +185,26 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       }
     });
   } finally {
-    if (rebuildingSetUnit || rebuildingV7) db.exec('PRAGMA foreign_keys = ON');
+    if (rebuildingSetUnit || rebuildingV7 || rebuildingV11) db.exec('PRAGMA foreign_keys = ON');
+  }
+  if (v11Plan) {
+    v11Plan.status = 'completed';
+    v11Plan.completed_at = nowIso();
+    try {
+      db.prepare(
+        `insert into settings (key, value) values ('migration_v11_deletion_list', ?)
+         on conflict(key) do update set value = excluded.value`,
+      ).run(JSON.stringify(v11Plan));
+    } catch { /* settings 表異常不掩蓋遷移成功；檔案清單仍在 */ }
+    if (v11Plan.report_file) writeMigrationV11Report(v11Plan);
+    const d = v11Plan.deleted;
+    console.warn(
+      `[遷移 v11] 100pcs 單據刪除清單：進貨 ${d.purchases.length} 張、銷貨 ${d.sales.length} 張、`
+      + `退貨 ${d.returns.length} 張；清單位置：${v11Plan.report_file ?? 'settings.migration_v11_deletion_list（API GET /api/migrations/v11/deletions）'}`,
+    );
+    for (const doc of [...d.purchases, ...d.sales, ...d.returns]) {
+      console.warn(`[遷移 v11] 已刪除 ${doc.doc_no}（${doc.date}，金額 ${doc.total_twd} 分，原因：${doc.reason}）`);
+    }
   }
 }
 
@@ -682,6 +713,383 @@ function migrateV10(db) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_purchases_supplier_invoice_no
       ON purchases (supplier_invoice_no) WHERE supplier_invoice_no IS NOT NULL;
   `);
+}
+
+/**
+ * Sprint 7 / v11 遷移計畫（交易外計算）：100pcs 明細所屬單據整張刪除
+ * （含連結退貨與付款），舊 set 明細轉 pcs、舊 set/100pcs 商品轉 part。
+ * 刪除清單機制：檔案型 DB 寫 backups/migration-v11-deletions-<ts>.json
+ * （刪除前 status=planned、成功後改 completed），同時存 settings
+ * `migration_v11_deletion_list` 供 API GET /api/migrations/v11/deletions 查詢，
+ * 並逐張 console.warn。備份檔路徑一併記錄於清單。
+ */
+function planMigrationV11(db, { fromVersion, backupFile, mainFile }) {
+  const tables = new Set(
+    db.prepare("select name from sqlite_master where type = 'table'").all().map((r) => r.name),
+  );
+  const has = (t) => tables.has(t);
+  const docList = (sql) => (sql ? db.prepare(sql).all() : []);
+  // v7 前進貨金額欄為 *_cny（遷移中才換算台幣），清單金額以當時欄位記錄。
+  const purchaseSubtotal = hasColumn(db, 'purchases', 'subtotal_twd') ? 'p.subtotal_twd' : 'p.subtotal_cny';
+  const purchaseTotal = hasColumn(db, 'purchases', 'total_twd') ? 'p.total_twd' : 'p.total_cny';
+  const purchases = has('purchases') && has('purchase_items') ? docList(`
+    select distinct p.id, p.doc_no, p.date, ${purchaseSubtotal} as subtotal_twd, ${purchaseTotal} as total_twd
+      from purchases p join purchase_items pi on pi.purchase_id = p.id
+     where pi.price_unit = '100pcs' order by p.id`) : [];
+  const sales = has('sales') && has('sale_items') ? docList(`
+    select distinct s.id, s.doc_no, s.date, s.subtotal_twd, s.total_twd
+      from sales s join sale_items si on si.sale_id = s.id
+     where si.price_unit = '100pcs' order by s.id`) : [];
+  const purchaseIds = purchases.map((r) => r.id);
+  const saleIds = sales.map((r) => r.id);
+  let returns = [];
+  if (has('returns') && has('return_items')) {
+    const marks = (ids) => (ids.length ? ids.map(() => '?').join(',') : 'null');
+    returns = db.prepare(`
+      select distinct r.id, r.doc_no, r.date, r.subtotal_twd, r.total_twd, r.type, r.original_doc_id
+        from returns r left join return_items ri on ri.return_id = r.id
+       where ri.price_unit = '100pcs'
+          or (r.type = 'purchase_return' and r.original_doc_id in (${marks(purchaseIds)}))
+          or (r.type = 'sales_return' and r.original_doc_id in (${marks(saleIds)}))
+       order by r.id`).all(...purchaseIds, ...saleIds);
+  }
+  const returnIds = returns.map((r) => r.id);
+  const reasonFor = (doc, kind) => {
+    if (kind === 'return') {
+      const has100 = has('return_items') && db.prepare(
+        "select 1 from return_items where return_id = ? and price_unit = '100pcs'",
+      ).get(doc.id);
+      return has100 ? '含 100pcs 明細' : '連結至被刪除的 100pcs 單據';
+    }
+    return '含 100pcs 明細';
+  };
+  const shape = (rows, kind) => rows.map((r) => ({
+    id: r.id, doc_no: r.doc_no, date: r.date,
+    subtotal_twd: Number(r.subtotal_twd), total_twd: Number(r.total_twd),
+    reason: reasonFor(r, kind),
+  }));
+
+  // 舊 set 明細（不在刪除單據內）轉 pcs 的數量；每組數量缺失時中止（無從換算單價）。
+  const converted = { purchase_items: 0, sale_items: 0, return_items: 0 };
+  const missingUnits = [];
+  const countSet = (itemTable, docColumn, deletedIds, key) => {
+    if (!has(itemTable)) return;
+    const rows = db.prepare(
+      `select i.id, i.${docColumn} as doc_id,
+              ${hasColumn(db, itemTable, 'units_per_set') ? 'i.units_per_set' : 'null'} as item_units,
+              ${hasColumn(db, 'products', 'units_per_set') ? 'p.units_per_set' : 'null'} as product_units,
+              p.name as product_name
+         from ${itemTable} i join products p on p.id = i.product_id
+        where i.price_unit = 'set' order by i.id`,
+    ).all().filter((r) => !deletedIds.includes(r.doc_id));
+    converted[key] = rows.length;
+    for (const row of rows) {
+      const units = row.item_units ?? row.product_units;
+      if (!Number.isInteger(units) || units <= 0) {
+        missingUnits.push(`${itemTable} #${row.id}（商品「${row.product_name}」）`);
+      }
+    }
+  };
+  countSet('purchase_items', 'purchase_id', purchaseIds, 'purchase_items');
+  countSet('sale_items', 'sale_id', saleIds, 'sale_items');
+  countSet('return_items', 'return_id', returnIds, 'return_items');
+  if (missingUnits.length > 0) {
+    throw new AppError(
+      '資料庫升級中止：以下舊 set 明細未定義每組內含數量，請先補填 units_per_set 或刪除該資料後重跑：'
+      + missingUnits.join('、'),
+      'CONFLICT',
+      { set_rows_missing_units: missingUnits },
+    );
+  }
+
+  const convertedProducts = has('products') ? db.prepare(
+    "select id, name, price_unit from products where price_unit in ('set', '100pcs') order by id",
+  ).all().map((r) => ({ id: r.id, name: r.name, from_price_unit: r.price_unit })) : [];
+
+  let paymentsCount = 0;
+  if (has('payments')) {
+    const ids = new Set();
+    const collect = (rows) => rows.forEach((r) => ids.add(r.id));
+    if (purchaseIds.length) collect(db.prepare(
+      `select id from payments where doc_type = 'purchase' and doc_id in (${purchaseIds.map(() => '?').join(',')})`,
+    ).all(...purchaseIds));
+    if (saleIds.length) collect(db.prepare(
+      `select id from payments where doc_type = 'sale' and doc_id in (${saleIds.map(() => '?').join(',')})`,
+    ).all(...saleIds));
+    if (returnIds.length && has('returns')) collect(db.prepare(
+      `select offset_payment_id as id from returns
+        where id in (${returnIds.map(() => '?').join(',')}) and offset_payment_id is not null`,
+    ).all(...returnIds));
+    paymentsCount = ids.size;
+  }
+
+  let reportFile = null;
+  if (mainFile) {
+    const now = new Date();
+    const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
+    reportFile = join(backupBaseDir(), 'backups', `migration-v11-deletions-${ts}.json`);
+  }
+
+  return {
+    schema_from: fromVersion,
+    schema_to: 11,
+    status: 'planned',
+    generated_at: nowIso(),
+    completed_at: null,
+    database_file: mainFile,
+    backup_file: backupFile,
+    report_file: reportFile,
+    deleted: {
+      purchases: shape(purchases, 'purchase'),
+      sales: shape(sales, 'sale'),
+      returns: shape(returns, 'return'),
+      payments_count: paymentsCount,
+    },
+    converted_set_items: converted,
+    converted_products: convertedProducts,
+    note: '舊 set 明細 qty 原為個數，轉 pcs 時 qty 不變、單價=明細金額÷qty（half-up），金額與庫存不變；舊 set/100pcs 商品轉 part 保留原名。',
+  };
+}
+
+function writeMigrationV11Report(plan) {
+  mkdirSync(dirname(plan.report_file), { recursive: true });
+  writeFileSync(plan.report_file, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+}
+
+/** BigInt half-up 除法（遷移庫存重播用）。 */
+function halfUpDivideBig(numerator, denominator) {
+  const negative = numerator < 0n;
+  const abs = negative ? -numerator : numerator;
+  const q = abs / denominator;
+  const r = abs % denominator;
+  const rounded = r * 2n >= denominator ? q + 1n : q;
+  return negative ? -rounded : rounded;
+}
+
+/**
+ * v11 刪除 100pcs 單據後，庫存快取必須依剩餘流水重播（否則 stock_qty/avg_cost
+ * 仍含已刪單據）。重播規則與 repo/inventory.mjs 一致（此處全為 part）；
+ * 若剩餘流水出現負庫存（例：刪進貨但銷貨仍在），丟錯使整個遷移回滾，
+ * 刪除清單檔案維持 planned 供人工處理後重跑。
+ */
+function replayInventoryAfterV11(db) {
+  const products = db.prepare('select id, name from products order by id').all();
+  const affectedSales = new Set();
+  const affectedReturns = new Set();
+  for (const product of products) {
+    const movements = db.prepare(`
+      select kind, doc_id, doc_no, date, created_at, item_id, qty, unit_cost, existing_cost from (
+        select 'purchase' as kind, 0 as kind_order, p.id as doc_id, p.doc_no, p.date, p.created_at,
+               pi.id as item_id, pi.qty, pi.landed_unit_cost_twd as unit_cost, null as existing_cost
+          from purchases p join purchase_items pi on pi.purchase_id = p.id where pi.product_id = ?
+        union all
+        select 'sale', 2, s.id, s.doc_no, s.date, s.created_at, si.id, si.qty, null, si.cost_twd
+          from sales s join sale_items si on si.sale_id = s.id where si.product_id = ?
+        union all
+        select 'adjustment', 1, a.id, a.doc_no, a.date, a.created_at, a.id, a.qty_delta, a.unit_cost_twd, null
+          from inventory_adjustments a where a.product_id = ?
+        union all
+        select r.type, 3, r.id, r.doc_no, r.date, r.created_at, ri.id, ri.qty, ri.unit_cost_twd, ri.cost_twd
+          from returns r join return_items ri on ri.return_id = r.id where ri.product_id = ?
+      ) order by date, created_at, kind_order, doc_id, item_id
+    `).all(product.id, product.id, product.id, product.id);
+    let stockMilli = 0n;
+    let avgCost = 0n;
+    for (const m of movements) {
+      const qtyMilli = BigInt(qtyToMilli(Number(m.qty), '數量'));
+      if (m.kind === 'purchase' || m.kind === 'sales_return'
+        || (m.kind === 'adjustment' && qtyMilli > 0n)) {
+        const next = stockMilli + qtyMilli;
+        avgCost = halfUpDivideBig(stockMilli * avgCost + qtyMilli * BigInt(Number(m.unit_cost)), next);
+        stockMilli = next;
+        continue;
+      }
+      const outMilli = m.kind === 'adjustment' ? -qtyMilli : qtyMilli;
+      if (outMilli > stockMilli) {
+        throw new AppError(
+          `資料庫升級中止：刪除 100pcs 單據後「${product.name}」庫存不足以支應剩餘單據 ${m.doc_no}（${m.date}，需要 ${Number(outMilli) / 1000} 個、當時庫存 ${Number(stockMilli) / 1000} 個）。遷移已回滾，請先處理該單據後重跑；刪除清單見 migration-v11-deletions 檔案。`,
+          'CONFLICT',
+          { product_id: product.id, doc_no: m.doc_no },
+        );
+      }
+      if (m.kind === 'sale') {
+        const itemCost = halfUpDivideBig(qtyMilli * avgCost, 1000n);
+        db.prepare('update sale_items set cost_twd = ? where id = ?').run(Number(itemCost), m.item_id);
+        affectedSales.add(m.doc_id);
+      } else if (m.kind === 'purchase_return') {
+        const itemCost = halfUpDivideBig(qtyMilli * avgCost, 1000n);
+        db.prepare('update return_items set unit_cost_twd = ?, cost_twd = ? where id = ?')
+          .run(Number(avgCost), Number(itemCost), m.item_id);
+        affectedReturns.add(m.doc_id);
+      }
+      stockMilli -= outMilli;
+    }
+    db.prepare('update products set stock_qty = ?, avg_cost_twd = ? where id = ?')
+      .run(Number(stockMilli) / 1000, Number(avgCost), product.id);
+  }
+  for (const id of affectedSales) {
+    db.prepare('update sales set cost_twd = (select coalesce(sum(cost_twd),0) from sale_items where sale_id = ?) where id = ?').run(id, id);
+  }
+  for (const id of affectedReturns) {
+    db.prepare('update returns set cost_twd = (select coalesce(sum(cost_twd),0) from return_items where return_id = ?) where id = ?').run(id, id);
+  }
+}
+
+/**
+ * v10 → v11（Sprint 7）：刪除 100pcs 單據、舊 set 明細轉 pcs、商品轉 part，
+ * 重建 products/purchase_items/sale_items/return_items（移除 units_per_set、
+ * price_unit 收斂 pcs/set、新增 product_type/default_sale_price_twd）。
+ * set_components/sale_item_components/return_item_components/customer_prices
+ * 已由 schema.sql 建立。交易內執行，失敗回滾。
+ */
+function migrateV11(db, plan) {
+  const purchaseIds = plan.deleted.purchases.map((d) => d.id);
+  const saleIds = plan.deleted.sales.map((d) => d.id);
+  const returnIds = plan.deleted.returns.map((d) => d.id);
+  const marks = (ids) => ids.map(() => '?').join(',');
+
+  if (purchaseIds.length) {
+    db.prepare(`delete from payments where doc_type = 'purchase' and doc_id in (${marks(purchaseIds)})`).run(...purchaseIds);
+  }
+  if (saleIds.length) {
+    db.prepare(`delete from payments where doc_type = 'sale' and doc_id in (${marks(saleIds)})`).run(...saleIds);
+  }
+  if (returnIds.length) {
+    db.prepare(
+      `delete from payments where id in (select offset_payment_id from returns where id in (${marks(returnIds)}) and offset_payment_id is not null)`,
+    ).run(...returnIds);
+    db.prepare(`delete from return_items where return_id in (${marks(returnIds)})`).run(...returnIds);
+    db.prepare(`delete from returns where id in (${marks(returnIds)})`).run(...returnIds);
+  }
+  // 明細顯式刪除，不依賴 ON DELETE CASCADE（舊庫表定義可能不一致）。
+  if (purchaseIds.length) {
+    db.prepare(`delete from purchase_items where purchase_id in (${marks(purchaseIds)})`).run(...purchaseIds);
+    db.prepare(`delete from purchases where id in (${marks(purchaseIds)})`).run(...purchaseIds);
+  }
+  if (saleIds.length) {
+    db.prepare(`delete from sale_items where sale_id in (${marks(saleIds)})`).run(...saleIds);
+    db.prepare(`delete from sales where id in (${marks(saleIds)})`).run(...saleIds);
+  }
+
+  // 舊 set 明細轉 pcs：qty 原為個數不變，單價以明細金額÷qty 重算（half-up），
+  // 金額欄位不動（整除誤差以明細總額為準），庫存與成本不受影響。
+  for (const table of ['purchase_items', 'sale_items', 'return_items']) {
+    const rows = db.prepare(
+      `select id, qty, amount_twd from ${table} where price_unit = 'set'`,
+    ).all();
+    const update = db.prepare(
+      `update ${table} set price_unit = 'pcs', unit_price_twd = ? where id = ?`,
+    );
+    for (const row of rows) update.run(divHalfUp(Number(row.amount_twd), Number(row.qty)), row.id);
+  }
+
+  const hasSku = hasColumn(db, 'products', 'sku');
+  db.exec(`
+    CREATE TABLE products_new (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      name         TEXT    NOT NULL,
+      spec         TEXT,
+      material     TEXT,
+      product_type TEXT    NOT NULL DEFAULT 'part' CHECK (product_type IN ('part', 'set')),
+      price_unit   TEXT    NOT NULL DEFAULT 'pcs' CHECK (price_unit IN ('pcs', 'set')),
+      default_sale_price_twd INTEGER CHECK (default_sale_price_twd IS NULL OR default_sale_price_twd >= 0),
+      safety_stock REAL    NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
+      stock_qty    REAL    NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+      avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
+      note         TEXT,
+      is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      sku          TEXT,
+      barcode      TEXT,
+      norm_key     TEXT,
+      created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    INSERT INTO products_new (id, name, spec, material, product_type, price_unit, default_sale_price_twd,
+      safety_stock, stock_qty, avg_cost_twd, note, is_active, sku, barcode, norm_key, created_at, updated_at)
+      SELECT id, name, spec, material, 'part', 'pcs', NULL,
+             safety_stock, stock_qty, avg_cost_twd, note, is_active,
+             ${hasSku ? 'sku, barcode, norm_key' : 'NULL, NULL, NULL'}, created_at, updated_at
+        FROM products;
+
+    CREATE TABLE purchase_items_new (
+      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+      purchase_id          INTEGER NOT NULL REFERENCES purchases (id) ON DELETE CASCADE,
+      product_id           INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      qty                  REAL    NOT NULL CHECK (qty > 0),
+      price_unit           TEXT    NOT NULL DEFAULT 'pcs' CHECK (price_unit IN ('pcs')),
+      unit_price_twd       INTEGER NOT NULL,
+      amount_twd           INTEGER NOT NULL,
+      landed_unit_cost_twd INTEGER NOT NULL,
+      note                 TEXT
+    );
+    INSERT INTO purchase_items_new (id, purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_twd, note)
+      SELECT id, purchase_id, product_id, qty, 'pcs', unit_price_twd, amount_twd, landed_unit_cost_twd, note FROM purchase_items;
+
+    CREATE TABLE sale_items_new (
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      sale_id        INTEGER NOT NULL REFERENCES sales (id) ON DELETE CASCADE,
+      product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      qty            REAL    NOT NULL CHECK (qty > 0),
+      price_unit     TEXT    NOT NULL DEFAULT 'pcs' CHECK (price_unit IN ('pcs', 'set')),
+      unit_price_twd INTEGER NOT NULL,
+      amount_twd     INTEGER NOT NULL,
+      cost_twd       INTEGER NOT NULL DEFAULT 0,
+      note           TEXT
+    );
+    INSERT INTO sale_items_new (id, sale_id, product_id, qty, price_unit, unit_price_twd, amount_twd, cost_twd, note)
+      SELECT id, sale_id, product_id, qty, 'pcs', unit_price_twd, amount_twd, cost_twd, note FROM sale_items;
+
+    CREATE TABLE return_items_new (
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_id      INTEGER NOT NULL REFERENCES returns (id) ON DELETE CASCADE,
+      product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+      qty            REAL    NOT NULL CHECK (qty > 0),
+      price_unit     TEXT    NOT NULL DEFAULT 'pcs' CHECK (price_unit IN ('pcs', 'set')),
+      unit_price_twd INTEGER NOT NULL,
+      amount_twd     INTEGER NOT NULL,
+      unit_cost_twd  INTEGER NOT NULL DEFAULT 0,
+      cost_twd       INTEGER NOT NULL DEFAULT 0,
+      note           TEXT
+    );
+    INSERT INTO return_items_new (id, return_id, product_id, qty, price_unit, unit_price_twd, amount_twd, unit_cost_twd, cost_twd, note)
+      SELECT id, return_id, product_id, qty, 'pcs', unit_price_twd, amount_twd, unit_cost_twd, cost_twd, note FROM return_items;
+
+    DROP TABLE purchase_items;
+    DROP TABLE sale_items;
+    DROP TABLE return_items;
+    DROP TABLE products;
+    ALTER TABLE products_new RENAME TO products;
+    ALTER TABLE purchase_items_new RENAME TO purchase_items;
+    ALTER TABLE sale_items_new RENAME TO sale_items;
+    ALTER TABLE return_items_new RENAME TO return_items;
+    CREATE INDEX IF NOT EXISTS idx_purchase_items_product_id ON purchase_items (product_id);
+    CREATE INDEX IF NOT EXISTS idx_sale_items_product_id ON sale_items (product_id);
+    CREATE INDEX IF NOT EXISTS idx_products_name ON products (name);
+    CREATE INDEX IF NOT EXISTS idx_return_items_product_id ON return_items (product_id);
+    CREATE INDEX IF NOT EXISTS idx_return_items_return_id ON return_items (return_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_sku ON products (sku) WHERE sku IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_barcode ON products (barcode) WHERE barcode IS NOT NULL;
+  `);
+  const duplicates = db.prepare(`
+    select norm_key, count(*) as c from products
+     where norm_key is not null and is_active = 1 group by norm_key having c > 1
+  `).all();
+  if (duplicates.length === 0) {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_products_norm_key ON products (norm_key) WHERE norm_key IS NOT NULL AND is_active = 1;');
+  }
+
+  replayInventoryAfterV11(db);
+
+  db.prepare(
+    `insert into settings (key, value) values ('migration_v11_deletion_list', ?)
+     on conflict(key) do update set value = excluded.value`,
+  ).run(JSON.stringify(plan));
+  writeAudit(db, {
+    action: 'migrate',
+    table: 'settings',
+    after: plan,
+    note: `schema v${plan.schema_from}→v11：刪除 100pcs 進貨 ${purchaseIds.length} 張、銷貨 ${saleIds.length} 張、退貨 ${returnIds.length} 張，舊 set 明細轉 pcs，商品轉 part`,
+  });
 }
 
 /** 將 products / purchase_items / sale_items 重建為支援 'set' 單位的 CHECK 條件。 */

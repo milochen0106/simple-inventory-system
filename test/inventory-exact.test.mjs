@@ -255,7 +255,7 @@ test('purchase preview matches stored totals with several fractional lines', () 
   const { db, supplierId, productId } = setup();
   const items = [
     { product_id: productId, qty: 0.1, unit_price_twd: 777, price_unit: 'pcs' },
-    { product_id: productId, qty: 2.3, unit_price_twd: 2995, price_unit: '100pcs' },
+    { product_id: productId, qty: 2.3, unit_price_twd: 30, price_unit: 'pcs' },
   ];
   const form = {
     tax_rate: 0.05,
@@ -342,7 +342,7 @@ test('sale preview totals equal the stored sale document', () => {
     tax_rate: 0.05,
     items: [
       { product_id: productId, qty: 2.3, unit_price_twd: 2995, price_unit: 'pcs' },
-      { product_id: productId, qty: 0.1, unit_price_twd: 99999, price_unit: '100pcs' },
+      { product_id: productId, qty: 0.1, unit_price_twd: 1000, price_unit: 'pcs' },
     ],
   };
   const preview = buildSaleTotals(form);

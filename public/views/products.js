@@ -1,7 +1,9 @@
 // 商品庫存頁與商品詳情（spec §8.3）。
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
-import { el, twdMoney, alertDialog } from '../lib/dom.mjs';
+import { el, twdMoney, alertDialog, confirmDialog } from '../lib/dom.mjs';
+import { parseAmountOrThrow } from '../../shared/domain.mjs';
+import { createSetComponentsEditor } from '../lib/set-components-editor.mjs';
 import { createPager } from '../lib/pager.mjs';
 
 /** 建立商品列表 API 查詢字串（純函式）。 */
@@ -48,8 +50,12 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
       safety_stock: safety,
       isLow: isLow,
       isOutOfStock: isOutOfStock,
+      product_type: p.product_type ?? 'part',
       price_unit: p.price_unit ?? 'pcs',
-      units_per_set: p.units_per_set ?? null,
+      default_sale_price_twd: p.default_sale_price_twd ?? null,
+      components: p.components ?? [],
+      component_summary: p.component_summary ?? '',
+      buildable_qty: p.buildable_qty ?? null,
       recent_purchase_price: p.recent_purchase_price ?? null,
       recent_sale_price: p.recent_sale_price ?? null,
       note: p.note ?? '',
@@ -189,7 +195,8 @@ export async function renderProducts(element, params) {
         el('th', { class: 'numeric' }, '庫存'),
         el('th', { class: 'numeric' }, '平均成本 (TWD)'),
         el('th', { class: 'numeric' }, '安全庫存'),
-        el('th', {}, '計價單位'),
+        el('th', {}, '類型／組成'),
+        el('th', { class: 'numeric' }, '預設售價 (TWD)'),
         el('th', { class: 'numeric' }, '最近進價 (TWD)'),
         el('th', { class: 'numeric' }, '最近售價 (TWD)'),
         el('th', {}, '操作'),
@@ -201,20 +208,27 @@ export async function renderProducts(element, params) {
         ? el('button', { class: 'btn btn-danger btn-sm', onclick: () => toggleActive(row.id, false) }, '停用')
         : el('button', { class: 'btn btn-primary btn-sm', onclick: () => toggleActive(row.id, true) }, '啟用');
       const rowClass = row.isLow ? 'row-low' : '';
-      const stockCell = row.isOutOfStock
-        ? el('td', { class: 'numeric out-of-stock', style: { color: 'var(--danger)', fontWeight: '700' } }, '缺貨')
-        : el('td', { class: 'numeric', style: row.isLow ? { color: 'var(--danger)', fontWeight: '700' } : {} }, row.stockText);
+      const isSet = row.product_type === 'set';
+      const stockCell = isSet
+        ? el('td', { class: 'numeric', style: row.buildable_qty === 0 ? { color: 'var(--danger)', fontWeight: '700' } : {} },
+          `可組 ${row.buildable_qty ?? 0} 組`)
+        : row.isOutOfStock
+          ? el('td', { class: 'numeric out-of-stock', style: { color: 'var(--danger)', fontWeight: '700' } }, '缺貨')
+          : el('td', { class: 'numeric', style: row.isLow ? { color: 'var(--danger)', fontWeight: '700' } : {} }, row.stockText);
       return el('tr', { class: rowClass },
         el('td', { style: { fontWeight: '600' } }, row.name),
         el('td', { class: 'mono', style: { fontSize: '13px' } }, row.sku || '—'),
         el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec || '—'),
         el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
         stockCell,
-        el('td', { class: 'numeric' }, row.avg_cost_twd == null ? '—' : twdMoney(row.avg_cost_twd)),
-        el('td', { class: 'numeric' }, row.safety_stock.toString()),
-        el('td', {}, row.price_unit === 'set'
-          ? `set（每組 ${row.units_per_set ?? '—'} 個）`
-          : row.price_unit),
+        el('td', { class: 'numeric' }, isSet ? '—' : (row.avg_cost_twd == null ? '—' : twdMoney(row.avg_cost_twd))),
+        el('td', { class: 'numeric' }, isSet ? '—' : row.safety_stock.toString()),
+        el('td', {}, isSet
+          ? el('span', {}, 'set 套件', row.component_summary
+            ? el('span', { style: { display: 'block', fontSize: '12px', color: 'var(--muted)' } }, row.component_summary)
+            : el('span', { style: { display: 'block', fontSize: '12px', color: 'var(--danger)' } }, '未定義組成'))
+          : '零件（pcs）'),
+        el('td', { class: 'numeric' }, row.default_sale_price_twd != null ? twdMoney(row.default_sale_price_twd) : '—'),
         el('td', { class: 'numeric' }, row.recent_purchase_price != null ? twdMoney(row.recent_purchase_price) : '—'),
         el('td', { class: 'numeric' }, row.recent_sale_price != null ? twdMoney(row.recent_sale_price) : '—'),
         el('td', {},
@@ -251,20 +265,21 @@ export async function renderProducts(element, params) {
     const materialInput = el('input', { placeholder: '例如：NBR / FKM' });
     const skuInput = el('input', { placeholder: '留空自動產生；自訂請用 3–32 字元英數與連字號，例如 OR-001' });
     const barcodeInput = el('input', { placeholder: '可選，例如 471000000001' });
-    const priceUnitSelect = el('select', {},
-      el('option', { value: 'pcs' }, 'pcs（每個）'),
-      el('option', { value: 'set' }, 'set（每組）'),
-      el('option', { value: '100pcs' }, '100pcs（每百個）')
+    const typeSelect = el('select', {},
+      el('option', { value: 'part' }, '零件（pcs，進貨與庫存）'),
+      el('option', { value: 'set' }, 'set 套件（組，賣組扣零件）')
     );
-    const unitsPerSetInput = el('input', { type: 'number', min: '1', step: '1', placeholder: '例如 50' });
-    const unitsPerSetField = formField('每組數量（set 必填）', unitsPerSetInput);
-    function syncUnitsPerSetField() {
-      const isSet = priceUnitSelect.value === 'set';
-      unitsPerSetField.style.display = isSet ? '' : 'none';
-      unitsPerSetInput.required = isSet;
+    const defaultPriceInput = el('input', { type: 'text', placeholder: '預設售價 TWD（選填，每個／每組）' });
+    const componentsEditor = createSetComponentsEditor([]);
+    const componentsField = formField('set 組成', componentsEditor.element);
+    function syncTypeField() {
+      const isSet = typeSelect.value === 'set';
+      componentsField.style.display = isSet ? '' : 'none';
+      safetyField.style.display = isSet ? 'none' : '';
     }
-    priceUnitSelect.addEventListener('change', syncUnitsPerSetField);
+    typeSelect.addEventListener('change', syncTypeField);
     const safetyInput = el('input', { type: 'number', min: '0', placeholder: '0' });
+    const safetyField = formField('安全庫存', safetyInput);
 
     const dlg = el('div', { class: 'modal-overlay', onclick: (e) => { if (e.target === dlg) dlg.remove(); } },
       el('div', { class: 'modal' },
@@ -278,33 +293,32 @@ export async function renderProducts(element, params) {
             formField('條碼', barcodeInput),
             formField('規格（常用可選，也可自行輸入）', el('div', {}, specInput, specDatalist)),
             formField('材質', materialInput),
-            formField('計價單位', priceUnitSelect),
-            unitsPerSetField,
-            formField('安全庫存', safetyInput),
+            formField('商品類型', typeSelect),
+            componentsField,
+            formField('預設售價 (TWD)', defaultPriceInput),
+            safetyField,
           )
         ),
         el('div', { class: 'modal-footer' },
           el('button', { class: 'btn btn-ghost', onclick: () => dlg.remove() }, '取消'),
           el('button', { class: 'btn btn-primary', onclick: async () => {
-            const unitsPerSetRaw = unitsPerSetInput.value.trim();
-            const unitsPerSet = unitsPerSetRaw === '' ? null : Number(unitsPerSetRaw);
-            if (priceUnitSelect.value === 'set' && !(Number.isInteger(unitsPerSet) && unitsPerSet > 0)) {
-              await alertDialog({ title: '新增失敗', message: '計價單位為 set 時，每組數量必填且須為正整數。', tone: 'error' });
-              return;
-            }
-            if (unitsPerSet != null && !(Number.isInteger(unitsPerSet) && unitsPerSet > 0)) {
-              await alertDialog({ title: '新增失敗', message: '每組數量須為正整數。', tone: 'error' });
-              return;
-            }
             try {
+              const isSet = typeSelect.value === 'set';
+              const components = isSet ? componentsEditor.getComponents() : [];
+              if (isSet && components.length === 0) {
+                await alertDialog({ title: '新增失敗', message: 'set 套件請至少設定一個組成零件。', tone: 'error' });
+                return;
+              }
               await api.post('/api/products', {
                 name: nameInput.value,
                 sku: skuInput.value,
                 barcode: barcodeInput.value,
                 spec: specInput.value,
                 material: materialInput.value,
-                price_unit: priceUnitSelect.value,
-                units_per_set: unitsPerSet,
+                product_type: typeSelect.value,
+                components,
+                default_sale_price_twd: defaultPriceInput.value.trim() === ''
+                  ? null : parseAmountOrThrow(defaultPriceInput.value.trim(), '預設售價'),
                 safety_stock: Number(safetyInput.value) || 0,
               });
               dlg.remove();
@@ -317,7 +331,7 @@ export async function renderProducts(element, params) {
       )
     );
     document.body.appendChild(dlg);
-    syncUnitsPerSetField();
+    syncTypeField();
     nameInput.focus();
   }
 
@@ -349,6 +363,11 @@ export async function renderProductDetail(element, params) {
   try {
     const product = await api.get(`/api/products/${id}`);
     const history = await api.get(`/api/products/${id}/history`);
+    const [customers, customerPrices] = await Promise.all([
+      api.get('/api/customers?includeInactive=true').catch(() => []),
+      api.get(`/api/customer-prices?product_id=${id}`).catch(() => []),
+    ]);
+    const isSet = product.product_type === 'set';
 
     const activeBadge = product.is_active
       ? el('span', { class: 'badge badge-ok' }, '啟用中')
@@ -370,28 +389,32 @@ export async function renderProductDetail(element, params) {
             detailItem('條碼', product.barcode, true),
             detailItem('規格', product.spec),
             detailItem('材質', product.material),
-            detailItem('計價單位', product.price_unit),
-            ...(product.price_unit === 'set' || product.units_per_set != null
-              ? [detailItem('每組數量', product.units_per_set != null ? `${product.units_per_set} 個` : '—', true)]
+            detailItem('商品類型', isSet ? 'set 套件（每組）' : '零件（pcs，每個）'),
+            ...(isSet
+              ? [detailItem('組成', product.component_summary || '未定義組成'),
+                 detailItem('目前可組數', `${product.buildable_qty ?? 0} 組`, true, (product.buildable_qty ?? 0) === 0)]
               : []),
-            detailItem('安全庫存', String(product.safety_stock ?? 0), true),
-            detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
-            detailItem('移動平均成本 (TWD)',
+            detailItem('預設售價 (TWD)', product.default_sale_price_twd != null ? twdMoney(product.default_sale_price_twd) : '未設定', true),
+            ...(isSet ? [] : [
+              detailItem('安全庫存', String(product.safety_stock ?? 0), true),
+              detailItem('目前庫存', String(product.stock_qty ?? 0), true, Number(product.stock_qty ?? 0) < Number(product.safety_stock ?? 0)),
+            ]),
+            ...(isSet ? [] : [detailItem('移動平均成本 (TWD)',
               el('span', { 'data-tooltip': '公式：(當前庫存 × 當前平均成本 + 新進貨數量 × 新進貨單成本) / 新庫存總量', class: 'mono' },
                 product.avg_cost_twd == null ? '—' : twdMoney(product.avg_cost_twd)
               ),
+            )]),
           )
         ),
-        ),
+
+        maintenanceSection(product, customers, customerPrices, () => renderProductDetail(element, params)),
 
         sectionWithTable('歷史進價',
           ['日期', '供應商', '數量', '單價 (TWD)'],
           [...(history.purchases ?? [])].reverse().map((p) => [
             p.date,
             p.supplier_name,
-            { text: p.price_unit === 'set' && p.units_per_set
-              ? `${p.qty} (set，每組 ${p.units_per_set} 個)`
-              : `${p.qty} (${p.price_unit})`, numeric: true },
+            { text: `${p.qty} (${p.price_unit})`, numeric: true },
             { text: p.unit_price_twd == null ? '—' : twdMoney(p.unit_price_twd), numeric: true },
           ]),
           '尚無進貨紀錄。'
@@ -431,6 +454,100 @@ export async function renderProductDetail(element, params) {
       ),
     );
   }
+}
+
+/** 商品維護：預設售價、set 組成、客戶別價格（SET-2/SET-9）。 */
+function maintenanceSection(product, customers, customerPrices, reload) {
+  const isSet = product.product_type === 'set';
+  const centsToInput = (cents) => (cents == null ? '' : String(Number(cents) / 100));
+  const defaultPriceInput = el('input', {
+    type: 'text', placeholder: '預設售價 TWD（留空清除）',
+    value: centsToInput(product.default_sale_price_twd), style: { width: '200px' },
+  });
+  const editor = isSet ? createSetComponentsEditor(product.components ?? []) : null;
+  if (editor) editor.refreshWarnings(1);
+
+  const customerSelect = el('select', { style: { minWidth: '180px' } },
+    ...customers.map((c) => el('option', { value: String(c.id) }, c.name)));
+  const customerPriceInput = el('input', {
+    type: 'text', placeholder: `售價 TWD（${isSet ? '每組' : '每個'}）`, style: { width: '180px' },
+  });
+
+  async function run(action, failTitle) {
+    try {
+      await action();
+      await reload();
+    } catch (err) {
+      await alertDialog({ title: failTitle, message: err.message || failTitle, tone: 'error' });
+    }
+  }
+
+  const priceRows = customerPrices.map((row) => el('tr', {},
+    el('td', {}, row.customer_name),
+    el('td', { class: 'numeric' }, twdMoney(row.price_twd)),
+    el('td', {}, el('button', {
+      class: 'btn btn-danger btn-sm',
+      onclick: async () => {
+        const ok = await confirmDialog({
+          title: '刪除客戶別價格',
+          message: `刪除「${row.customer_name}」對此商品的客戶別價格？`,
+          confirmText: '確認刪除', danger: true,
+        });
+        if (ok) run(() => api.del(`/api/customer-prices/${row.id}`), '刪除失敗');
+      },
+    }, '刪除'))));
+
+  return el('section', { class: 'section' },
+    el('div', { class: 'section-header' }, el('h3', { class: 'section-title' }, '售價與組成維護')),
+    el('div', { class: 'card card-pad', style: { display: 'flex', flexDirection: 'column', gap: '16px' } },
+      el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+        el('span', { style: { fontWeight: '600' } }, '預設售價'),
+        defaultPriceInput,
+        el('button', {
+          class: 'btn btn-primary btn-sm',
+          onclick: () => run(() => api.put(`/api/products/${product.id}`, {
+            default_sale_price_twd: defaultPriceInput.value.trim() === ''
+              ? null : parseAmountOrThrow(defaultPriceInput.value.trim(), '預設售價'),
+          }), '儲存失敗'),
+        }, '儲存預設售價'),
+      ),
+      ...(isSet ? [
+        editor.element,
+        el('div', {},
+          el('button', {
+            class: 'btn btn-primary btn-sm',
+            onclick: () => run(() => api.put(`/api/products/${product.id}`, {
+              components: editor.getComponents(),
+            }), '儲存組成失敗'),
+          }, '儲存 set 組成'),
+          el('span', { style: { marginLeft: '10px', fontSize: '12px', color: 'var(--muted)' } },
+            '修改組成不影響已開立銷貨單的快照'),
+        ),
+      ] : []),
+      el('div', {},
+        el('div', { style: { fontWeight: '600', marginBottom: '8px' } },
+          `客戶別價格（${isSet ? '每組' : '每個'}，銷貨自動帶入）`),
+        priceRows.length
+          ? el('div', { class: 'table-wrap' }, el('table', {},
+            el('thead', {}, el('tr', {},
+              el('th', {}, '客戶'), el('th', { class: 'numeric' }, '售價 (TWD)'), el('th', {}, '操作'))),
+            el('tbody', {}, ...priceRows)))
+          : el('div', { style: { fontSize: '13px', color: 'var(--muted)' } }, '尚未設定客戶別價格，銷貨帶入預設售價。'),
+        el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '10px' } },
+          customerSelect,
+          customerPriceInput,
+          el('button', {
+            class: 'btn btn-primary btn-sm',
+            onclick: () => run(() => api.post('/api/customer-prices', {
+              customer_id: Number(customerSelect.value),
+              product_id: product.id,
+              price_twd: parseAmountOrThrow(customerPriceInput.value.trim(), '客戶別售價'),
+            }), '儲存客戶別價格失敗'),
+          }, '新增／更新客戶別價格'),
+        ),
+      ),
+    ),
+  );
 }
 
 function detailItem(label, value, mono = false, danger = false) {

@@ -7,6 +7,9 @@ export function productLabel(p) {
   const parts = [p.name];
   if (p.spec) parts.push(`（${p.spec}）`);
   if (p.sku) parts.push(`[${p.sku}]`);
+  if (p.product_type === 'set') {
+    parts.push(`[set${p.buildable_qty != null ? `，可組 ${p.buildable_qty} 組` : ''}]`);
+  }
   return parts.join(' ');
 }
 
@@ -14,7 +17,7 @@ export function productLabel(p) {
  * @param {{ includeInactive?: boolean, onSelect?: (product: object|null) => void }} opts
  * 回傳 { container, getProduct, setProduct }。
  */
-export function createProductPicker({ includeInactive = false, onSelect = () => {} } = {}) {
+export function createProductPicker({ includeInactive = false, productType = '', onSelect = () => {} } = {}) {
   const container = el('div', { class: 'searchable-select' });
   const input = el('input', {
     type: 'search',
@@ -51,6 +54,7 @@ export function createProductPicker({ includeInactive = false, onSelect = () => 
     const qs = new URLSearchParams({ page: '1', page_size: '20' });
     if (keyword) qs.set('q', keyword);
     if (includeInactive) qs.set('includeInactive', 'true');
+    if (productType) qs.set('product_type', productType);
     try {
       const { rows } = await api.getPage(`/api/products?${qs.toString()}`);
       if (seq !== requestSeq) return;

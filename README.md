@@ -1,12 +1,12 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.12.3**
+**目前版本：v1.13.0**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
 ## Features
 
-- **Products**: name, spec (e.g. `UN 27*35*5`), material (NBR/FKM/Silicone/EPDM/PU), note, stock + safety stock, price unit pcs/set/100pcs (set requires units-per-set; quantities always in pieces)
+- **Products**: name, spec (e.g. `UN 27*35*5`), material (NBR/FKM/Silicone/EPDM/PU), note, stock + safety stock; product type part/set — a set defines component parts with qty-per-set, holds no stock and cannot be purchased, shows buildable quantity; selling sets deducts components (per-sale component snapshot, temporary adjustment allowed), returning sets restores components. Customer-specific sale prices (set and pcs) auto-fill on sales with manual override. `100pcs` pricing removed in v1.13.0 (schema v11): documents containing 100pcs lines are deleted during migration after automatic backup, with a deletion list at `backups/migration-v11-deletions-*.json` and `GET /api/migrations/v11/deletions`
 - **Purchases**: TWD pricing (convert foreign-currency prices yourself; optional source-currency memo fields record the original currency/amount/rate without affecting calculations), overseas/local import mode (overseas forces tax rate and tax-in-cost to zero server-side), customs duty + freight included in total cost, auto-increase stock, query historical prices by supplier/date
 - **Sales**: Auto-decrease stock with insufficient-stock warning, query historical sale prices by customer/date
 - **Inventory costing**: Moving average is replayed by effective document date; backdated edits recompute later sale costs, while locked statement periods are protected
