@@ -12,6 +12,13 @@ function normalizePrice(value) {
   return value;
 }
 
+function normalizeId(value, field, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    throw new AppError(`${label}必須是正整數。`, 'BAD_REQUEST', { [field]: value });
+  }
+  return value;
+}
+
 const SELECT = `
   select cp.*, c.name as customer_name, p.name as product_name, p.spec as product_spec,
          p.sku as product_sku, p.product_type, p.price_unit,
@@ -30,10 +37,12 @@ export function listCustomerPrices(db, { customer_id = null, product_id = null }
 
 /** 新增或更新（唯一 客戶＋商品，upsert）。 */
 export function upsertCustomerPrice(db, { customer_id, product_id, price_twd } = {}) {
+  const customerId = normalizeId(customer_id, 'customer_id', '客戶 ID');
+  const productId = normalizeId(product_id, 'product_id', '商品 ID');
   const price = normalizePrice(price_twd);
   return tx(db, () => {
-    const customer = getParty(db, 'customer', customer_id);
-    const product = getProduct(db, product_id);
+    const customer = getParty(db, 'customer', customerId);
+    const product = getProduct(db, productId);
     const at = nowIso();
     db.prepare(`
       insert into customer_prices (customer_id, product_id, price_twd, created_at, updated_at)
@@ -62,8 +71,10 @@ export function deleteCustomerPrice(db, id) {
  *             customer_id: number, product_id: number, product_type: string, price_unit: string }}
  */
 export function resolveCustomerPrice(db, customerId, productId) {
-  const customer = getParty(db, 'customer', customerId);
-  const product = getProduct(db, productId);
+  const normalizedCustomerId = normalizeId(customerId, 'customer_id', '客戶 ID');
+  const normalizedProductId = normalizeId(productId, 'product_id', '商品 ID');
+  const customer = getParty(db, 'customer', normalizedCustomerId);
+  const product = getProduct(db, normalizedProductId);
   const row = db.prepare(
     'select price_twd from customer_prices where customer_id = ? and product_id = ?',
   ).get(customer.id, product.id);

@@ -13,7 +13,7 @@
 // （409 PRODUCT_DUPLICATE），資料庫唯一索引為最後防線。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
-import { decimalPlaces, normalizeProductKey, qtyToMilli } from '../../shared/domain.mjs';
+import { decimalPlaces, divHalfUp, normalizeProductKey, qtyToMilli } from '../../shared/domain.mjs';
 
 // 供 HTTP 層（CSV 匯入）經 repo 物件取用。
 export { normalizeProductKey };
@@ -480,6 +480,7 @@ export function updateProduct(db, id, data = {}) {
 
   const sets = [];
   const params = [];
+  let componentsChanged = false;
 
   const nextName = Object.hasOwn(data, 'name') ? requireName(data.name) : before.name;
   const nextSpec = Object.hasOwn(data, 'spec') ? optionalText(data.spec) : before.spec;
@@ -541,6 +542,19 @@ export function updateProduct(db, id, data = {}) {
     if (nextType === 'part') {
       // set 轉 part：組成一併清除。
       db.prepare('delete from set_components where set_product_id = ?').run(id);
+    } else {
+      // part 轉 set：若此零件已被其他 set 引用為組成，轉型會使組成指向 set（違反巢狀規則）。
+      const referencedBy = db.prepare(
+        `select p.name from set_components sc join products p on p.id = sc.set_product_id
+          where sc.component_product_id = ? order by p.id limit 1`,
+      ).get(id);
+      if (referencedBy) {
+        throw new AppError(
+          `商品「${before.name}」已是 set「${referencedBy.name}」的組成零件，不可改為 set 套件，請先自該 set 組成移除。`,
+          'CONFLICT',
+          { id, referenced_by_set: referencedBy.name },
+        );
+      }
     }
     sets.push('product_type = ?', 'price_unit = ?');
     params.push(nextType, priceUnitForType(nextType));
@@ -551,9 +565,7 @@ export function updateProduct(db, id, data = {}) {
       throw new AppError('零件（part）不可設定 set 組成', 'BAD_REQUEST', { product_type: nextType });
     }
     replaceSetComponents(db, id, normalizeComponents(db, data.components, { setProductId: id }));
-    // 組成變更也要進稽核：確保 sets 非空走更新路徑。
-    if (!sets.includes('updated_at = ?')) { /* 由下方統一補 */ }
-    sets.push('note = note');
+    componentsChanged = true;
   }
   if (Object.hasOwn(data, 'default_sale_price_twd')) {
     sets.push('default_sale_price_twd = ?');
@@ -572,7 +584,7 @@ export function updateProduct(db, id, data = {}) {
     params.push(normalizeIsActive(data.is_active));
   }
 
-  if (sets.length === 0) return before;
+  if (sets.length === 0 && !componentsChanged) return before;
 
   sets.push('updated_at = ?');
   params.push(nowIso(), id);
@@ -688,8 +700,8 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
   return tx(db, () => {
     const master = getProduct(db, masterId);
     const merged = uniqueDuplicates.map((id) => getProduct(db, id));
-    if (master.product_type !== 'part' || merged.some((d) => d.product_type !== 'part')) {
-      throw new AppError('set 套件不可合併，請先調整組成或停用。', 'BAD_REQUEST', { master_id: masterId });
+    if (merged.some((d) => d.product_type !== master.product_type)) {
+      throw new AppError('商品類型不同（零件／set 套件）不可合併。', 'BAD_REQUEST', { master_id: masterId });
     }
     for (const dup of merged) {
       if (dup.norm_key !== master.norm_key) {
@@ -708,7 +720,108 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
       stock_qty: Number(dup.stock_qty), avg_cost_twd: Number(dup.avg_cost_twd),
     }));
 
+    const sumQtyPerSet = (a, b) => (
+      qtyToMilli(Number(a), '每組用量') + qtyToMilli(Number(b), '每組用量')
+    ) / 1000;
+
+    /** 零件合併：把組成、銷貨快照、退貨快照中的重複零件改指主檔。 */
+    function remapComponentReferences(dupId) {
+      // set_components：同 set 已有主檔成分時合併每組用量
+      const setRows = db.prepare(
+        'select id, set_product_id, qty_per_set from set_components where component_product_id = ?',
+      ).all(dupId);
+      for (const row of setRows) {
+        const existing = db.prepare(
+          'select id, qty_per_set from set_components where set_product_id = ? and component_product_id = ?',
+        ).get(row.set_product_id, masterId);
+        if (existing) {
+          db.prepare('update set_components set qty_per_set = ? where id = ?')
+            .run(sumQtyPerSet(existing.qty_per_set, row.qty_per_set), existing.id);
+          db.prepare('delete from set_components where id = ?').run(row.id);
+        } else {
+          db.prepare('update set_components set component_product_id = ? where id = ?').run(masterId, row.id);
+        }
+      }
+      // sale_item_components：同明細已有主檔成分時合併用量，成本交由 rebuildInventory 重播
+      const saleRows = db.prepare(
+        'select id, sale_item_id, qty_per_set from sale_item_components where component_product_id = ?',
+      ).all(dupId);
+      for (const row of saleRows) {
+        const existing = db.prepare(
+          'select id, qty_per_set from sale_item_components where sale_item_id = ? and component_product_id = ?',
+        ).get(row.sale_item_id, masterId);
+        if (existing) {
+          db.prepare(
+            'update sale_item_components set qty_per_set = ?, unit_cost_twd = 0, cost_twd = 0 where id = ?',
+          ).run(sumQtyPerSet(existing.qty_per_set, row.qty_per_set), existing.id);
+          db.prepare('delete from sale_item_components where id = ?').run(row.id);
+        } else {
+          db.prepare('update sale_item_components set component_product_id = ? where id = ?')
+            .run(masterId, row.id);
+        }
+      }
+      // return_item_components：同退貨明細已有主檔成分時合併用量並保留原成本總額
+      const returnRows = db.prepare(
+        'select id, return_item_id, qty_per_set, cost_twd from return_item_components where component_product_id = ?',
+      ).all(dupId);
+      for (const row of returnRows) {
+        const existing = db.prepare(
+          'select id, qty_per_set, cost_twd from return_item_components where return_item_id = ? and component_product_id = ?',
+        ).get(row.return_item_id, masterId);
+        if (existing) {
+          const qty = sumQtyPerSet(existing.qty_per_set, row.qty_per_set);
+          const cost = Number(existing.cost_twd) + Number(row.cost_twd);
+          db.prepare(
+            'update return_item_components set qty_per_set = ?, unit_cost_twd = ?, cost_twd = ? where id = ?',
+          ).run(qty, divHalfUp(cost, qty), cost, existing.id);
+          db.prepare('delete from return_item_components where id = ?').run(row.id);
+        } else {
+          db.prepare('update return_item_components set component_product_id = ? where id = ?')
+            .run(masterId, row.id);
+        }
+      }
+    }
+
+    /** set 合併：重複 set 的組成搬入主檔 set，同零件合併每組用量。 */
+    function moveSetComponents(dupId) {
+      const rows = db.prepare(
+        'select id, component_product_id, qty_per_set from set_components where set_product_id = ?',
+      ).all(dupId);
+      for (const row of rows) {
+        const existing = db.prepare(
+          'select id, qty_per_set from set_components where set_product_id = ? and component_product_id = ?',
+        ).get(masterId, row.component_product_id);
+        if (existing) {
+          db.prepare('update set_components set qty_per_set = ? where id = ?')
+            .run(sumQtyPerSet(existing.qty_per_set, row.qty_per_set), existing.id);
+          db.prepare('delete from set_components where id = ?').run(row.id);
+        } else {
+          db.prepare('update set_components set set_product_id = ? where id = ?').run(masterId, row.id);
+        }
+      }
+    }
+
+    /** 客戶別價格：主檔已有該客戶價格時保留主檔，否則搬移。 */
+    function moveCustomerPrices(dupId) {
+      const rows = db.prepare(
+        'select id, customer_id from customer_prices where product_id = ?',
+      ).all(dupId);
+      for (const row of rows) {
+        const existing = db.prepare(
+          'select id from customer_prices where customer_id = ? and product_id = ?',
+        ).get(row.customer_id, masterId);
+        if (existing) {
+          db.prepare('delete from customer_prices where id = ?').run(row.id);
+        } else {
+          db.prepare('update customer_prices set product_id = ? where id = ?').run(masterId, row.id);
+        }
+      }
+    }
+
     for (const dup of merged) {
+      if (master.product_type === 'part') remapComponentReferences(dup.id);
+      else moveSetComponents(dup.id);
+      moveCustomerPrices(dup.id);
       for (const table of ['purchase_items', 'sale_items', 'inventory_adjustments', 'return_items']) {
         db.prepare(`update ${table} set product_id = ? where product_id = ?`).run(masterId, dup.id);
       }

@@ -3,6 +3,22 @@
 本專案採用 [語意化版本](https://semver.org/lang/zh-TW/)：`MAJOR.MINOR.PATCH`。
 每次更新都必須升版並在此新增條目（規則見 `AGENTS.md`）。
 
+## [1.13.1] - 2026-12-16
+
+Sprint 7 審查修正與回歸測試補全。
+
+### Added
+
+- 商品 CSV 匯出／匯入支援 set 組成欄位 `components`（格式 `SKU:每組用量;SKU:每組用量`），兩階段匯入允許零件列排在 set 列之後，套用失敗自動回滾半套資料；設定頁匯入說明同步更新。
+- 新增 21 項審查回歸測試（`test/sprint7-review-fixes.test.mjs`），涵蓋 set 轉型／合併／銷貨編輯與刪除／退貨快照與超退檢核／補登重播／v11 遷移失敗回復／CSV set 組成／客戶別售價端點與權限、前端純函式。
+
+### Fixed
+
+- 商品更新：`part` 已被其他 `set` 引用為組成零件時禁止轉型為 `set`（409 CONFLICT）；僅更新 set 組成時確保寫入 `updated_at` 與稽核紀錄。
+- 商品合併：支援同類型 `set` 合併與 `part` 合併時同步重映射 `set_components`、`sale_item_components`、`return_item_components`（合併重複組成用量並保留成本）與 `customer_prices`（衝突保留主檔）。
+- 退貨成本計算改用精確整數四捨五入（匯出 `mulDivHalfUp`）；客戶別售價 API 補齊 ID 型別／正整數驗證（回 400）。
+- 前端：商品詳情維護改為局部更新（含可組數／組成摘要／客戶別售價與缺組成警示）且無客戶時停用新增按鈕；銷貨表單不覆寫既有單或手動覆寫單價、非同步帶價防舊回應覆蓋、顯示原單組成快照；退貨表單依類型動態限制商品選取器為零件並於送出前攔截 set 進貨退貨。
+
 ## [1.13.0] - 2026-12-16
 
 Sprint 7：set 套件組成與客戶別售價（schema v11）。

@@ -14,10 +14,12 @@ export function productLabel(p) {
 }
 
 /**
- * @param {{ includeInactive?: boolean, onSelect?: (product: object|null) => void }} opts
- * 回傳 { container, getProduct, setProduct }。
+ * @param {{ includeInactive?: boolean, productType?: string, filter?: (product: object) => boolean, onSelect?: (product: object|null) => void }} opts
+ * 回傳 { container, getProduct, setProduct, setProductType, setFilter }。
  */
-export function createProductPicker({ includeInactive = false, productType = '', onSelect = () => {} } = {}) {
+export function createProductPicker({
+  includeInactive = false, productType = '', filter = null, onSelect = () => {},
+} = {}) {
   const container = el('div', { class: 'searchable-select' });
   const input = el('input', {
     type: 'search',
@@ -36,6 +38,8 @@ export function createProductPicker({ includeInactive = false, productType = '',
   let selected = null;
   let timer = null;
   let requestSeq = 0;
+  let activeProductType = productType || '';
+  let activeFilter = typeof filter === 'function' ? filter : null;
 
   function closeMenu() {
     menu.hidden = true;
@@ -54,10 +58,11 @@ export function createProductPicker({ includeInactive = false, productType = '',
     const qs = new URLSearchParams({ page: '1', page_size: '20' });
     if (keyword) qs.set('q', keyword);
     if (includeInactive) qs.set('includeInactive', 'true');
-    if (productType) qs.set('product_type', productType);
+    if (activeProductType) qs.set('product_type', activeProductType);
     try {
-      const { rows } = await api.getPage(`/api/products?${qs.toString()}`);
+      const page = await api.getPage(`/api/products?${qs.toString()}`);
       if (seq !== requestSeq) return;
+      const rows = activeFilter ? page.rows.filter(activeFilter) : page.rows;
       menu.hidden = false;
       input.setAttribute('aria-expanded', 'true');
       if (rows.length === 0) {
@@ -98,6 +103,16 @@ export function createProductPicker({ includeInactive = false, productType = '',
     setProduct(product) {
       selected = product || null;
       input.value = product ? productLabel(product) : '';
+    },
+    /** 動態切換查詢的商品類型（例如進貨退貨只允許零件 part），下次搜尋即生效。 */
+    setProductType(type) {
+      activeProductType = type || '';
+      requestSeq += 1;
+    },
+    /** 動態切換候選過濾函式（傳 null 清除）。 */
+    setFilter(fn) {
+      activeFilter = typeof fn === 'function' ? fn : null;
+      requestSeq += 1;
     },
   };
 }
