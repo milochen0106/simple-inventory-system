@@ -68,8 +68,8 @@ function count(db, table) {
 function stateSnapshot(db, productIds) {
   return {
     products: productIds.map((id) => {
-      const row = db.prepare('select id, stock_qty, avg_cost_twd from products where id = ?').get(id);
-      return { id: row.id, stock_qty: row.stock_qty, avg_cost_twd: row.avg_cost_twd };
+      const row = db.prepare('select id, stock_qty, avg_cost_milli from products where id = ?').get(id);
+      return { id: row.id, stock_qty: row.stock_qty, avg_cost_milli: row.avg_cost_milli };
     }),
     sales: db.prepare(
       'select id, subtotal_twd, tax_twd, total_twd, cost_twd from sales order by id',
@@ -134,7 +134,7 @@ test('inventory adjustments reject qty_delta with more than 3 decimal places', (
     product_id: productId,
     date: '2026-12-01',
     qty_delta: 0.0001,
-    unit_cost_twd: 100,
+    unit_cost_milli: 100,
     reason: 'count',
   }));
   assert.ok(err);
@@ -230,7 +230,7 @@ test('purchase preview totals equal the stored purchase document', () => {
   assert.equal(preview.total_twd, 53);
   assert.equal(preview.total_cost_twd, 53);
   assert.equal(preview.lines[0].amount_twd, 50);
-  assert.equal(preview.lines[0].landed_unit_cost_twd, 1);
+  assert.equal(preview.lines[0].landed_unit_cost_milli, 1060); // 總成本 53 分 ÷ 50 = 1.06 分 = 1060 毫分（舊捨入 1 分）
   const created = createPurchase(db, {
     supplier_id: supplierId,
     date: '2026-12-01',
@@ -248,7 +248,7 @@ test('purchase preview totals equal the stored purchase document', () => {
   assert.equal(preview.total_twd, stored.header.total_twd);
   assert.equal(preview.total_cost_twd, stored.header.total_cost_twd);
   assert.equal(preview.lines[0].amount_twd, stored.items[0].amount_twd);
-  assert.equal(preview.lines[0].landed_unit_cost_twd, stored.items[0].landed_unit_cost_twd);
+  assert.equal(preview.lines[0].landed_unit_cost_milli, stored.items[0].landed_unit_cost_milli);
 });
 
 test('purchase preview matches stored totals with several fractional lines', () => {
@@ -274,7 +274,7 @@ test('purchase preview matches stored totals with several fractional lines', () 
   assert.equal(preview.total_twd, 154);
   assert.equal(preview.total_cost_twd, 1264);
   assert.deepEqual(preview.lines.map((line) => line.amount_twd), [78, 69]);
-  assert.deepEqual(preview.lines.map((line) => line.landed_unit_cost_twd), [6710, 258]);
+  assert.deepEqual(preview.lines.map((line) => line.landed_unit_cost_milli), [6710000, 257826]); // (78+593)÷0.1=6710 分；(69+524)÷2.3=257.826… 分→257826 毫分
   const created = createPurchase(db, {
     supplier_id: supplierId,
     date: '2026-12-01',
@@ -293,7 +293,7 @@ test('purchase preview matches stored totals with several fractional lines', () 
   assert.equal(preview.total_cost_twd, stored.header.total_cost_twd);
   preview.lines.forEach((line, i) => {
     assert.equal(line.amount_twd, stored.items[i].amount_twd);
-    assert.equal(line.landed_unit_cost_twd, stored.items[i].landed_unit_cost_twd);
+    assert.equal(line.landed_unit_cost_milli, stored.items[i].landed_unit_cost_milli);
   });
 });
 
@@ -482,7 +482,7 @@ test('full replay after a seeded random operation sequence equals current state,
           product_id: product,
           date,
           qty_delta: qtyDelta,
-          unit_cost_twd: qtyDelta > 0 ? 100 + Math.floor(rng() * 9000) : null,
+          unit_cost_milli: qtyDelta > 0 ? 100 + Math.floor(rng() * 9000) : null,
           reason: qtyDelta > 0 ? 'opening' : 'count',
         });
       } else if (roll < 0.95 && purchaseIds.length > 0) {

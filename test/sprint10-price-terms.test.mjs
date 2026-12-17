@@ -33,7 +33,7 @@ import {
 import { detectCreditWarnings, todayTaipei } from '../src/repo/controls.mjs';
 import { paymentsSummary } from '../src/repo/reports.mjs';
 import { startServer } from '../server.mjs';
-import { login, setupAdmin, authedFetch } from './auth-helper.mjs';
+import { login, setupAdmin, authedFetch, downgradeUnitCostColumns } from './auth-helper.mjs';
 
 function setup() {
   const db = openDb(':memory:');
@@ -387,8 +387,9 @@ test('v11→v12 migration: terms defaults, due backfill estimated, price history
       update customers set payment_term_type = 'monthly', credit_limit_twd = null;
       PRAGMA user_version = 11;
     `);
+    downgradeUnitCostColumns(db); // v14 前單位成本為分（*_twd）
     migrate(db);
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 13);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 14);
     const migratedSale = getSale(db, sale.id).header;
     assert.equal(migratedSale.due_date, '2027-01-31'); // 月結25/次月月底推算
     assert.equal(migratedSale.due_date_estimated, 1);
@@ -398,7 +399,7 @@ test('v11→v12 migration: terms defaults, due backfill estimated, price history
     assert.equal(purchase.due_date_estimated, 1);
     // 再次 migrate 冪等（版本已 12，不重複回填/歷史）
     migrate(db);
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 13);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 14);
     db.close();
     // 檔案重開不重跑遷移
     const reopened = openDb(file);
@@ -495,7 +496,7 @@ test('v12 migration from raw v11 tables: customer_prices rebuild + history start
     PRAGMA user_version = 11;
   `);
   migrate(db);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 13);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 14);
   const price = db.prepare('select * from customer_prices').get();
   assert.equal(price.price_twd, 45000);
   assert.equal(price.effective_from, todayTaipei());

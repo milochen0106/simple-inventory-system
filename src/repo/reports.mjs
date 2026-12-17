@@ -1,7 +1,7 @@
 // Sprint 6 發票彙總匯出：供會計申報勾稽的 CSV（銷貨／進貨／退貨折讓三段）。
 // 金額單位：新台幣元，小數 2 位（由整數分換算）。
 import { AppError } from '../errors.mjs';
-import { mulDivHalfUp, mulHalfUp, periodFor, qtyToMilli } from '../../shared/domain.mjs';
+import { costCentsFromMilli, fmtUnitCost, mulDivHalfUp, periodFor, qtyToMilli } from '../../shared/domain.mjs';
 import { todayTaipei } from './controls.mjs';
 import { paymentMethodLabel } from './payment-terms.mjs';
 import { unclearedChecks } from './payments.mjs';
@@ -320,7 +320,7 @@ export function paymentsSummaryCsv(db, { from = '', to = '', maskSupplierPayment
  */
 export function inventoryValuation(db) {
   const products = db.prepare(
-    'select id, sku, name, spec, material, product_type, stock_qty, avg_cost_twd, is_active from products order by product_type, name, id',
+    'select id, sku, name, spec, material, product_type, stock_qty, avg_cost_milli, is_active from products order by product_type, name, id',
   ).all();
   const parts = [];
   const sets = [];
@@ -329,7 +329,7 @@ export function inventoryValuation(db) {
       const components = db.prepare(`
         select sc.component_product_id, sc.qty_per_set, cp.name as component_name,
                cp.sku as component_sku, cp.stock_qty as component_stock_qty,
-               cp.avg_cost_twd as component_avg_cost_twd
+               cp.avg_cost_milli as component_avg_cost_milli
           from set_components sc join products cp on cp.id = sc.component_product_id
          where sc.set_product_id = ? order by sc.id
       `).all(p.id).map((c) => ({
@@ -338,14 +338,15 @@ export function inventoryValuation(db) {
         component_sku: c.component_sku,
         qty_per_set: Number(c.qty_per_set),
         component_stock_qty: Number(c.component_stock_qty),
-        component_avg_cost_twd: Number(c.component_avg_cost_twd),
+        component_avg_cost_milli: Number(c.component_avg_cost_milli),
         buildable_by_component: Math.floor(
           qtyToMilli(Number(c.component_stock_qty), '庫存') / qtyToMilli(Number(c.qty_per_set), '每組用量'),
         ),
       }));
+      // 組成本（毫分/組）= Σ 每組用量千分位 × 零件平均成本毫分 ÷ 1000，half-up 至毫分。
       const setCost = mulDivHalfUp(
         components.reduce(
-          (sum, c) => sum + qtyToMilli(c.qty_per_set, '每組用量') * c.component_avg_cost_twd, 0,
+          (sum, c) => sum + qtyToMilli(c.qty_per_set, '每組用量') * c.component_avg_cost_milli, 0,
         ),
         1, 1000,
       );
@@ -354,17 +355,17 @@ export function inventoryValuation(db) {
         product_type: 'set', is_active: Number(p.is_active),
         buildable_qty: components.length
           ? Math.min(...components.map((c) => c.buildable_by_component)) : 0,
-        set_cost_twd: setCost,
+        set_cost_milli: setCost,
         components,
       });
     } else {
       const stockQty = Number(p.stock_qty);
-      const avgCost = Number(p.avg_cost_twd);
+      const avgCost = Number(p.avg_cost_milli);
       parts.push({
         product_id: Number(p.id), sku: p.sku, name: p.name, spec: p.spec, material: p.material,
         product_type: 'part', is_active: Number(p.is_active),
-        stock_qty: stockQty, avg_cost_twd: avgCost,
-        value_twd: mulHalfUp(stockQty, avgCost),
+        stock_qty: stockQty, avg_cost_milli: avgCost,
+        value_twd: costCentsFromMilli(stockQty, avgCost), // 逐商品彙總 half-up 至分
       });
     }
   }
@@ -380,20 +381,22 @@ export function inventoryValuation(db) {
 export function inventoryValuationCsv(db, { maskCosts = false } = {}) {
   const valuation = inventoryValuation(db);
   const money = (cents) => (maskCosts ? '' : yuan(cents));
+  // 單位成本（毫分）→ 元小數 4 位（CSV 數值不加千分位逗號）。
+  const unitCost = (milli) => (maskCosts ? '' : fmtUnitCost(milli).replace(/,/g, ''));
   const lines = [
-    '# 存貨評價表（金額單位：新台幣元；set 組成本僅供參考，不計入存貨總額）',
+    '# 存貨評價表（金額單位：新台幣元；平均成本/組成本為單位成本，小數 4 位；set 組成本僅供參考，不計入存貨總額）',
     `# 評價日：${valuation.as_of}`,
     '[零件存貨]',
     csvLine(['SKU', '品名', '規格', '材質', '庫存量', '平均成本', '存貨金額']),
     ...valuation.parts.map((r) => csvLine([
       r.sku ?? '', r.name, r.spec ?? '', r.material ?? '', r.stock_qty,
-      money(r.avg_cost_twd), money(r.value_twd),
+      unitCost(r.avg_cost_milli), money(r.value_twd),
     ])),
     csvLine(['期末存貨合計', '', '', '', '', '', money(valuation.total_value_twd)]),
     '[set 套件（參考，不計入合計）]',
     csvLine(['SKU', '品名', '規格', '可組數', '組成本（參考）']),
     ...valuation.sets.map((r) => csvLine([
-      r.sku ?? '', r.name, r.spec ?? '', r.buildable_qty, money(r.set_cost_twd),
+      r.sku ?? '', r.name, r.spec ?? '', r.buildable_qty, unitCost(r.set_cost_milli),
     ])),
   ];
   return lines.join('\r\n');
@@ -442,7 +445,7 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
     ...itemQty('return_items', 'returns', "and d.type = 'purchase_return'"),
   };
   const adjRows = db.prepare(`
-    select qty_delta, unit_cost_twd from inventory_adjustments
+    select qty_delta, unit_cost_milli from inventory_adjustments
      where date >= ? and date <= ? order by date, id
   `).all(period.from, period.to);
   const adjustments = {
@@ -453,7 +456,7 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
       .reduce((sum, r) => sum + Number(r.qty_delta), 0),
     qty_delta: adjRows.reduce((sum, r) => sum + Number(r.qty_delta), 0),
     amount_in_twd: adjRows.filter((r) => Number(r.qty_delta) > 0)
-      .reduce((sum, r) => sum + mulHalfUp(Number(r.qty_delta), Number(r.unit_cost_twd ?? 0)), 0),
+      .reduce((sum, r) => sum + costCentsFromMilli(Number(r.qty_delta), Number(r.unit_cost_milli ?? 0)), 0),
     amount_out_twd: null,
   };
 

@@ -39,7 +39,7 @@ function addPurchaseRef(db, productId, qty = 10) {
     .run(`P-TEST-${++docSeq}`, supplierId, qty * 435, qty * 435, qty * 435).lastInsertRowid;
   db.prepare(
     `insert into purchase_items
-       (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_twd)
+       (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_milli)
      values (?, ?, ?, 'pcs', 435, ?, 435)`,
   ).run(purchaseId, productId, qty, qty * 435);
 }
@@ -86,31 +86,31 @@ test('multi-token search matches across name and spec fields (油封 TC)', () =>
   assert.equal(listProducts(db, { q: '油封 PU' }).length, 0);
 });
 
-test('new product defaults stock_qty=0 and avg_cost_twd=0', () => {
+test('new product defaults stock_qty=0 and avg_cost_milli=0', () => {
   const db = openDb();
   const id = newProduct(db);
 
   const [row] = listProducts(db);
   assert.equal(row.stock_qty, 0);
-  assert.equal(row.avg_cost_twd, 0);
+  assert.equal(row.avg_cost_milli, 0);
 
   const product = getProduct(db, id);
   assert.equal(product.stock_qty, 0);
-  assert.equal(product.avg_cost_twd, 0);
+  assert.equal(product.avg_cost_milli, 0);
 });
 
 test('stock display comes from product fields', () => {
   const db = openDb();
   const id = newProduct(db);
-  db.prepare('update products set stock_qty = 12.5, avg_cost_twd = 4321 where id = ?').run(id);
+  db.prepare('update products set stock_qty = 12.5, avg_cost_milli = 4321 where id = ?').run(id);
 
   const row = getProduct(db, id);
   assert.equal(row.stock_qty, 12.5);
-  assert.equal(row.avg_cost_twd, 4321);
+  assert.equal(row.avg_cost_milli, 4321);
 
   const [listed] = listProducts(db);
   assert.equal(listed.stock_qty, 12.5);
-  assert.equal(listed.avg_cost_twd, 4321);
+  assert.equal(listed.avg_cost_milli, 4321);
 });
 
 test('deleteProduct refuses when purchase_items reference it', () => {

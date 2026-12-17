@@ -1389,16 +1389,18 @@ tr.row-sale > td:first-child::before { background: var(--sale); }
 
 .purchase-line-item-row,
 .purchase-line-item-header {
-  grid-template-columns: minmax(160px, 2.2fr) minmax(66px, 0.65fr) minmax(92px, 0.95fr) minmax(84px, 0.85fr) minmax(102px, 0.9fr) minmax(92px, 0.95fr) 64px;
+  grid-template-columns: minmax(150px, 2fr) minmax(62px, 0.6fr) minmax(88px, 0.9fr) minmax(78px, 0.8fr) minmax(96px, 0.85fr) minmax(118px, 1fr) minmax(88px, 0.9fr) 64px;
 }
 
 .is-local .purchase-line-item-row,
 .is-local .purchase-line-item-header {
-  grid-template-columns: minmax(170px, 2.2fr) minmax(72px, 0.7fr) minmax(96px, 1fr) minmax(105px, 0.9fr) minmax(96px, 0.95fr) 64px;
+  grid-template-columns: minmax(150px, 2fr) minmax(66px, 0.65fr) minmax(92px, 0.95fr) minmax(84px, 0.85fr) minmax(96px, 0.9fr) minmax(118px, 1fr) minmax(92px, 0.95fr) 64px;
 }
 
 .purchase-line-item-row > :nth-child(6),
-.purchase-line-item-header > :nth-child(6) {
+.purchase-line-item-header > :nth-child(6),
+.purchase-line-item-row > :nth-child(7),
+.purchase-line-item-header > :nth-child(7) {
   justify-self: end;
   text-align: right;
 }
@@ -1467,7 +1469,8 @@ tr.row-sale > td:first-child::before { background: var(--sale); }
   .line-item-mobile-label {
     display: block;
   }
-  .purchase-line-item-row > :nth-child(6) {
+  .purchase-line-item-row > :nth-child(6),
+  .purchase-line-item-row > :nth-child(7) {
     justify-self: stretch;
     text-align: left;
   }

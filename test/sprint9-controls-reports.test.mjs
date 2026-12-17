@@ -132,7 +132,7 @@ test('L1 HTTP: six anomalies blocked with 409, note required, audit recorded, no
     items: [{ product_id: partId, qty: 1, price_unit: 'pcs', unit_price_twd: 500 }],
   });
   assert.deepEqual(codes(below), ['BELOW_COST']);
-  assert.equal(below.body.details.anomalies[0].cost_twd, 1000);
+  assert.equal(below.body.details.anomalies[0].cost_milli, 1000000); // 平均成本 1000 分 = 1000000 毫分
   await post('/api/sales', {
     customer_id: customerId, date: today, tax_rate: 0, anomaly_note: '確認原因-BELOW_COST',
     items: [{ product_id: partId, qty: 1, price_unit: 'pcs', unit_price_twd: 500 }],
@@ -144,7 +144,7 @@ test('L1 HTTP: six anomalies blocked with 409, note required, audit recorded, no
   });
   assert.equal(belowSet.status, 409);
   assert.equal(belowSet.body.details.anomalies[0].code, 'BELOW_COST');
-  assert.equal(belowSet.body.details.anomalies[0].cost_twd, 2000);
+  assert.equal(belowSet.body.details.anomalies[0].cost_milli, 2000000); // 組成本 2000 分
   // 5 本土進貨填關稅
   await expectBlocked('/api/purchases', {
     supplier_id: supplierId, date: today, import_mode: 'local', tax_rate: 0.05,
@@ -175,7 +175,7 @@ test('L1 HTTP: six anomalies blocked with 409, note required, audit recorded, no
   assert.equal(futureReturn.status, 409);
   assert.ok(codes(futureReturn).includes('FUTURE_DATE'));
   const futureAdj = await post('/api/inventory-adjustments', {
-    product_id: partId, date: future, qty_delta: 1, unit_cost_twd: 1000, reason: 'count',
+    product_id: partId, date: future, qty_delta: 1, unit_cost_milli: 1000000, reason: 'count',
   });
   assert.equal(futureAdj.status, 409);
   assert.ok(codes(futureAdj).includes('FUTURE_DATE'));
@@ -223,7 +223,7 @@ test('F1 repo: period close blocks create/update/delete/payment for all doc kind
     items: [{ product_id: partId, qty: 1, price_unit: 'pcs', unit_price_twd: 2000 }],
   });
   const adj = createInventoryAdjustment(db, {
-    product_id: partId, date: '2026-11-16', qty_delta: 5, unit_cost_twd: 1000, reason: 'count',
+    product_id: partId, date: '2026-11-16', qty_delta: 5, unit_cost_milli: 1000000, reason: 'count',
   });
   const payment = addPayment(db, 'sale', sale.id, {
     amount_twd: 5000, paid_date: '2026-11-20', method: '匯款',
@@ -260,7 +260,7 @@ test('F1 repo: period close blocks create/update/delete/payment for all doc kind
   blocked(() => updateReturn(db, ret.id, { allowance_no: 'AB12345678' }));
   blocked(() => deleteReturn(db, ret.id));
   blocked(() => createInventoryAdjustment(db, {
-    product_id: partId, date: '2026-11-20', qty_delta: 1, unit_cost_twd: 1000, reason: 'count',
+    product_id: partId, date: '2026-11-20', qty_delta: 1, unit_cost_milli: 1000000, reason: 'count',
   }));
   blocked(() => updateInventoryAdjustment(db, adj.id, { note: '改' }));
   blocked(() => deleteInventoryAdjustment(db, adj.id));
@@ -365,7 +365,7 @@ function seedFlowScenario(db) {
     items: [{ product_id: bId, qty: 5, price_unit: 'pcs', unit_price_twd: 2000 }],
   });
   createInventoryAdjustment(db, {
-    product_id: aId, date: '2026-11-18', qty_delta: 10, unit_cost_twd: 1100, reason: 'count',
+    product_id: aId, date: '2026-11-18', qty_delta: 10, unit_cost_milli: 1100000, reason: 'count',
   });
   createInventoryAdjustment(db, {
     product_id: bId, date: '2026-11-19', qty_delta: -5, reason: 'damage',
@@ -414,12 +414,12 @@ test('F2/F3 repo: payments summary, valuation and flow reconcile with hand calc'
   const valuation = inventoryValuation(db);
   const partA = valuation.parts.find((r) => r.product_id === aId);
   const partB = valuation.parts.find((r) => r.product_id === bId);
-  assert.deepEqual([partA.stock_qty, partA.avg_cost_twd, partA.value_twd], [125, 1100, 137500]);
-  assert.deepEqual([partB.stock_qty, partB.avg_cost_twd, partB.value_twd], [25, 2000, 50000]);
+  assert.deepEqual([partA.stock_qty, partA.avg_cost_milli, partA.value_twd], [125, 1100000, 137500]);
+  assert.deepEqual([partB.stock_qty, partB.avg_cost_milli, partB.value_twd], [25, 2000000, 50000]);
   assert.equal(valuation.total_value_twd, 187500);
   const setRow = valuation.sets.find((r) => r.product_id === setId);
   assert.equal(setRow.buildable_qty, 25);
-  assert.equal(setRow.set_cost_twd, 4200);
+  assert.equal(setRow.set_cost_milli, 4200000); // 組成本 4200 分
 
   const flow = inventoryFlowSummary(db, period);
   assert.deepEqual(
@@ -501,8 +501,8 @@ test('F2/F3 HTTP: reader masking on JSON and CSV reports', async (t) => {
 
   const readerValuation = await call(reader, 'GET', '/api/reports/inventory-valuation');
   assert.equal(readerValuation.body.data.total_value_twd, null);
-  assert.ok(readerValuation.body.data.parts.every((r) => r.avg_cost_twd === null && r.value_twd === null));
-  assert.ok(readerValuation.body.data.sets.every((r) => r.set_cost_twd === null));
+  assert.ok(readerValuation.body.data.parts.every((r) => r.avg_cost_milli === null && r.value_twd === null));
+  assert.ok(readerValuation.body.data.sets.every((r) => r.set_cost_milli === null));
   assert.ok(readerValuation.body.data.parts.every((r) => r.stock_qty >= 0), '庫存量可見');
 
   const readerFlow = await call(reader, 'GET', `/api/reports/inventory-flow?${periodQuery}`);

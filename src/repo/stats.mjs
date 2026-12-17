@@ -119,7 +119,7 @@ export function productHistory(db, id) {
   const purchases = db.prepare(`
     select p.date, s.name as supplier_name,
            pi.qty, pi.unit_price_twd, pi.price_unit,
-           pi.landed_unit_cost_twd as unit_cost_twd
+           pi.landed_unit_cost_milli as unit_cost_milli
       from purchase_items pi
       join purchases p on p.id = pi.purchase_id
       join suppliers s on s.id = p.supplier_id
@@ -128,7 +128,7 @@ export function productHistory(db, id) {
   `).all(id);
 
   const adjustments = db.prepare(`
-    select date, qty_delta, unit_cost_twd, reason, note, doc_no
+    select date, qty_delta, unit_cost_milli, reason, note, doc_no
       from inventory_adjustments
      where product_id = ?
      order by date, created_at, id
@@ -152,7 +152,7 @@ export function productHistory(db, id) {
       qty: Number(row.qty),
       unit_price_twd: Number(row.unit_price_twd),
       price_unit: row.price_unit,
-      unit_cost_twd: Number(row.unit_cost_twd),
+      unit_cost_milli: Number(row.unit_cost_milli),
     })),
     sales: sales.map((row) => ({
       date: row.date,
@@ -166,7 +166,7 @@ export function productHistory(db, id) {
     adjustments: adjustments.map((row) => ({
       date: row.date,
       qty_delta: Number(row.qty_delta),
-      unit_cost_twd: row.unit_cost_twd == null ? null : Number(row.unit_cost_twd),
+      unit_cost_milli: row.unit_cost_milli == null ? null : Number(row.unit_cost_milli),
       reason: row.reason,
       note: row.note,
       doc_no: row.doc_no,

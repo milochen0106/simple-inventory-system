@@ -39,18 +39,18 @@ function normalize(data) {
   }
   let unitCost = null;
   if (data.qty_delta > 0) {
-    if (!Number.isInteger(data.unit_cost_twd) || data.unit_cost_twd < 0) {
-      throw new AppError('增加庫存時，單位成本必須是大於或等於 0 的整數（分）。', 'BAD_REQUEST', {
-        unit_cost_twd: data.unit_cost_twd,
+    if (!Number.isInteger(data.unit_cost_milli) || data.unit_cost_milli < 0) {
+      throw new AppError('增加庫存時，單位成本必須是大於或等於 0 的整數（毫分，1 毫分 = 0.001 分）。', 'BAD_REQUEST', {
+        unit_cost_milli: data.unit_cost_milli,
       });
     }
-    unitCost = data.unit_cost_twd;
+    unitCost = data.unit_cost_milli;
   }
   return {
     product_id: productId,
     date: normalizeDate(data.date),
     qty_delta: data.qty_delta,
-    unit_cost_twd: unitCost,
+    unit_cost_milli: unitCost,
     reason: data.reason,
     note: data.note == null || data.note === '' ? null : String(data.note),
   };
@@ -145,9 +145,9 @@ export function createInventoryAdjustment(db, payload = {}) {
     const at = nowIso();
     const result = db.prepare(`
       insert into inventory_adjustments
-        (doc_no, product_id, date, qty_delta, unit_cost_twd, reason, note, created_at, updated_at)
+        (doc_no, product_id, date, qty_delta, unit_cost_milli, reason, note, created_at, updated_at)
       values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(docNo, data.product_id, data.date, data.qty_delta, data.unit_cost_twd, data.reason, data.note, at, at);
+    `).run(docNo, data.product_id, data.date, data.qty_delta, data.unit_cost_milli, data.reason, data.note, at, at);
       const id = Number(result.lastInsertRowid);
       rebuildInventory(db, [data.product_id]);
       writeAudit(db, { action: 'create', table: 'inventory_adjustments', recordId: id, after: getInventoryAdjustment(db, id), note: anomalyAuditNote(payload ?? {}) });
@@ -171,7 +171,7 @@ export function updateInventoryAdjustment(db, id, payload = {}) {
         product_id: payload.product_id ?? before.product_id,
         date: payload.date ?? before.date,
         qty_delta: payload.qty_delta ?? Number(before.qty_delta),
-        unit_cost_twd: payload.unit_cost_twd ?? before.unit_cost_twd,
+        unit_cost_milli: payload.unit_cost_milli ?? before.unit_cost_milli,
         reason: payload.reason ?? before.reason,
         note: Object.hasOwn(payload, 'note') ? payload.note : before.note,
       });
@@ -186,9 +186,9 @@ export function updateInventoryAdjustment(db, id, payload = {}) {
       }
     db.prepare(`
       update inventory_adjustments
-         set product_id = ?, date = ?, qty_delta = ?, unit_cost_twd = ?, reason = ?, note = ?, updated_at = ?
+         set product_id = ?, date = ?, qty_delta = ?, unit_cost_milli = ?, reason = ?, note = ?, updated_at = ?
        where id = ?
-    `).run(next.product_id, next.date, next.qty_delta, next.unit_cost_twd, next.reason, next.note, nowIso(), id);
+    `).run(next.product_id, next.date, next.qty_delta, next.unit_cost_milli, next.reason, next.note, nowIso(), id);
       rebuildInventory(db, [before.product_id, next.product_id]);
       writeAudit(db, { action: 'update', table: 'inventory_adjustments', recordId: id, before, after: getInventoryAdjustment(db, id), note: anomalyAuditNote(payload ?? {}) });
       return getInventoryAdjustment(db, id);

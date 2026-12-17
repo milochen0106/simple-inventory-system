@@ -15,6 +15,7 @@ import { createStatement, setStatementStatus } from '../src/repo/statements.mjs'
 import { createInventoryAdjustment } from '../src/repo/inventory-adjustments.mjs';
 import { startServer } from '../server.mjs';
 import { setupAdmin } from './auth-helper.mjs';
+import { downgradeUnitCostColumns } from './auth-helper.mjs';
 
 function tmpDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -111,7 +112,7 @@ test('INT-2: after INT-1 — adjustment in the issued period and duplicate produ
 
     // 已開立期間新增調整單 → 409 PERIOD_LOCKED
     const adjRes = await post('/api/inventory-adjustments', {
-      product_id: productId, date: '2026-12-10', qty_delta: 5, unit_cost_twd: 10000, reason: 'count',
+      product_id: productId, date: '2026-12-10', qty_delta: 5, unit_cost_milli: 10000000, reason: 'count',
     });
     assert.equal(adjRes.status, 409);
     assert.equal((await adjRes.json()).details?.statement_status, 'issued');
@@ -146,7 +147,7 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   });
   legacy.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   const dupId = legacy.prepare(`
-    insert into products (name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_twd, note, is_active, sku, barcode, norm_key)
+    insert into products (name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_milli, note, is_active, sku, barcode, norm_key)
     values ('UN', '27*35*5', 'PU', 'pcs', 0, 0, 0, null, 1, 'UN-DUP', null, ?)
   `).run(normalizeProductKey('UN', '27*35*5', 'PU')).lastInsertRowid;
   // 降回 v4 結構：卸下 v5 欄位與索引
@@ -155,6 +156,7 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   legacy.exec('ALTER TABLE products DROP COLUMN sku');
   legacy.exec('ALTER TABLE products DROP COLUMN barcode');
   legacy.exec('ALTER TABLE products DROP COLUMN norm_key');
+  downgradeUnitCostColumns(legacy); // v14 前單位成本為分（*_twd）
   legacy.exec('PRAGMA user_version = 4');
   legacy.close();
 
@@ -164,7 +166,7 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   let db;
   try {
     db = openDb(dbFile);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14);
     assert.ok(existsSync(resolveBackupDir('backups')), '遷移前應自動備份');
     // 示範警示出現
     const detected = detectSeedData(db);
@@ -238,7 +240,7 @@ test('INT-4: backup/restore drill — restore the INT-3 result elsewhere, re-run
   const target = openDb(targetFile);
   const result = restoreDb(target, backupPath, backupDir);
   assert.ok(existsSync(result.backupPath), '還原前應自動備份目標庫');
-  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 14);
   assert.equal(getProduct(target, productId).stock_qty, 80);
   assert.equal(getProduct(target, productId).sku, 'UN-27355');
   assert.equal(target.prepare('select count(*) c from sales').get().c, 1);
@@ -247,7 +249,7 @@ test('INT-4: backup/restore drill — restore the INT-3 result elsewhere, re-run
   const stockBefore = getProduct(target, productId).stock_qty;
   assert.throws(
     () => createInventoryAdjustment(target, {
-      product_id: productId, date: '2026-12-10', qty_delta: 5, unit_cost_twd: 10000, reason: 'count',
+      product_id: productId, date: '2026-12-10', qty_delta: 5, unit_cost_milli: 10000000, reason: 'count',
     }),
     (err) => err.code === 'PERIOD_LOCKED',
   );

@@ -1,10 +1,11 @@
 -- 簡易進銷存系統：完整資料表定義（v1.2.0 移動平均法）
 --
 -- 規則：
---   1. 金額一律為整數，單位為台幣「分」，避免浮點誤差。
+--   1. 金額帳一律為整數台幣「分」；單位成本（*_milli，Sprint 12/M4）為整數「毫分」
+--      （1 毫分 = 0.001 分 = NT$0.00001），成本彙總時才 half-up 至分。
 --   2. 日期一律為 TEXT，格式 YYYY-MM-DD。
 --   3. Sprint 7：商品分 part（零件，pcs）／set（套件，僅銷貨、數量以組計）；set 組成見 set_components，賣 set 扣零件庫存。
---   4. 商品庫存以 products.stock_qty（REAL）即時維護；平均成本以 products.avg_cost_twd（整數分/個）維護。
+--   4. 商品庫存以 products.stock_qty（REAL）即時維護；平均成本以 products.avg_cost_milli（整數毫分/個）維護。
 --   5. 全部使用 IF NOT EXISTS，migrate() 可重複執行。
 --
 -- 主檔刪除規則（spec §8.8）：有交易紀錄的主檔不可刪除（ON DELETE RESTRICT），
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS products (
   default_sale_price_twd INTEGER CHECK (default_sale_price_twd IS NULL OR default_sale_price_twd >= 0),  -- 預設售價（分/個或分/組）
   safety_stock REAL    NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
   stock_qty    REAL    NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
-  avg_cost_twd INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_twd >= 0),
+  avg_cost_milli INTEGER NOT NULL DEFAULT 0 CHECK (avg_cost_milli >= 0),
   note         TEXT,
   is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   sku          TEXT,
@@ -125,7 +126,7 @@ CREATE TABLE IF NOT EXISTS purchase_items (
                                CHECK (price_unit IN ('pcs')),  -- 進貨只能進零件（Sprint 7 SET-8）
   unit_price_twd       INTEGER NOT NULL,                            -- 未稅單價（台幣分，依 price_unit）
   amount_twd           INTEGER NOT NULL,                            -- 未稅小計（台幣分）
-  landed_unit_cost_twd INTEGER NOT NULL,                            -- 分攤後每「個」成本（台幣分）
+  landed_unit_cost_milli INTEGER NOT NULL,                            -- 分攤後每「個」到岸成本（毫分）
   note                 TEXT
 );
 
@@ -193,12 +194,12 @@ CREATE TABLE IF NOT EXISTS inventory_adjustments (
   product_id     INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
   date           TEXT    NOT NULL,
   qty_delta      REAL    NOT NULL CHECK (qty_delta != 0),
-  unit_cost_twd  INTEGER CHECK (unit_cost_twd >= 0),
+  unit_cost_milli  INTEGER CHECK (unit_cost_milli >= 0),
   reason         TEXT    NOT NULL CHECK (reason IN ('opening', 'count', 'correction', 'damage', 'loss', 'other')),
   note           TEXT,
   created_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  CHECK ((qty_delta > 0 AND unit_cost_twd IS NOT NULL) OR (qty_delta < 0 AND unit_cost_twd IS NULL))
+  CHECK ((qty_delta > 0 AND unit_cost_milli IS NOT NULL) OR (qty_delta < 0 AND unit_cost_milli IS NULL))
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -345,7 +346,7 @@ CREATE TABLE IF NOT EXISTS return_items (
                      CHECK (price_unit IN ('pcs', 'set')),
   unit_price_twd INTEGER NOT NULL,  -- 未稅單價（分，依 price_unit）
   amount_twd     INTEGER NOT NULL,  -- 未稅小計（分）
-  unit_cost_twd  INTEGER NOT NULL DEFAULT 0,  -- 每「個」成本快照（分）
+  unit_cost_milli  INTEGER NOT NULL DEFAULT 0,  -- 每「個」成本快照（毫分）
   cost_twd       INTEGER NOT NULL DEFAULT 0,  -- 本行成本快照（分）
   note           TEXT
 );
@@ -372,7 +373,7 @@ CREATE TABLE IF NOT EXISTS sale_item_components (
   sale_item_id         INTEGER NOT NULL REFERENCES sale_items (id) ON DELETE CASCADE,
   component_product_id INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
   qty_per_set          REAL    NOT NULL CHECK (qty_per_set > 0),
-  unit_cost_twd        INTEGER NOT NULL DEFAULT 0 CHECK (unit_cost_twd >= 0),  -- 零件平均成本快照（分/個，重播更新）
+  unit_cost_milli        INTEGER NOT NULL DEFAULT 0 CHECK (unit_cost_milli >= 0),  -- 零件平均成本快照（毫分/個，重播更新）
   cost_twd             INTEGER NOT NULL DEFAULT 0,  -- 本零件成本小計（分）
   UNIQUE (sale_item_id, component_product_id)
 );
@@ -384,7 +385,7 @@ CREATE TABLE IF NOT EXISTS return_item_components (
   return_item_id       INTEGER NOT NULL REFERENCES return_items (id) ON DELETE CASCADE,
   component_product_id INTEGER NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
   qty_per_set          REAL    NOT NULL CHECK (qty_per_set > 0),
-  unit_cost_twd        INTEGER NOT NULL DEFAULT 0 CHECK (unit_cost_twd >= 0),  -- 原銷貨快照成本（分/個）
+  unit_cost_milli        INTEGER NOT NULL DEFAULT 0 CHECK (unit_cost_milli >= 0),  -- 原銷貨快照成本（毫分/個）
   cost_twd             INTEGER NOT NULL DEFAULT 0,
   UNIQUE (return_item_id, component_product_id)
 );

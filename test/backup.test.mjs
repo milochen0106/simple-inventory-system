@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
 import { backupDb, pruneBackups, resetDb, restoreDb } from '../src/backup.mjs';
 import { readBackupBundle } from '../src/backup-bundle.mjs';
+import { downgradeUnitCostColumns } from './auth-helper.mjs';
 
 const TMPDIR = join(import.meta.dirname, '..', 'tmp-backup-test');
 
@@ -85,6 +86,7 @@ test('restore validates, backs up current data, then restores database content',
 test('restore migrates a legacy backup copy without modifying the uploaded source', () => {
   const source = openDb();
   source.prepare("insert into products (name) values ('舊版備份商品')").run();
+  downgradeUnitCostColumns(source); // v14 前單位成本為分（*_twd）
   source.exec('PRAGMA user_version = 3');
   const sourceDir = join(TMPDIR, 'legacy-source');
   const targetDir = join(TMPDIR, 'legacy-target');
@@ -93,7 +95,7 @@ test('restore migrates a legacy backup copy without modifying the uploaded sourc
   const file = backupDb(source, sourceDir);
   const target = openDb();
   const result = restoreDb(target, file, targetDir);
-  assert.equal(Number(target.prepare('PRAGMA user_version').get().user_version), 13);
+  assert.equal(Number(target.prepare('PRAGMA user_version').get().user_version), 14);
   assert.equal(Number(source.prepare('PRAGMA user_version').get().user_version), 3);
   assert.deepEqual(target.prepare('select name from products').all().map((r) => r.name), ['舊版備份商品']);
   // 還原時在副本上跑遷移：舊商品回填 SKU，來源檔不受影響

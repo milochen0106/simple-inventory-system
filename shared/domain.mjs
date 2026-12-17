@@ -4,7 +4,10 @@
 // 因此：不得 import node:* 或碰觸 DOM、不得有副作用、不得修改傳入的物件。
 //
 // 單位約定：
-//   - 所有金額一律是台幣「分」整數。
+//   - 金額帳（應收應付、單據金額、稅額、成本彙總）一律是台幣「分」整數。
+//   - 單位成本（平均／到岸／銷退快照／set 組成本，Sprint 12 / M4）一律是
+//     「毫分」整數：1 毫分 = 0.001 分 = NT$0.00001，欄位名以 _milli 結尾。
+//     成本彙總時才 half-up 至分，避免低價品被整數分捨入放大。
 //   - 所有日期一律是 'YYYY-MM-DD' 字串。
 //   - 稅率以自然比例表示（5% → 0.05）。
 import { AppError } from '../src/errors.mjs';
@@ -386,6 +389,61 @@ export function fmtTwdMoney(cents) {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+}
+
+/** 1 分 = 1000 毫分（單位成本精度，M4）。 */
+export const MILLI_PER_CENT = 1000;
+
+/**
+ * 由成本總額（分）與數量推單位成本（毫分），half-up 至毫分。
+ * 例：總額 10125 分 ÷ 2 個 = 5062.5 分/個 → 5062500 毫分（精確保留，不先捨入至分）。
+ * @param {number} totalCents 成本總額（分整數）
+ * @param {number} qty 數量（可小數，> 0）
+ * @returns {number} 毫分整數
+ */
+export function unitCostMilliFromTotal(totalCents, qty) {
+  if (!Number.isSafeInteger(totalCents)) throw new AppError('「成本總額」不是有效數字');
+  // totalCents × 1000 先以 BigInt 檢查安全範圍，再走 divHalfUp 精確除法。
+  const scaled = BigInt(totalCents) * 1000n;
+  if (scaled > BigInt(Number.MAX_SAFE_INTEGER) || scaled < -BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new AppError('「成本總額」過大');
+  }
+  return divHalfUp(Number(scaled), qty);
+}
+
+/**
+ * 數量 × 單位成本（毫分）→ 成本金額（分），彙總時 half-up 至分。
+ * qty 先轉千分之一整數，BigInt 精確：分 = qtyMilli × unitMilli ÷ 10^6。
+ * @param {number} qty 數量（可小數，最多 3 位）
+ * @param {number} unitCostMilli 單位成本（毫分整數）
+ * @returns {number} 分整數
+ */
+export function costCentsFromMilli(qty, unitCostMilli) {
+  if (!Number.isSafeInteger(unitCostMilli)) throw new AppError('「單位成本」不是有效數字');
+  const qtyMilli = BigInt(qtyToMilli(qty, '數量'));
+  return toSafeInteger(halfUpDivide(qtyMilli * BigInt(unitCostMilli), 1000000n));
+}
+
+/** 毫分 → 分，half-up（彙總/比較用；單位成本本身不經此捨入儲存）。 */
+export function milliToCentsHalfUp(milli) {
+  if (!Number.isSafeInteger(milli)) throw new AppError('「單位成本」不是有效數字');
+  return toSafeInteger(halfUpDivide(BigInt(milli), 1000n));
+}
+
+/**
+ * 單位成本顯示：毫分 → NT$ 小數 4 位字串（不含 NT$ 前綴）。
+ * 毫分本身是 NT$ 第 5 位小數，顯示時 half-up 至第 4 位：
+ * 30000 毫分 → '0.3000'、5062500 毫分 → '50.6250'。
+ */
+export function fmtUnitCost(milli) {
+  if (!Number.isSafeInteger(milli)) throw new AppError('「單位成本」不是有效數字');
+  // NT$×10^4 = 毫分 ÷ 10，half-up。
+  const scaled = halfUpDivide(BigInt(milli), 10n);
+  const negative = scaled < 0n;
+  const abs = negative ? -scaled : scaled;
+  const intPart = (abs / 10000n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const fracPart = String(abs % 10000n).padStart(4, '0');
+  return `${negative ? '-' : ''}${intPart}.${fracPart}`;
 }
 
 /** 數量顯示：最多三位小數、不補尾零，例：100 → '100'、0.5 → '0.5'。 */

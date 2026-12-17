@@ -13,7 +13,7 @@ import { computeDueDate, termsFromParty, todayTaipei } from './repo/payment-term
 import { createBackupBundle } from './backup-bundle.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -145,6 +145,10 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
     // 避免中途失敗留下半套資料表。
     tx(db, () => {
       db.exec(SCHEMA_SQL);
+      // v14 前的舊 DB 若缺某些表，schema.sql 會以 *_milli 新欄位先建空表；
+      // 歷史遷移步驟（v11 重播等）預期舊 *_twd 欄位，先把這類空表欄位
+      // 改回舊名，v14 再統一改名 ×1000。有實際毫分資料卻標舊版號者中止。
+      if (current >= 2 && current < 14) normalizePreV14CostColumns(db);
 
       // v2 → v3：重建帶 CHECK 條件的表，以支援 'set' 計價單位。
       // CREATE TABLE IF NOT EXISTS 不會修改現有表，故需顯式重建。
@@ -177,6 +181,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       if (current < 12) migrateV12(db, { fresh: current === 0 });
 
       if (current < 13) migrateV13(db, { fresh: current === 0 });
+
+      if (current < 14) migrateV14(db, { fresh: current === 0 });
 
       if (rebuildingV7 || rebuildingV11 || rebuildingV12) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
@@ -257,7 +263,7 @@ function migrateV4(db) {
 function backupBeforeMigration(db) {
   // 與手動／自動備份同一基準（見 backupBaseDir；測試時隔離到暫存目錄）。
   // Sprint 11 起遷移前備份同為 DB+附件 zip 包（v13 前無附件表時附件清單為空），
-  // 確保日後成本毫分（v14）等遷移的回復點包含附件。
+  // 確保成本毫分（v14）等遷移的回復點包含附件。
   const dir = join(backupBaseDir(), 'backups');
   const current = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
   const file = createBackupBundle(db, dir, { schemaVersion: current });
@@ -293,6 +299,86 @@ function migrateV13(db, { fresh = false } = {}) {
     table: 'settings',
     after: { schema_to: 13 },
     note: 'schema v12→v13（Sprint 11）：新增單據附件表（實體檔存 data/attachments，備份改 DB+附件 zip 包）',
+  });
+}
+
+/**
+ * v13 → v14（Sprint 12：M4 成本毫分精度）。交易內執行、失敗整體回滾；
+ * 檔案型 DB 遷移前已由 backupBeforeMigration 備份（DB+附件 zip 包）。
+ *
+ * 單位成本欄位由整數「分」改整數「毫分」（1 毫分 = 0.001 分）：
+ * 欄位改名 *_twd → *_milli（避免同名不同單位被誤讀）並 ×1000 精確轉換，
+ * 無資訊損失；金額帳（cost_twd 等彙總分）不變，庫存量不變，
+ * 故遷移前後逐商品存貨總額（庫存 × 平均成本 half-up 至分）完全一致。
+ * 稽核/對帳快照 JSON 為歷史紀錄，保留原單位不回寫。
+ * 新建 DB 由 schema.sql 直接建 *_milli 欄位，本函式逐欄偵測、無舊欄位即跳過
+ * （含 v11 前舊 DB 由 schema.sql 先建空的組成快照表之情形）。
+ */
+const MILLI_COST_COLUMNS = [
+  ['products', 'avg_cost_twd', 'avg_cost_milli'],
+  ['purchase_items', 'landed_unit_cost_twd', 'landed_unit_cost_milli'],
+  ['return_items', 'unit_cost_twd', 'unit_cost_milli'],
+  ['sale_item_components', 'unit_cost_twd', 'unit_cost_milli'],
+  ['return_item_components', 'unit_cost_twd', 'unit_cost_milli'],
+  ['inventory_adjustments', 'unit_cost_twd', 'unit_cost_milli'],
+];
+
+/**
+ * 舊版 DB（v2–v13）遷移前正規化：schema.sql 可能已為缺失的表建立
+ * *_milli 欄位（空表或全 0/NULL），改回 *_twd 供歷史遷移步驟使用；
+ * 若已有非零毫分資料但 user_version < 14，單位無法判定，中止遷移。
+ */
+function normalizePreV14CostColumns(db) {
+  for (const [table, oldColumn, newColumn] of MILLI_COST_COLUMNS) {
+    if (!hasColumn(db, table, newColumn) || hasColumn(db, table, oldColumn)) continue;
+    const nonzero = Number(db.prepare(
+      `select count(*) as c from ${table} where ${newColumn} is not null and ${newColumn} != 0`,
+    ).get().c);
+    if (nonzero > 0) {
+      throw new AppError(
+        `資料庫升級中止：${table}.${newColumn} 已有毫分資料但結構版本仍為舊版，無法判定單位，請人工確認後再升級。`,
+        'CONFLICT', { table, column: newColumn },
+      );
+    }
+    db.exec(`ALTER TABLE ${table} RENAME COLUMN ${newColumn} TO ${oldColumn}`);
+  }
+}
+
+function migrateV14(db, { fresh = false } = {}) {
+  const converted = {};
+  for (const [table, oldColumn, newColumn] of MILLI_COST_COLUMNS) {
+    if (!hasColumn(db, table, oldColumn)) continue;
+    if (hasColumn(db, table, newColumn)) {
+      throw new AppError(
+        `資料庫升級中止：${table} 同時存在 ${oldColumn} 與 ${newColumn}，無法判定單位，請人工確認後再升級。`,
+        'CONFLICT', { table, oldColumn, newColumn },
+      );
+    }
+    // ×1000 後須仍在 JS 安全整數內，否則寧可中止也不靜默溢位。
+    const maxAbs = Number(db.prepare(
+      `select coalesce(max(abs(${oldColumn})), 0) as m from ${table}`,
+    ).get().m);
+    if (maxAbs > Math.floor(Number.MAX_SAFE_INTEGER / 1000)) {
+      throw new AppError(
+        `資料庫升級中止：${table}.${oldColumn} 有超出可精確轉換範圍的值（${maxAbs} 分），請人工確認。`,
+        'CONFLICT', { table, column: oldColumn, max_abs: maxAbs },
+      );
+    }
+    // RENAME COLUMN 會同步更新 CHECK 等引用（SQLite ≥ 3.25）。
+    db.exec(`ALTER TABLE ${table} RENAME COLUMN ${oldColumn} TO ${newColumn}`);
+    const result = db.exec(
+      `UPDATE ${table} SET ${newColumn} = ${newColumn} * 1000 WHERE ${newColumn} IS NOT NULL`,
+    );
+    converted[`${table}.${newColumn}`] = Number(db.prepare(
+      `select count(*) as c from ${table} where ${newColumn} is not null`,
+    ).get().c);
+    void result;
+  }
+  if (!fresh && Object.keys(converted).length > 0) writeAudit(db, {
+    action: 'migrate',
+    table: 'settings',
+    after: { schema_to: 14, milli_cost_columns: converted },
+    note: 'schema v13→v14（Sprint 12）：單位成本改毫分整數（欄位 *_twd 改名 *_milli 並 ×1000 精確轉換）；金額帳與庫存量不變',
   });
 }
 

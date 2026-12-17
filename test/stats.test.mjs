@@ -157,18 +157,18 @@ test('productHistory purchases include TWD unit price and unit cost, no exchange
   assert.equal(h.purchases[0].exchange_rate, undefined);
   assert.equal(h.purchases[0].unit_price_twd, 522);
   // 到岸成本 (261000 + 45000) ÷ 500 = 612 分/個
-  assert.equal(h.purchases[0].unit_cost_twd, 612);
+  assert.equal(h.purchases[0].unit_cost_milli, 612000); // 612 分
   assert.equal(h.purchases[0].supplier_name, '義烏供應商');
 });
 
 test('productHistory includes opening and stock adjustment events', () => {
   const { db, productId } = setup();
-  createInventoryAdjustment(db, { product_id: productId, date: '2026-10-01', qty_delta: 25, unit_cost_twd: 500, reason: 'opening' });
+  createInventoryAdjustment(db, { product_id: productId, date: '2026-10-01', qty_delta: 25, unit_cost_milli: 500000, reason: 'opening' });
   createInventoryAdjustment(db, { product_id: productId, date: '2026-10-02', qty_delta: -2, reason: 'count' });
   const history = productHistory(db, productId);
   assert.equal(history.adjustments.length, 2);
   assert.equal(history.adjustments[0].qty_delta, 25);
-  assert.equal(history.adjustments[1].unit_cost_twd, null);
+  assert.equal(history.adjustments[1].unit_cost_milli, null);
 });
 
 test('partyLedger totals reconcile with getParty totals', () => {

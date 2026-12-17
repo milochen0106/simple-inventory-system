@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.17.0**
+**目前版本：v1.18.0**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -23,6 +23,7 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Closing reports (v1.15.0)**: payments summary (by party/method + entries, reconciled to `payments`), inventory valuation (stock × average cost; set buildable qty/kit cost shown for reference, excluded from total), inventory flow summary (period purchase/sale/return/adjustment net amounts and quantities, per product) — all with CSV export and reader masking of supplier payments/costs
 - **Price history, due dates & credit alerts (v1.16.0, schema v12)**: customer prices carry `effective_from` (default today Asia/Taipei, future-dated changes allowed); sales price by document date with source label (customer/default/manual); full price-change history (create/update/delete, undeletable) on product and customer detail. Structured payment terms per customer/supplier (monthly with cutoff day, default 25, due next month-end by default / prepaid / custom days), `due_date` snapshot on each sale/purchase with audited per-document override, aging by due date (not-due/overdue 1–30/31–60/61–90/90+) with document-date toggle and reconciling totals, structured payment methods (transfer/cash/check/other + check number/due date/cleared marking) and uncleared-check filter in closing reports; legacy documents backfilled with estimated due dates. Customer credit limit (0/blank = unlimited): sale create/edit warns 409 with required note when unpaid + this document exceeds the limit or overdue unpaid exists — never hard-blocks, always audited; dashboard/customer list show usage and overdue; reader masking for limits and price history
 - **Attachments & document printing (v1.17.0, schema v13)**: purchase/sale/return documents carry attachments (invoice scans, signed delivery notes, quotations; PDF/JPG/PNG, 10 MB each) stored under `data/attachments/` with original name, size, SHA256, uploader and time recorded; admin/operator upload and download, delete is admin-only and audited, reader cannot see attachments at all (API 403, nothing in document payloads). Backups (auto/manual/download/pre-restore/pre-migration) are now zip bundles containing the SQLite snapshot, all attachments and a `manifest.json` SHA256 list; restore verifies every file and restores attachments together, and still accepts legacy plain `.db` backups (which contain no attachments — current attachments are cleared, with the pre-restore zip kept for recovery). A4 delivery-note (sale) and purchase-document printing with company header, party, line items (optional set-component expansion), net/tax/gross, note and signature lines; print data is whitelist-built and never contains cost/allocation fields; purchase printing is admin/operator only
+- **Milli-cent unit cost (v1.18.0, schema v14)**: unit costs (moving average, landed cost, sale/return snapshots, set kit cost, inventory adjustments) are stored as integer milli-cents (1 milli = 0.001 cent = NT$0.00001, columns renamed `*_twd` → `*_milli`) so a 5,062.5-cent or NT$0.3040 unit cost is kept exactly instead of being rounded to whole cents; the money ledger (receivables/payables, document amounts, tax, aggregated COGS and valuation) stays integer cents, with cost aggregation half-up to cents per line/product. Unit costs display as NT$ with 4 decimals (e.g. NT$50.6250, NT$0.3040); stocktake/opening adjustment entry accepts NT$ decimals. Migration v13→v14 renames the six unit-cost columns and multiplies by 1000 exactly inside the migration transaction (pre-migration zip backup first; overflow or mixed-unit columns abort and roll back), leaving stock quantities and inventory totals unchanged. Below-cost alerts compare in milli, so selling at 30 cents against a 30.4-cent cost now warns
 - **Suppliers**: prepaid (pay-on-order) or monthly; customers monthly
 - **Monthly statements**: own period summary, supplier payable statement, customer receivable statement, line-item detail with net/tax/gross totals
 - **Supplier/customer/product detail pages** with history, cumulative amounts, unpaid/receivable
@@ -80,8 +81,8 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Zero npm dependencies**: Node.js built-in `node:sqlite` + `node:http` only
 - **Frontend**: Vanilla ES modules, no build step
 - **Portability**: Ship `runtime/node.exe` (~98.9 MB) in-project; no install, no admin rights, no registry/AppData writes
-- **Weighted moving average costing**: purchases update `products.avg_cost_twd` and `stock_qty`; sales record COGS as `qty × avg_cost_twd` at sale time
-- **All money stored as integer cents (分)**; display divides by 100
+- **Weighted moving average costing**: purchases update `products.avg_cost_milli` (milli-cents) and `stock_qty`; sales record COGS as `qty × avg_cost_milli ÷ 1000` half-up to cents at sale time
+- **Money ledger stored as integer cents (分), unit costs as integer milli-cents (毫分)**; amount display divides by 100, unit-cost display shows NT$ with 4 decimals
 - **Non-negative stock**: `products.stock_qty` has `CHECK (stock_qty >= 0)`; if replay finds a shortage, the whole document operation rolls back and returns `CONFLICT`
 - **Quantity precision**: quantities accept at most 3 decimal places; internally they accumulate as integer thousandths (`qtyMilli`); more than 3 decimals is rejected, never silently rounded
 - **Exact money arithmetic**: `tax_rate` and quantities are stored as REAL, but every money multiplication and division goes through the exact-decimal helpers in `shared/domain.mjs` (`mulHalfUp`, `divHalfUp`, `lineAmount`, `taxOf`, `netFromGross`, `apportion`), never float multiplication. All amounts are TWD cents; supplier payable is the document `total_twd`
@@ -186,16 +187,16 @@ It reconciles every purchase header (`subtotal_twd + tax_twd = total_twd`) and i
 
 ## Known Limitations
 
-- `purchase_items.landed_unit_cost_twd` and `products.avg_cost_twd` are stored as integer cents. Sale COGS and stock valuation can therefore drift by up to about 0.5 cent × quantity. Purchase, sale and statement amounts themselves are exact and are not affected.
+- Unit costs are stored as integer milli-cents (0.001 cent), so COGS/valuation drift from unit-cost rounding is at most about 0.0005 cent × quantity plus the final half-up to cents per aggregated line/product. Amounts themselves are exact. (Before v1.18.0 unit costs were integer cents and could drift up to about 0.5 cent × quantity.)
 
 ## Design Decisions
 
-- **All money as integer cents**: Avoids floating-point errors; display divides by 100
-- **Weighted moving average costing**: after a document is created or deleted, or edited in a way that changes its date, items or cost inputs (including backdated edits), `src/repo/inventory.mjs` replays every movement in effective order and rewrites `products.stock_qty`, `products.avg_cost_twd` and the COGS snapshot of each affected sale. Replay order is date, created time, type (`purchase` → `adjustment` → `sale`), document id, item id. Sale header-only edits that change neither the items nor the date (for example note, paid flag or tax rate) do not trigger a replay, so existing cost snapshots are kept; purchase edits trigger a replay when the date, import mode, tax, fees or items change (`updatePurchase`).
+- **Money as integer cents, unit costs as integer milli-cents**: Avoids floating-point errors; amounts display divided by 100, unit costs as NT$ with 4 decimals
+- **Weighted moving average costing**: after a document is created or deleted, or edited in a way that changes its date, items or cost inputs (including backdated edits), `src/repo/inventory.mjs` replays every movement in effective order and rewrites `products.stock_qty`, `products.avg_cost_milli` and the COGS snapshot of each affected sale. Replay order is date, created time, type (`purchase` → `adjustment` → `sale`), document id, item id. Sale header-only edits that change neither the items nor the date (for example note, paid flag or tax rate) do not trigger a replay, so existing cost snapshots are kept; purchase edits trigger a replay when the date, import mode, tax, fees or items change (`updatePurchase`).
 - **TWD-only pricing**: foreign-currency conversion happens before entry; the optional source-currency memo fields preserve the original currency, amount and rate for traceability without affecting amounts
 - **Monthly accounting period**: 26th–25th, not calendar month
 - **Statement locking**: `issued` and `paid` statements lock the period; must void before editing
-- **Stock on products**: `stock_qty` and `avg_cost_twd` live on `products`; no legacy lot/allocation tables
+- **Stock on products**: `stock_qty` and `avg_cost_milli` live on `products`; no legacy lot/allocation tables
 
 ## License
 

@@ -13,6 +13,7 @@ import { createPurchase, listPurchases } from '../src/repo/purchases.mjs';
 import { createSale, listSales } from '../src/repo/sales.mjs';
 import { startServer } from '../server.mjs';
 import { setupAdmin, authedFetch } from './auth-helper.mjs';
+import { downgradeUnitCostColumns } from './auth-helper.mjs';
 
 test('D6-T1: pagination correctness for products/purchases/sales', () => {
   const db = openDb();
@@ -84,8 +85,9 @@ test('D6: v8 indexes exist and v7 database migrates to current', () => {
     DROP INDEX idx_products_name;
     PRAGMA user_version = 7;
   `);
+  downgradeUnitCostColumns(db); // v14 前單位成本為分（*_twd）
   migrate(db);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14);
   assert.ok(db.prepare(
     "select name from sqlite_master where type = 'table' and name = 'idempotency_keys'",
   ).get());

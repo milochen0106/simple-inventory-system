@@ -73,15 +73,15 @@ test('delete purchase with unsold stock restores previous stock/avg', () => {
   );
 
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 20, avg_cost_twd: 11000 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 20, avg_cost_milli: 11000000 },
   );
 
   deletePurchase(db, p2.id);
 
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 10, avg_cost_twd: 10000 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 10, avg_cost_milli: 10000000 },
   );
   assert.equal(count(db, 'purchases'), 1);
   assert.equal(count(db, 'purchase_items'), 1);
@@ -124,8 +124,8 @@ test('delete blocked when replay would leave a historical sale without stock', (
   assert.equal(count(db, 'purchases'), 1);
   assert.equal(count(db, 'purchase_items'), 1);
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 4, avg_cost_twd: 10000 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 4, avg_cost_milli: 10000000 },
   );
   assert.equal(
     Number(db.prepare("select count(*) as c from audit_log where action = 'delete'").get().c),
@@ -152,13 +152,13 @@ test('backdated cost edits and deletes recompute downstream sale costs', () => {
     items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 12000 }],
   });
   assert.equal(getSaleById(db).cost_twd, 80000);
-  assert.equal(getProduct(db, productId).avg_cost_twd, 16000);
+  assert.equal(getProduct(db, productId).avg_cost_milli, 16000000);
 
   deletePurchase(db, original.id);
   assert.equal(getSaleById(db).cost_twd, 100000);
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 5, avg_cost_twd: 20000 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 5, avg_cost_milli: 20000000 },
   );
 });
 
@@ -212,7 +212,7 @@ test('edit cost-affecting fields recalculates avg correctly', () => {
       { date: '2026-12-02' },
     ),
   );
-  assert.equal(getProduct(db, productId).avg_cost_twd, 11000);
+  assert.equal(getProduct(db, productId).avg_cost_milli, 11000000);
 
   // Change second purchase from 10@12000 to 10@14000. New avg should be 12000.
   updatePurchase(db, p2.id, {
@@ -221,11 +221,11 @@ test('edit cost-affecting fields recalculates avg correctly', () => {
 
   const product = getProduct(db, productId);
   assert.equal(product.stock_qty, 20);
-  assert.equal(product.avg_cost_twd, 12000);
+  assert.equal(product.avg_cost_milli, 12000000);
 
   const { header, items } = getPurchase(db, p2.id);
   assert.equal(header.total_cost_twd, 140000);
-  assert.equal(items[0].landed_unit_cost_twd, 14000);
+  assert.equal(items[0].landed_unit_cost_milli, 14000000);
 });
 
 test('edit item note allowed even when stock low', () => {
@@ -249,8 +249,8 @@ test('edit item note allowed even when stock low', () => {
   assert.equal(items[0].note, '新備註');
   assert.equal(header.total_cost_twd, 100000);
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 0, avg_cost_twd: 10000 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 0, avg_cost_milli: 10000000 },
   );
 });
 
@@ -280,7 +280,7 @@ test('edit non-cost fields allowed even when stock low', () => {
   assert.equal(header.total_cost_twd, 100000);
   const product = getProduct(db, productId);
   assert.equal(product.stock_qty, 0);
-  assert.equal(product.avg_cost_twd, 10000);
+  assert.equal(product.avg_cost_milli, 10000000);
 
   // D10：有付款紀錄不能直接標記未付款，須刪除付款紀錄。
   assert.throws(() => updatePurchase(db, created.id, { paid: 0 }), /付款紀錄/);
@@ -303,13 +303,13 @@ test('deleting a multi-line purchase replays the remaining timeline', () => {
     ),
   );
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 1, avg_cost_twd: 10 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 1, avg_cost_milli: 10000 },
   );
 
-  // Purchase with 2 lines same product in order: L1=+1@20, L2=+1@11
-  // After L1: qty 2, avg roundHalfUp((10+20)/2)=15
-  // After L2: qty 3, avg roundHalfUp((30+11)/3)=14
+  // Purchase with 2 lines same product in order: L1=+1@20分, L2=+1@11分（毫分精確，M4）
+  // After L1: qty 2, avg (10000+20000)/2=15000 毫分
+  // After L2: qty 3, avg roundHalfUp((30000+11000)/3)=13667 毫分（舊整數分捨入為 14 分）
   const p2 = createPurchase(
     db,
     basePayload(
@@ -322,15 +322,15 @@ test('deleting a multi-line purchase replays the remaining timeline', () => {
     ),
   );
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 3, avg_cost_twd: 14 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 3, avg_cost_milli: 13667 }, // (30000+11000)÷3=13666.67→13667 毫分
   );
 
   // Deleting p2 replays the remaining dated purchase history.
   deletePurchase(db, p2.id);
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 1, avg_cost_twd: 10 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 1, avg_cost_milli: 10000 },
   );
 });
 
@@ -350,5 +350,5 @@ test('deleting a fractional quantity purchase rebuilds zero stock cleanly', () =
 
   const product = getProduct(db, productId);
   assert.equal(product.stock_qty, 0);
-  assert.equal(product.avg_cost_twd, 0);
+  assert.equal(product.avg_cost_milli, 0);
 });

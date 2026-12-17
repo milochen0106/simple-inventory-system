@@ -1,7 +1,7 @@
 // DOM 共用工具。模組頂層不引用 document（僅在函式內使用），
 // 以便 Node 測試可匯入純函式部分。
 
-import { fmtMoney, fmtTwdMoney } from '../../shared/domain.mjs';
+import { fmtMoney, fmtTwdMoney, fmtUnitCost } from '../../shared/domain.mjs';
 
 /** 建立元素：el('div', { class: 'box' }, el('span', 'text'))。 */
 export function el(tag, attrs = {}, ...children) {
@@ -60,6 +60,14 @@ export function twdMoney(cents) {
  */
 export function costTwd(cents) {
   return cents == null ? '—' : twdMoney(cents);
+}
+
+/**
+ * 單位成本格式化（M4）：毫分 → 'NT$50.6250'（小數 4 位）；
+ * null（唯讀角色遮蔽）顯示「—」。
+ */
+export function unitCost(milli) {
+  return milli == null ? '—' : `NT$${fmtUnitCost(milli)}`;
 }
 
 

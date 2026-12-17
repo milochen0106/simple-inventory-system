@@ -1,7 +1,7 @@
 // 商品庫存頁與商品詳情（spec §8.3）。
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
-import { el, twdMoney, alertDialog, confirmDialog, partyOptionLabel } from '../lib/dom.mjs';
+import { el, twdMoney, unitCost, alertDialog, confirmDialog, partyOptionLabel } from '../lib/dom.mjs';
 import { canWrite } from '../lib/role.mjs';
 import { parseAmountOrThrow } from '../../shared/domain.mjs';
 import { createSetComponentsEditor } from '../lib/set-components-editor.mjs';
@@ -56,7 +56,7 @@ export function buildProductRows(products, { sortBy = 'name', sortDir = 'asc' } 
       material: p.material ?? '',
       stock_qty: stock,
       stockText: stock.toString(),
-      avg_cost_twd: Number(p.avg_cost_twd ?? 0),
+      avg_cost_milli: Number(p.avg_cost_milli ?? 0),
       safety_stock: safety,
       isLow: isLow,
       isOutOfStock: isOutOfStock,
@@ -231,7 +231,7 @@ export async function renderProducts(element, params) {
         el('td', { class: 'mono', style: { fontSize: '13px' } }, row.spec || '—'),
         el('td', {}, row.material ? el('span', { class: 'badge badge-muted' }, row.material) : '—'),
         stockCell,
-        el('td', { class: 'numeric' }, isSet ? '—' : (row.avg_cost_twd == null ? '—' : twdMoney(row.avg_cost_twd))),
+        el('td', { class: 'numeric' }, isSet ? '—' : unitCost(row.avg_cost_milli)),
         el('td', { class: 'numeric' }, isSet ? '—' : row.safety_stock.toString()),
         el('td', {}, isSet
           ? el('span', {}, 'set 套件', row.component_summary
@@ -420,7 +420,7 @@ export async function renderProductDetail(element, params) {
             ]),
             ...(isSet ? [] : [detailItem('移動平均成本 (TWD)',
               el('span', { 'data-tooltip': '公式：(當前庫存 × 當前平均成本 + 新進貨數量 × 新進貨單成本) / 新庫存總量', class: 'mono' },
-                product.avg_cost_twd == null ? '—' : twdMoney(product.avg_cost_twd)
+                unitCost(product.avg_cost_milli)
               ),
             )]),
           )
@@ -444,12 +444,13 @@ export async function renderProductDetail(element, params) {
         })] : []),
 
         sectionWithTable('歷史進價',
-          ['日期', '供應商', '數量', '單價 (TWD)'],
+          ['日期', '供應商', '數量', '單價 (TWD)', '到岸單位成本 (TWD/個)'],
           [...(history.purchases ?? [])].reverse().map((p) => [
             p.date,
             p.supplier_name,
             { text: `${p.qty} (${p.price_unit})`, numeric: true },
             { text: p.unit_price_twd == null ? '—' : twdMoney(p.unit_price_twd), numeric: true },
+            { text: unitCost(p.unit_cost_milli), numeric: true },
           ]),
           '尚無進貨紀錄。'
         ),
@@ -470,7 +471,7 @@ export async function renderProductDetail(element, params) {
           [...(history.adjustments ?? [])].reverse().map((a) => [
             a.date, a.doc_no, a.reason,
             { text: a.qty_delta > 0 ? `+${a.qty_delta}` : String(a.qty_delta), numeric: true },
-            a.unit_cost_twd == null ? '依當時平均成本' : twdMoney(a.unit_cost_twd),
+            a.unit_cost_milli == null ? '依當時平均成本' : unitCost(a.unit_cost_milli),
             a.note || '—',
           ]),
           '尚無庫存調整紀錄。'

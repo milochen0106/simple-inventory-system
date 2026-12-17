@@ -37,7 +37,7 @@ function purchase(db, supplierId, productId, date, qty, cost) {
 
 function adjustment(db, productId, date, qtyDelta, unitCost, reason = 'count') {
   return createInventoryAdjustment(db, {
-    product_id: productId, date, qty_delta: qtyDelta, unit_cost_twd: unitCost, reason, note: '盤點調整',
+    product_id: productId, date, qty_delta: qtyDelta, unit_cost_milli: unitCost, reason, note: '盤點調整',
   });
 }
 
@@ -177,7 +177,7 @@ test('D5-T8: legal correction path — correction adjustment in an unlocked peri
   assert.throws(() => updateInventoryAdjustment(db, original.id, { qty_delta: 3 }),
     (err) => err.code === 'PERIOD_LOCKED');
   const correction = createInventoryAdjustment(db, {
-    product_id: productId, date: '2026-12-01', qty_delta: -2, unit_cost_twd: null,
+    product_id: productId, date: '2026-12-01', qty_delta: -2, unit_cost_milli: null,
     reason: 'correction', note: `更正 ${original.doc_no}（數量 5 改為 3）`,
   });
   assert.equal(getInventoryAdjustment(db, correction.id).reason, 'correction');
@@ -232,7 +232,7 @@ test('D5-HTTP: locked adjustment create returns HTTP 409 with period and stateme
     assert.equal(issueRes.status, 200);
 
     const res = await post('/api/inventory-adjustments', {
-      product_id: productId, date: '2026-12-02', qty_delta: 5, unit_cost_twd: 10000, reason: 'count',
+      product_id: productId, date: '2026-12-02', qty_delta: 5, unit_cost_milli: 10000, reason: 'count',
     });
     assert.equal(res.status, 409);
     const body = await res.json();

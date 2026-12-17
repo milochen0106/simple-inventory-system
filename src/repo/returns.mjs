@@ -4,7 +4,7 @@
 import { AppError } from '../errors.mjs';
 import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
-import { decimalPlaces, divHalfUp, lineAmount, mulDivHalfUp, mulHalfUp, qtyToMilli, taxOf } from '../../shared/domain.mjs';
+import { costCentsFromMilli, decimalPlaces, divHalfUp, lineAmount, mulDivHalfUp, qtyToMilli, taxOf, unitCostMilliFromTotal } from '../../shared/domain.mjs';
 import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
@@ -86,7 +86,7 @@ function originalProductTotals(db, cfg, originalDocId, productId) {
     rows,
     qtyMilli: rows.reduce((sum, r) => sum + qtyToMilli(Number(r.qty), '數量'), 0),
     amountTwd: rows.reduce((sum, r) => sum + Number(r.amount_twd ?? 0), 0),
-    costTwd: rows.reduce((sum, r) => sum + Number(r.cost_twd ?? r.landed_unit_cost_twd * Number(r.qty) ?? 0), 0),
+    costTwd: rows.reduce((sum, r) => sum + Number(r.cost_twd ?? costCentsFromMilli(Number(r.qty), Number(r.landed_unit_cost_milli ?? 0))), 0),
   };
 }
 
@@ -150,7 +150,7 @@ function normalizeItems(db, cfg, items, original) {
         const normalized = normalizeComponents(db, item.components, { setProductId: product.id });
         components = normalized.map((c) => {
           const comp = getProduct(db, c.component_product_id);
-          return { ...c, unit_cost_twd: Number(comp.avg_cost_twd ?? 0) };
+          return { ...c, unit_cost_milli: Number(comp.avg_cost_milli ?? 0) };
         });
       } else if (originalTotals) {
         components = originalSetComponents(db, originalTotals);
@@ -158,7 +158,7 @@ function normalizeItems(db, cfg, items, original) {
         components = product.components.map((c) => ({
           component_product_id: c.component_product_id,
           qty_per_set: c.qty_per_set,
-          unit_cost_twd: Number(c.component_avg_cost_twd ?? 0),
+          unit_cost_milli: Number(c.component_avg_cost_milli ?? 0),
         }));
       }
       if (components.length === 0) {
@@ -177,19 +177,19 @@ function normalizeItems(db, cfg, items, original) {
             { index: index + 1, component_product_id: c.component_product_id },
           );
         }
-        // totalMilli 為千分之一單位，成本 = totalMilli × unit_cost_twd ÷ 1000（精確 half-up）
-        c.cost_twd = mulDivHalfUp(totalTimes1000 / 1000, c.unit_cost_twd, 1000);
+        // totalMilli 為千分之一單位，成本彙總至分 = totalMilli × unit_cost_milli ÷ 10^6（精確 half-up）
+        c.cost_twd = mulDivHalfUp(totalTimes1000 / 1000, c.unit_cost_milli, 1000000);
       }
       costTwd = components.reduce((sum, c) => sum + c.cost_twd, 0);
-      unitCost = divHalfUp(costTwd, qty);
+      unitCost = unitCostMilliFromTotal(costTwd, qty); // 每組成本（毫分/組）
     } else {
       // 成本快照：銷貨退貨連結原單時用原銷貨成本（總成本÷總數量），
       // 其餘（無連結銷貨退貨、進貨退貨）用目前平均成本；進貨退貨重播時會再校正。
-      unitCost = Number(product.avg_cost_twd ?? 0);
+      unitCost = Number(product.avg_cost_milli ?? 0);
       if (cfg.paymentType === 'sale' && originalTotals && originalTotals.qtyMilli > 0) {
-        unitCost = divHalfUp(originalTotals.costTwd, originalTotals.qtyMilli / 1000);
+        unitCost = unitCostMilliFromTotal(originalTotals.costTwd, originalTotals.qtyMilli / 1000);
       }
-      costTwd = mulHalfUp(qty, unitCost);
+      costTwd = costCentsFromMilli(qty, unitCost);
     }
 
     return {
@@ -201,7 +201,7 @@ function normalizeItems(db, cfg, items, original) {
       price_unit: priceUnit,
       unit_price_twd: unitPrice,
       amount_twd: lineAmount(qty, unitPrice, priceUnit),
-      unit_cost_twd: unitCost,
+      unit_cost_milli: unitCost,
       cost_twd: costTwd,
       components,
       note: optionalText(item.note),
@@ -226,11 +226,14 @@ function originalSetComponents(db, originalTotals) {
     ).all(row.id);
     for (const c of comps) {
       const entry = byComponent.get(c.component_product_id) ?? {
-        component_product_id: c.component_product_id, totalMilli: 0, costTwd: 0,
+        component_product_id: c.component_product_id, totalMilli: 0, weightedMilli: 0n,
       };
-      entry.totalMilli += (qtyToMilli(Number(row.qty), '數量')
+      const lineMilli = (qtyToMilli(Number(row.qty), '數量')
         * qtyToMilli(Number(c.qty_per_set), '每組用量')) / 1000;
-      entry.costTwd += Number(c.cost_twd);
+      entry.totalMilli += lineMilli;
+      // 以原快照單位成本（毫分）數量加權聚合，不由已彙總捨入的成本分反推，
+      // 單一明細時退貨快照與原銷貨快照毫分完全一致（M4）。
+      entry.weightedMilli += BigInt(lineMilli) * BigInt(Number(c.unit_cost_milli ?? 0));
       byComponent.set(c.component_product_id, entry);
     }
   }
@@ -246,8 +249,10 @@ function originalSetComponents(db, originalTotals) {
     return {
       component_product_id: entry.component_product_id,
       qty_per_set: qtyPerSetMilli / 1000,
-      unit_cost_twd: entry.totalMilli > 0
-        ? divHalfUp(entry.costTwd, entry.totalMilli / 1000) : 0,
+      // BigInt 加權平均 half-up 至毫分（weightedMilli = Σ 用量千分位 × 毫分）。
+      unit_cost_milli: entry.totalMilli > 0
+        ? Number((entry.weightedMilli * 2n + BigInt(entry.totalMilli))
+          / (2n * BigInt(entry.totalMilli))) : 0,
     };
   });
 }
@@ -379,20 +384,20 @@ export function createReturn(db, payload = {}) {
     const insertItem = db.prepare(`
       insert into return_items
         (return_id, product_id, qty, price_unit, unit_price_twd,
-         amount_twd, unit_cost_twd, cost_twd, note)
+         amount_twd, unit_cost_milli, cost_twd, note)
       values (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertComponent = db.prepare(`
       insert into return_item_components
-        (return_item_id, component_product_id, qty_per_set, unit_cost_twd, cost_twd)
+        (return_item_id, component_product_id, qty_per_set, unit_cost_milli, cost_twd)
       values (?, ?, ?, ?, ?)
     `);
     for (const item of items) {
       const result = insertItem.run(id, item.product_id, item.qty, item.price_unit,
-        item.unit_price_twd, item.amount_twd, item.unit_cost_twd, item.cost_twd, item.note);
+        item.unit_price_twd, item.amount_twd, item.unit_cost_milli, item.cost_twd, item.note);
       const returnItemId = Number(result.lastInsertRowid);
       for (const c of item.components ?? []) {
-        insertComponent.run(returnItemId, c.component_product_id, c.qty_per_set, c.unit_cost_twd, c.cost_twd);
+        insertComponent.run(returnItemId, c.component_product_id, c.qty_per_set, c.unit_cost_milli, c.cost_twd);
       }
     }
 

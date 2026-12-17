@@ -169,12 +169,12 @@ test('D1 authentication acceptance (D1-T1 to D1-T9)', async (t) => {
       const products = await (await get('/api/products', readerCookie)).json();
       const product = products.data.find((p) => p.id === productId);
       assert.ok(product);
-      assert.equal(product.avg_cost_twd, null);
+      assert.equal(product.avg_cost_milli, null);
       assert.notEqual(product.stock_qty, null);
 
       const purchase = await (await get(`/api/purchases/${purchaseId}`, readerCookie)).json();
       assert.equal(purchase.data.items[0].unit_price_twd, null);
-      assert.equal(purchase.data.items[0].landed_unit_cost_twd, null);
+      assert.equal(purchase.data.items[0].landed_unit_cost_milli, null);
       assert.equal(purchase.data.header.total_cost_twd, null);
       assert.notEqual(purchase.data.header.doc_no, null);
 

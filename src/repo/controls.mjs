@@ -12,7 +12,7 @@
 import { AppError } from '../errors.mjs';
 import { tx, writeAudit } from '../db.mjs';
 import {
-  lineAmount, mulDivHalfUp, periodFor, qtyToMilli, taxOf,
+  fmtUnitCost, lineAmount, mulDivHalfUp, periodFor, qtyToMilli, taxOf,
 } from '../../shared/domain.mjs';
 import { todayTaipei, validDateStr } from './payment-terms.mjs';
 
@@ -145,12 +145,12 @@ function dateAnomalies(date, label, today) {
 function productRow(db, productId) {
   if (!Number.isInteger(Number(productId))) return null;
   return db.prepare(
-    'select id, name, product_type, avg_cost_twd, default_sale_price_twd from products where id = ?',
+    'select id, name, product_type, avg_cost_milli, default_sale_price_twd from products where id = ?',
   ).get(Number(productId)) ?? null;
 }
 
-/** set 組成本（分/組）：Σ 每組用量 × 零件平均成本，half-up。組成取明細指定或主檔。 */
-function setCostTwd(db, item, product) {
+/** set 組成本（毫分/組）：Σ 每組用量 × 零件平均成本（毫分），half-up 至毫分。組成取明細指定或主檔。 */
+function setCostMilli(db, item, product) {
   let components = Array.isArray(item.components) && item.components.length
     ? item.components.map((c) => ({
       component_product_id: Number(c.component_product_id ?? c.product_id),
@@ -162,11 +162,11 @@ function setCostTwd(db, item, product) {
       component_product_id: Number(c.component_product_id),
       qty_per_set: Number(c.qty_per_set),
     }));
-  let totalMilliCost = 0; // 千分之一分
+  let totalMilliCost = 0; // 每組用量千分位 × 毫分（除以 1000 得毫分/組）
   for (const c of components) {
     const comp = productRow(db, c.component_product_id);
     if (!comp || !Number.isFinite(c.qty_per_set)) continue;
-    totalMilliCost += qtyToMilli(c.qty_per_set, '每組用量') * Number(comp.avg_cost_twd ?? 0);
+    totalMilliCost += qtyToMilli(c.qty_per_set, '每組用量') * Number(comp.avg_cost_milli ?? 0);
   }
   return mulDivHalfUp(totalMilliCost, 1, 1000);
 }
@@ -211,18 +211,19 @@ function saleAnomalies(db, payload) {
         product_id: product.id,
       });
     }
-    const cost = product.product_type === 'set'
-      ? setCostTwd(db, item, product)
-      : Number(product.avg_cost_twd ?? 0);
-    if (cost > 0 && price < cost) {
+    const costMilli = product.product_type === 'set'
+      ? setCostMilli(db, item, product)
+      : Number(product.avg_cost_milli ?? 0);
+    // 單價（分）換毫分精確比較：低價品成本 30.4 分、售價 30 分也會觸發。
+    if (costMilli > 0 && price * 1000 < costMilli) {
       out.push({
         code: 'BELOW_COST',
         label: '低於成本',
-        message: `第 ${index + 1} 列商品「${product.name}」單價 ${price} 分低於${product.product_type === 'set' ? '組成本' : '平均成本'} ${cost} 分`,
+        message: `第 ${index + 1} 列商品「${product.name}」單價 NT$${(price / 100).toFixed(2)} 低於${product.product_type === 'set' ? '組成本' : '平均成本'} NT$${fmtUnitCost(costMilli)}`,
         index: index + 1,
         product_id: product.id,
         unit_price_twd: price,
-        cost_twd: cost,
+        cost_milli: costMilli,
       });
     }
   });

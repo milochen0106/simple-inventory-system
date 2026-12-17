@@ -56,9 +56,9 @@ function receiveLot(db, supplierId, productId, {
 
 /**
  * 兩筆進貨建立移動平均庫存：
- * A 2026-10-08 500 個 landed 612
- * B 2026-11-18 300 個 landed 655
- * => stock 800, avg roundHalfUp((500*612 + 300*655) / 800) = 628
+ * A 2026-10-08 500 個 landed 612 分
+ * B 2026-11-18 300 個 landed 655 分
+ * => stock 800, avg (500*612000 + 300*655000) / 800 = 628125 毫分（628.125 分，M4 精確保留）
  */
 function seedMovingAverageStock(db, supplierId, productId) {
   receiveLot(db, supplierId, productId, {
@@ -75,7 +75,7 @@ function seedMovingAverageStock(db, supplierId, productId) {
   });
   const p = getProduct(db, productId);
   assert.equal(p.stock_qty, 800);
-  assert.equal(p.avg_cost_twd, 628);
+  assert.equal(p.avg_cost_milli, 628125);
   return p;
 }
 
@@ -116,13 +116,13 @@ test('sale edits and deletion replay stock after later purchases', () => {
 
   updateSale(db, sale.id, { items: [line(productId, 3)] });
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 17, avg_cost_twd: 691 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 17, avg_cost_milli: 690882 }, // (7×435000+10×870000)÷17=690882.35→690882 毫分
   );
   deleteSale(db, sale.id);
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 20, avg_cost_twd: 653 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 20, avg_cost_milli: 652500 }, // (10×435+10×870)÷20=652.5 分=652500 毫分
   );
 });
 
@@ -144,7 +144,7 @@ test('editing sale qty/items restores stock then reapplies with current avg cost
   const created = createSale(db, salePayload(customerId, [line(productId, 120)]));
   const before = getSale(db, created.id);
   assert.equal(getProduct(db, productId).stock_qty, 680);
-  assert.equal(before.header.cost_twd, 75360); // roundHalfUp(120*628)
+  assert.equal(before.header.cost_twd, 75375); // 120 × 628.125 分
 
   updateSale(db, created.id, {
     items: [line(productId, 100, { unit_price_twd: 900 })],
@@ -162,17 +162,17 @@ test('editing sale qty/items restores stock then reapplies with current avg cost
   assert.equal(after.header.subtotal_twd, 90000); // 100*900
   assert.equal(after.header.tax_twd, 4500);
   assert.equal(after.header.total_twd, 94500);
-  assert.equal(after.header.cost_twd, 62800); // roundHalfUp(100*628), avg unchanged
+  assert.equal(after.header.cost_twd, 62813); // 100 × 628.125 分 half-up, avg unchanged
 
   assert.equal(after.items.length, 1);
   assert.equal(after.items[0].qty, 100);
   assert.equal(after.items[0].unit_price_twd, 900);
-  assert.equal(after.items[0].cost_twd, 62800);
+  assert.equal(after.items[0].cost_twd, 62813);
   assert.equal(count(db, 'sale_items'), 1);
 
   // 120 sold -> restored then 100 sold = net 100 sold from 800
   assert.equal(product.stock_qty, 700);
-  assert.equal(product.avg_cost_twd, 628);
+  assert.equal(product.avg_cost_milli, 628125);
 });
 
 test('delete sale restores stock; avg cost unchanged', () => {
@@ -189,7 +189,7 @@ test('delete sale restores stock; avg cost unchanged', () => {
 
   const product = getProduct(db, productId);
   assert.equal(product.stock_qty, 800);
-  assert.equal(product.avg_cost_twd, 628);
+  assert.equal(product.avg_cost_milli, 628125);
   assert.equal(count(db, 'sales'), 0);
   assert.equal(count(db, 'sale_items'), 0);
 
@@ -235,7 +235,7 @@ test('edit blocked when new qty exceeds available stock including restored qty; 
   assert.deepEqual(getSale(db, created.id), saleBefore);
   const productAfter = getProduct(db, productId);
   assert.equal(productAfter.stock_qty, productBefore.stock_qty);
-  assert.equal(productAfter.avg_cost_twd, productBefore.avg_cost_twd);
+  assert.equal(productAfter.avg_cost_milli, productBefore.avg_cost_milli);
   assert.equal(count(db, 'sale_items'), 1);
 });
 
@@ -243,10 +243,10 @@ test('editing an earlier purchase recomputes an existing sale cost', () => {
   const {
     db, supplierId, customerId, productId,
   } = setup();
-  seedMovingAverageStock(db, supplierId, productId); // avg 628
+  seedMovingAverageStock(db, supplierId, productId); // avg 628125 毫分
 
   const created = createSale(db, salePayload(customerId, [line(productId, 100)]));
-  assert.equal(getSale(db, created.id).header.cost_twd, 62800);
+  assert.equal(getSale(db, created.id).header.cost_twd, 62813);
 
   createPurchase(db, {
     supplier_id: supplierId,
@@ -260,13 +260,13 @@ test('editing an earlier purchase recomputes an existing sale cost', () => {
   updateSale(db, created.id, { items: [line(productId, 100)] });
 
   const after = getSale(db, created.id);
-  assert.equal(after.header.cost_twd, 62800);
-  assert.equal(after.items[0].cost_twd, 62800);
+  assert.equal(after.header.cost_twd, 62813);
+  assert.equal(after.items[0].cost_twd, 62813);
   updateSale(db, created.id, { date: '2026-12-05' });
-  assert.equal(getSale(db, created.id).header.cost_twd, 56900);
+  assert.equal(getSale(db, created.id).header.cost_twd, 56944); // avg 569444 毫分 × 100 ÷ 1000 = 56944.4 → 56944
   const product = getProduct(db, productId);
   assert.equal(product.stock_qty, 800);
-  assert.equal(product.avg_cost_twd, 569);
+  assert.equal(product.avg_cost_milli, 569444); // (800×628125+100×100000)÷900=569444.44→569444 毫分
 });
 
 test('a header-only edit leaves stock and cost snapshots untouched', () => {
@@ -311,7 +311,7 @@ test('a header-only edit leaves stock and cost snapshots untouched', () => {
   assert.deepEqual(final.items, before.items);
   const productAfter = getProduct(db, productId);
   assert.equal(productAfter.stock_qty, productBefore.stock_qty);
-  assert.equal(productAfter.avg_cost_twd, productBefore.avg_cost_twd);
+  assert.equal(productAfter.avg_cost_milli, productBefore.avg_cost_milli);
 });
 
 test('editing and deleting an unknown sale reports NOT_FOUND', () => {

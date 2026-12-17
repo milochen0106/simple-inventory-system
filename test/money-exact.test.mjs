@@ -360,7 +360,7 @@ test('issued supplier statement snapshot is not rewritten by later data changes'
   // 繞過 API 直接改明細，模擬資料異動；已開立快照不得被改寫。
   db.prepare(`
     insert into purchase_items
-      (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_twd)
+      (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_milli)
     values (?, ?, 1, 'pcs', 218, 218, 218)
   `).run(created.id, productId);
 

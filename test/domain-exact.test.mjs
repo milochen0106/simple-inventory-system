@@ -92,7 +92,7 @@ test('purchase TWD totals are exact; overseas forces tax to zero, local tax ente
   assert.equal(goodsDoc.header.tax_twd, 0);
   assert.equal(goodsDoc.header.total_twd, 218);
   assert.equal(goodsDoc.header.total_cost_twd, 218);
-  assert.equal(goodsDoc.items[0].landed_unit_cost_twd, 218);
+  assert.equal(goodsDoc.items[0].landed_unit_cost_milli, 218000);
 
   // 等值台幣 fixture：舊貨款 1000 分 × 4.35 = 4350；本土稅額
   // halfUp(4350 × 5%) = halfUp(217.5) = 218，稅入成本總成本 4350 + 218。
@@ -112,5 +112,5 @@ test('purchase TWD totals are exact; overseas forces tax to zero, local tax ente
   assert.equal(taxedDoc.header.tax_twd, 218);
   assert.equal(taxedDoc.header.total_twd, 4350 + 218);
   assert.equal(taxedDoc.header.total_cost_twd, 4350 + 218);
-  assert.equal(taxedDoc.items[0].landed_unit_cost_twd, 4350 + 218);
+  assert.equal(taxedDoc.items[0].landed_unit_cost_milli, (4350 + 218) * 1000); // 毫分
 });

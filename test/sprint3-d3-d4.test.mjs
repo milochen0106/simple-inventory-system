@@ -34,10 +34,10 @@ test('D3-T1/T2/T3: part purchase/sale in pcs match hand calculation (Sprint 7 mo
   const doc1 = getPurchase(db, p1.id);
   assert.equal(doc1.items[0].amount_twd, 17500);
   assert.equal(doc1.items[0].price_unit, 'pcs');
-  assert.equal(doc1.items[0].landed_unit_cost_twd, 40);
+  assert.equal(doc1.items[0].landed_unit_cost_milli, 40000); // 40 分
   let product = getProduct(db, productId);
   assert.equal(product.stock_qty, 500);
-  assert.equal(product.avg_cost_twd, 40);
+  assert.equal(product.avg_cost_milli, 40000);
 
   // T2：出貨 120 個 × 50 分/個，稅率 5%
   const s1 = createSale(db, {
@@ -61,7 +61,7 @@ test('D3-T1/T2/T3: part purchase/sale in pcs match hand calculation (Sprint 7 mo
   });
   product = getProduct(db, productId);
   assert.equal(product.stock_qty, 580);
-  assert.equal(product.avg_cost_twd, 37); // halfUp((380*40+200*30)/580)
+  assert.equal(product.avg_cost_milli, 36552); // (380×40000+200×30000)÷580=36551.72→36552 毫分（36.552 分，舊捨入 37 分）
   const s2 = createSale(db, {
     customer_id: customerId, date: '2026-12-04', tax_rate: 0.05,
     items: [{ product_id: productId, qty: 100, price_unit: 'pcs', unit_price_twd: 45 }],
@@ -69,7 +69,7 @@ test('D3-T1/T2/T3: part purchase/sale in pcs match hand calculation (Sprint 7 mo
   const sale2 = getSale(db, s2.id);
   assert.equal(sale2.items[0].amount_twd, 4500);
   assert.equal(sale2.items[0].price_unit, 'pcs');
-  assert.equal(sale2.header.cost_twd, 3700);
+  assert.equal(sale2.header.cost_twd, 3655); // 100 × 36552 毫分 ÷ 1000 = 3655.2 → 3655 分
   product = getProduct(db, productId);
   assert.equal(product.stock_qty, 480);
   db.close();
@@ -89,7 +89,7 @@ test('D3-T4: set without components cannot sell; type locked after transactions'
   );
   // 舊資料若已有空組成 set（直接寫入模擬），銷貨仍擋下
   const emptySetId = Number(db.prepare(`
-    insert into products (name, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    insert into products (name, product_type, price_unit, safety_stock, stock_qty, avg_cost_milli, is_active, sku, norm_key)
     values ('空套件', 'set', 'set', 0, 0, 0, 1, 'EMPTY-SET', '空套件')
   `).run().lastInsertRowid);
   assert.throws(
@@ -159,7 +159,7 @@ test('D4-T1: overseas purchase forces tax_rate and tax_in_cost to zero', () => {
   assert.equal(doc.header.tax_twd, 0);
   assert.equal(doc.header.total_twd, 35000);
   assert.equal(doc.header.total_cost_twd, 40000);
-  assert.equal(doc.items[0].landed_unit_cost_twd, 40);
+  assert.equal(doc.items[0].landed_unit_cost_milli, 40000);
   db.close();
 });
 
@@ -198,7 +198,7 @@ test('D4-T3: mode persists on read and local-to-overseas switch renormalizes', (
   assert.equal(doc.header.tax_in_cost, 0);
   assert.equal(doc.header.tax_twd, 0);
   assert.equal(doc.header.total_cost_twd, 100000);
-  assert.equal(getProduct(db, productId).avg_cost_twd, 1000);
+  assert.equal(getProduct(db, productId).avg_cost_milli, 1000000); // 1000 分
   db.close();
 });
 
@@ -355,7 +355,7 @@ test('M-T1: v6 migration converts amounts, aborts on set without units, resumes 
     fix.close();
 
     const db = openDb(file);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14);
     const purchase = db.prepare('select * from purchases where id = 1').get();
     assert.equal(purchase.import_mode, 'overseas');
     assert.equal(purchase.subtotal_twd, 43500); // halfUp(10000 × 4.35)
@@ -367,7 +367,7 @@ test('M-T1: v6 migration converts amounts, aborts on set without units, resumes 
     const item = db.prepare('select * from purchase_items where purchase_id = 1').get();
     assert.equal(item.unit_price_twd, 4350);
     assert.equal(item.amount_twd, 43500);
-    assert.equal(item.landed_unit_cost_twd, 4350);
+    assert.equal(item.landed_unit_cost_milli, 4350000); // 遷移前 4350 分 ×1000
     assert.equal(db.prepare('select product_type from products where id = 2').get().product_type, 'part'); // 舊 set 商品轉 part（Sprint 7）
     assert.equal(db.prepare("select count(*) c from settings where key = 'default_exchange_rate'").get().c, 0);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);

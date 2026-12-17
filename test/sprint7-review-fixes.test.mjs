@@ -116,7 +116,7 @@ test('RF-03: mergeProducts remaps set components, sale/return snapshots and cust
   const master = createProduct(db, { name: 'O-Ring', spec: '20*2.4', material: 'NBR', sku: 'OR-MASTER' });
   db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   const dupId = Number(db.prepare(`
-    insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_milli, is_active, sku, norm_key)
     values ('O-Ring', '20*2.4', 'NBR', 'part', 'pcs', 0, 0, 0, 1, 'OR-DUP', ?)
   `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR')).lastInsertRowid);
   createPurchase(db, {
@@ -157,14 +157,14 @@ test('RF-03: mergeProducts remaps set components, sale/return snapshots and cust
   assert.equal(setAfter.components[0].component_product_id, master);
   assert.equal(setAfter.components[0].qty_per_set, 3);
 
-  // 銷貨快照合併，重播成本以合併後平均成本（133 分）計：3 × 133 = 399
+  // 銷貨快照合併，重播成本以合併後平均成本計：(10×100+5×200)÷15=133.333 分=133333 毫分，3 個成本 399.999→400 分
   const saleAfter = getSale(db, sale.id);
   assert.equal(saleAfter.items[0].components.length, 1);
   assert.equal(saleAfter.items[0].components[0].component_product_id, master);
   assert.equal(saleAfter.items[0].components[0].qty_per_set, 3);
-  assert.equal(saleAfter.items[0].components[0].unit_cost_twd, 133);
-  assert.equal(saleAfter.items[0].components[0].cost_twd, 399);
-  assert.equal(saleAfter.header.cost_twd, 399);
+  assert.equal(saleAfter.items[0].components[0].unit_cost_milli, 133333);
+  assert.equal(saleAfter.items[0].components[0].cost_twd, 400);
+  assert.equal(saleAfter.header.cost_twd, 400);
 
   // 退貨快照合併，原成本總額保留（100 + 400 = 500）
   const retAfter = getReturn(db, ret.id);
@@ -199,7 +199,7 @@ test('RF-04: mergeProducts merges duplicate set with identical composition witho
   });
   db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   const dupId = Number(db.prepare(`
-    insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_milli, is_active, sku, norm_key)
     values ('重複套件', 'S1', 'M1', 'set', 'set', 0, 0, 0, 1, 'SET-DUP', ?)
   `).run(normalizeProductKey('重複套件', 'S1', 'M1')).lastInsertRowid);
   // 重複 set 組成與主檔完全相同（A×1、B×2）：合併保留主檔組成，不得翻倍為 A×2、B×4
@@ -229,16 +229,16 @@ test('RF-12: part merge after selling/returning 3 sets keeps return unit cost pe
   // v1.13.1 審查重大 1 重現案例。手算：
   // 主檔進 20@100 分、重複進 20@200 分；set 組成主檔×1＋重複×2；賣 3 組、退 3 組。
   // 退貨快照成本 = 3組×1×100 + 3組×2×200 = 1500 分，總個數 3組×3個/組 = 9 個，
-  // 合併後單位成本 = 1500÷9 = 166.67 → 167 分/個（舊公式漏除組數得 500 分）。
+  // 合併後單位成本 = 1500÷9 = 166.667 分 = 166667 毫分/個（舊公式漏除組數得 500 分）。
   // 重播：進貨後平均 (20×100+20×200)/40 = 150 分、庫存 40；銷貨 9 個平均不變、庫存 31；
-  // 退貨 9 個@167 回補 → 平均 (31×150+9×167)/40 = 153.825 → 154 分（約 150），庫存 40。
+  // 退貨 9 個@166667 毫分回補 → 平均 (31×150000+9×166667)/40 = 153750 毫分（153.75 分，約 150），庫存 40。
   const db = openDb();
   const supplierId = createParty(db, 'supplier', { name: '供應商' });
   const customerId = createParty(db, 'customer', { name: '客戶' });
   const master = createProduct(db, { name: 'O-Ring', spec: '20*2.4', material: 'NBR', sku: 'OR-MASTER' });
   db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   const dupId = Number(db.prepare(`
-    insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_milli, is_active, sku, norm_key)
     values ('O-Ring', '20*2.4', 'NBR', 'part', 'pcs', 0, 0, 0, 1, 'OR-DUP', ?)
   `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR')).lastInsertRowid);
   createPurchase(db, {
@@ -269,8 +269,8 @@ test('RF-12: part merge after selling/returning 3 sets keeps return unit cost pe
   assert.equal(report.total_qty_before, report.total_qty_after);
   const masterAfter = getProduct(db, master);
   assert.equal(masterAfter.stock_qty, 40);
-  assert.equal(masterAfter.avg_cost_twd, 154);
-  assert.ok(Math.abs(masterAfter.avg_cost_twd - 150) <= 5, '平均成本應約 150 分');
+  assert.equal(masterAfter.avg_cost_milli, 153750);
+  assert.ok(Math.abs(masterAfter.avg_cost_milli - 150000) <= 5000, '平均成本應約 150 分');
 
   // 零件合併時 set 內同零件相加保留：主檔×1＋重複×2 = 主檔×3
   const setAfter = getProduct(db, setId);
@@ -281,14 +281,14 @@ test('RF-12: part merge after selling/returning 3 sets keeps return unit cost pe
   const saleAfter = getSale(db, sale.id);
   assert.equal(saleAfter.items[0].components.length, 1);
   assert.equal(saleAfter.items[0].components[0].qty_per_set, 3);
-  assert.equal(saleAfter.items[0].components[0].unit_cost_twd, 150);
+  assert.equal(saleAfter.items[0].components[0].unit_cost_milli, 150000); // 150 分
   assert.equal(saleAfter.items[0].components[0].cost_twd, 1350);
 
   const retAfter = getReturn(db, ret.id);
   assert.equal(retAfter.items[0].components.length, 1);
   assert.equal(retAfter.items[0].components[0].component_product_id, master);
   assert.equal(retAfter.items[0].components[0].qty_per_set, 3);
-  assert.equal(retAfter.items[0].components[0].unit_cost_twd, 167);
+  assert.equal(retAfter.items[0].components[0].unit_cost_milli, 166667);
   assert.equal(retAfter.items[0].components[0].cost_twd, 1500);
   assert.equal(retAfter.header.cost_twd, 1500);
   db.close();
@@ -309,7 +309,7 @@ test('RF-13: set merge with inconsistent composition returns 409 and leaves no p
   db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   const insertDupSet = (sku, components) => {
     const id = Number(db.prepare(`
-      insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+      insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_milli, is_active, sku, norm_key)
       values ('重複套件', 'S1', 'M1', 'set', 'set', 0, 0, 0, 1, ?, ?)
     `).run(sku, normalizeProductKey('重複套件', 'S1', 'M1')).lastInsertRowid);
     for (const [componentId, qty] of components) {
@@ -389,7 +389,7 @@ test('RF-14: empty-composition set is rejected on create/update but legacy paths
 
   // 舊資料空 set：一般欄位可維護、補組成可儲存，但不可再存空組成
   const legacyId = Number(db.prepare(`
-    insert into products (name, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    insert into products (name, product_type, price_unit, safety_stock, stock_qty, avg_cost_milli, is_active, sku, norm_key)
     values ('舊空套件', 'set', 'set', 0, 0, 0, 1, 'LEGACY-SET', '舊空套件')
   `).run().lastInsertRowid);
   updateProduct(db, legacyId, { default_sale_price_twd: 1000, note: '維護中' });
@@ -545,8 +545,8 @@ test('RF-09: backdated purchase replays and updates set sale snapshot cost', () 
   });
   // 新平均成本 A = (10×10000 + 10×20000)/20 = 15000；2 組成本 = 2×(15000+10000) = 50000
   const doc = getSale(db, sale.id);
-  assert.equal(getProduct(db, a).avg_cost_twd, 15000);
-  assert.equal(doc.items[0].components.find((c) => c.component_product_id === a).unit_cost_twd, 15000);
+  assert.equal(getProduct(db, a).avg_cost_milli, 15000000); // 15000 分
+  assert.equal(doc.items[0].components.find((c) => c.component_product_id === a).unit_cost_milli, 15000000);
   assert.equal(doc.items[0].components.find((c) => c.component_product_id === a).cost_twd, 30000);
   assert.equal(doc.header.cost_twd, 50000);
   db.close();
