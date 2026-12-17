@@ -11,11 +11,12 @@ import { backupDb, getBackupSettings, pruneBackups, resetDb, resolveBackupDir, r
 import { normalizeTaxRate } from '../repo/tax-rate.mjs';
 import { isValidTaxId } from '../repo/tax-id.mjs';
 import { normalizeInvoiceNo } from '../repo/invoice.mjs';
-import { createReadStream, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { decimalPlaces } from '../../shared/domain.mjs';
+import { MAX_ATTACHMENT_BYTES } from '../attachment-store.mjs';
 import {
   assertAnomaliesConfirmed, assertSaleConfirmed, closePeriod, defaultCloseThrough,
   getPeriodClose, reopenPeriod,
@@ -379,6 +380,28 @@ function readTextBody(req, maxBytes = 5 * 1024 * 1024) {
         return;
       }
       resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', reject);
+  });
+}
+
+/** 讀取有限大小的原始 body（附件上傳）；超過上限回 413 並停止累積。 */
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let overflow = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) { overflow = true; chunks.length = 0; return; }
+      if (!overflow) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (overflow) {
+        reject(new AppError('附件單檔不可超過 10 MB。', 'PAYLOAD_TOO_LARGE'));
+        return;
+      }
+      resolve(Buffer.concat(chunks));
     });
     req.on('error', reject);
   });
@@ -1124,6 +1147,61 @@ export function createRoutes({ router, repo, db }) {
     sendJson(res, 200, { data: { ok: true } });
   }, { roles: ['admin'] });
 
+  // ---------- 單據附件（Sprint 11 F5） ----------
+  // admin/operator 可上傳與下載；刪除限 admin；reader 完全看不到（403 且寫稽核，
+  // 單據詳情/列表 payload 亦不含附件資訊）。上傳為原始 body＋X-Filename 標頭。
+  for (const [segment, docType] of [['purchases', 'purchase'], ['sales', 'sale'], ['returns', 'return']]) {
+    router.add('GET', `/api/${segment}/:id/attachments`, async (req, res, params) => {
+      sendJson(res, 200, { data: r.listAttachments(db, docType, Number(params.id)) });
+    }, { roles: ['admin', 'operator'] });
+
+    router.add('POST', `/api/${segment}/:id/attachments`, async (req, res, params) => {
+      const data = await readRawBody(req, MAX_ATTACHMENT_BYTES);
+      let filename = '';
+      try { filename = decodeURIComponent(req.headers['x-filename'] ?? ''); } catch { filename = ''; }
+      const created = r.createAttachment(db, {
+        docType,
+        docId: Number(params.id),
+        filename,
+        contentType: req.headers['content-type'] ?? '',
+        data,
+        user: req.user,
+      });
+      sendJson(res, 201, { data: created });
+    }, { roles: ['admin', 'operator'] });
+  }
+
+  router.add('GET', '/api/attachments/:id/download', async (req, res, params) => {
+    const { row, data } = r.downloadAttachment(db, Number(params.id));
+    res.writeHead(200, {
+      'Content-Type': row.mime,
+      'Content-Length': data.length,
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(row.original_name)}`,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(data);
+  }, { roles: ['admin', 'operator'] });
+
+  router.add('DELETE', '/api/attachments/:id', async (req, res, params) => {
+    sendJson(res, 200, { data: r.deleteAttachment(db, Number(params.id)) });
+  }, { roles: ['admin'] });
+
+  // ---------- 出貨單/進貨單列印（Sprint 11 F5） ----------
+  // 列印資料以白名單組裝、不含成本；進貨單含進價，限 admin/operator（reader 403），
+  // 出貨單金額 reader 本可見，全角色可列印。expand=1 展開 set 組成（不含零件成本）。
+  router.add('GET', '/api/sales/:id/print', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    sendJson(res, 200, {
+      data: r.salePrintDocument(db, Number(params.id), {
+        expandComponents: q.expand === '1' || q.expand === 'true',
+      }),
+    });
+  });
+
+  router.add('GET', '/api/purchases/:id/print', async (req, res, params) => {
+    sendJson(res, 200, { data: r.purchasePrintDocument(db, Number(params.id)) });
+  }, { roles: ['admin', 'operator'] });
+
   // ---------- 發票彙總匯出（Sprint 6） ----------
   router.add('GET', '/api/reports/invoice-summary', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
@@ -1398,18 +1476,26 @@ export function createRoutes({ router, repo, db }) {
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/restore', async (req, res) => {
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 100 * 1024 * 1024) throw new AppError('備份檔不可超過 100 MB。', 'BAD_REQUEST');
-      chunks.push(chunk);
-    }
-    if (!size) throw new AppError('請選擇 SQLite 備份檔。', 'BAD_REQUEST');
+    // Sprint 11：備份包含附件，改串流寫入暫存檔（不佔記憶體），上限 1 GiB；
+    // 接受 zip 備份包與舊版純 .db（restoreDb 依檔頭判斷並驗證）。
+    const MAX_RESTORE_BYTES = 1024 * 1024 * 1024;
     const dir = mkdtempSync(join(tmpdir(), 'inventory-restore-'));
-    const file = join(dir, 'upload.db');
+    const file = join(dir, 'upload.bin');
     try {
-      writeFileSync(file, Buffer.concat(chunks));
+      let size = 0;
+      const out = createWriteStream(file);
+      try {
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > MAX_RESTORE_BYTES) {
+            throw new AppError('備份檔不可超過 1 GiB。', 'PAYLOAD_TOO_LARGE');
+          }
+          if (!out.write(chunk)) await new Promise((resolve) => out.once('drain', resolve));
+        }
+      } finally {
+        await new Promise((resolve) => out.end(resolve));
+      }
+      if (!size) throw new AppError('請選擇備份檔（zip 備份包或舊版 .db）。', 'BAD_REQUEST');
       const result = restoreDb(db, file, getBackupSettings(db).backup_dir);
       sendJson(res, 200, { data: result });
     } finally {
@@ -1425,7 +1511,7 @@ export function createRoutes({ router, repo, db }) {
     pruneBackups(dir, 7);
     const latest = filePath.split(/[\\/]/).pop();
     res.writeHead(200, {
-      'Content-Type': 'application/octet-stream',
+      'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename="${encodeURIComponent(latest)}"`,
     });
     createReadStream(filePath).pipe(res);

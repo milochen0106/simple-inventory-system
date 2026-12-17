@@ -9,6 +9,8 @@ import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
 import { createSetComponentsEditor } from '../lib/set-components-editor.mjs';
 import { paymentBadge, paymentSection, taxRateSelect } from './_payments.js';
+import { attachmentSection } from '../lib/attachments.mjs';
+import { openDocPrint } from '../lib/doc-print.mjs';
 
 /** 建立銷貨列表 API 查詢字串（純函式）。 */
 export function buildSaleListQuery({
@@ -799,7 +801,12 @@ export async function renderSaleForm(element, params) {
         el('span', { class: 'badge badge-sale' }, '銷貨'),
         el('span', { id: 'sale-doc-no', style: { fontSize: '13px', color: 'var(--muted)', marginLeft: '10px' } }, isNew ? '單號：自動生成' : '單號：—'),
       ),
-      el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/sales'; } }, '← 返回列表'),
+      el('div', { style: { display: 'flex', gap: '8px' } },
+        ...(!isNew ? [el('button', {
+          type: 'button', class: 'btn btn-ghost',
+          onclick: () => openDocPrint('sale', params.id),
+        }, '列印出貨單')] : []),
+        el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/sales'; } }, '← 返回列表')),
     ),
 
     el('div', { class: 'form-section' },
@@ -846,7 +853,10 @@ export async function renderSaleForm(element, params) {
     ),
   );
 
-  element.replaceChildren(formEl, ...(!isNew ? [paymentSection({ docType: 'sale', docId: params.id, kind: 'sale' })] : []));
+  element.replaceChildren(formEl, ...(!isNew ? [
+    paymentSection({ docType: 'sale', docId: params.id, kind: 'sale' }),
+    attachmentSection({ docType: 'sale', docId: params.id }),
+  ].filter(Boolean) : []));
 
   if (itemsRows.length === 0) addItemRow();
 

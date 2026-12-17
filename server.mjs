@@ -27,6 +27,8 @@ import * as paymentsRepo from './src/repo/payments.mjs';
 import * as returnsRepo from './src/repo/returns.mjs';
 import * as reportsRepo from './src/repo/reports.mjs';
 import * as customerPricesRepo from './src/repo/customer-prices.mjs';
+import * as attachmentsRepo from './src/repo/attachments.mjs';
+import * as printRepo from './src/repo/print.mjs';
 import { startAutoBackupScheduler } from './src/backup.mjs';
 import { detectSeedData } from './src/seed.mjs';
 
@@ -70,6 +72,8 @@ function createRepo(db) {
     ...returnsRepo,
     ...reportsRepo,
     ...customerPricesRepo,
+    ...attachmentsRepo,
+    ...printRepo,
   };
 }
 

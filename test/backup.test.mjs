@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, unlinkSync, rmSync, writeFileSync, utimesSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, rmSync, writeFileSync, utimesSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDb } from '../src/db.mjs';
 import { backupDb, pruneBackups, resetDb, restoreDb } from '../src/backup.mjs';
+import { readBackupBundle } from '../src/backup-bundle.mjs';
 
 const TMPDIR = join(import.meta.dirname, '..', 'tmp-backup-test');
 
-test('backupDb writes a usable sqlite file', () => {
+test('backupDb writes a zip bundle with a usable sqlite snapshot', () => {
   const tmpdir = TMPDIR;
   mkdirSync(tmpdir, { recursive: true });
 
@@ -17,9 +18,14 @@ test('backupDb writes a usable sqlite file', () => {
 
   const file = backupDb(db, tmpdir);
   assert.ok(existsSync(file), `備份檔應存在：${file}`);
-  assert.match(file, /進銷存-\d{8}-\d{6}-\d{3}\.db$/, '備份檔名應含精確時間戳');
+  assert.match(file, /進銷存-\d{8}-\d{6}-\d{3}\.zip$/, '備份檔名應含精確時間戳（Sprint 11 zip 包）');
 
-  const copy = openDb(file);
+  const bundle = readBackupBundle(readFileSync(file));
+  assert.equal(bundle.manifest.format, 'milo-erp-backup');
+  assert.deepEqual(bundle.manifest.attachments, []);
+  const extracted = join(tmpdir, 'extracted.db');
+  writeFileSync(extracted, bundle.dbData);
+  const copy = openDb(extracted);
   const count = copy.prepare('select count(*) c from test_table').get().c;
   assert.equal(count, 1);
   copy.close();
@@ -35,7 +41,7 @@ test('backup filename uses a sortable timestamp', () => {
 
   const db = openDb(':memory:');
   const file = backupDb(db, tmpdir);
-  assert.match(file, /進銷存-\d{8}-\d{6}-\d{3}\.db$/);
+  assert.match(file, /進銷存-\d{8}-\d{6}-\d{3}\.zip$/);
   db.close();
 
   unlinkSync(file);
@@ -87,7 +93,7 @@ test('restore migrates a legacy backup copy without modifying the uploaded sourc
   const file = backupDb(source, sourceDir);
   const target = openDb();
   const result = restoreDb(target, file, targetDir);
-  assert.equal(Number(target.prepare('PRAGMA user_version').get().user_version), 12);
+  assert.equal(Number(target.prepare('PRAGMA user_version').get().user_version), 13);
   assert.equal(Number(source.prepare('PRAGMA user_version').get().user_version), 3);
   assert.deepEqual(target.prepare('select name from products').all().map((r) => r.name), ['舊版備份商品']);
   // 還原時在副本上跑遷移：舊商品回填 SKU，來源檔不受影響
@@ -118,7 +124,8 @@ test('pruneBackups keeps only the newest N files', () => {
   mkdirSync(tmpdir, { recursive: true });
 
   for (let i = 0; i < 10; i++) {
-    const name = `進銷存-2026120${i}-1200.db`;
+    // Sprint 11：新 zip 與舊 .db 一併計入保留份數。
+    const name = `進銷存-2026120${i}-1200.${i % 2 ? 'zip' : 'db'}`;
     const path = join(tmpdir, name);
     writeFileSync(path, '');
     const time = (Date.now() / 1000) + i;
@@ -127,16 +134,16 @@ test('pruneBackups keeps only the newest N files', () => {
 
   pruneBackups(tmpdir, 3);
 
-  const remaining = readdirSync(tmpdir).filter((f) => f.endsWith('.db'));
+  const remaining = readdirSync(tmpdir).filter((f) => f.endsWith('.db') || f.endsWith('.zip'));
   assert.equal(remaining.length, 3, `應保留 3 個備份，實際：${remaining.length}`);
 
   const remainingWithTime = remaining.map((f) => ({
     name: f,
     mtime: statSync(join(tmpdir, f)).mtimeMs,
   })).sort((a, b) => b.mtime - a.mtime);
-  assert.equal(remainingWithTime[0].name, '進銷存-20261209-1200.db');
+  assert.equal(remainingWithTime[0].name, '進銷存-20261209-1200.zip');
   assert.equal(remainingWithTime[1].name, '進銷存-20261208-1200.db');
-  assert.equal(remainingWithTime[2].name, '進銷存-20261207-1200.db');
+  assert.equal(remainingWithTime[2].name, '進銷存-20261207-1200.zip');
 
   for (const f of remaining) unlinkSync(join(tmpdir, f));
   rmSync(tmpdir, { recursive: true, force: true });

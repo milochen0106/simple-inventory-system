@@ -86,7 +86,7 @@ export async function render(element, params) {
   const auditControls = el('div', { class: 'toolbar' }, auditAction, auditSearch, el('button', { class: 'btn btn-ghost', onclick: () => loadAudit() }, '套用篩選'));
   let pendingCsv = null;
   const csvPreviewWrap = el('div', { class: 'table-wrap', style: { marginTop: '12px' } });
-  const restoreFile = el('input', { type: 'file', accept: '.db,.sqlite,application/octet-stream', 'aria-label': '選擇 SQLite 備份檔' });
+  const restoreFile = el('input', { type: 'file', accept: '.zip,.db,.sqlite,application/zip,application/octet-stream', 'aria-label': '選擇備份檔（zip 備份包或舊版 .db）' });
   const csvConfirmBtn = el('button', { id: 'csv-confirm-import', class: 'btn btn-primary', hidden: true, onclick: async () => {
     if (!pendingCsv) return;
     try {
@@ -273,7 +273,7 @@ export async function render(element, params) {
     ...(me?.role === 'admin' ? [el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料庫備份'),
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
-        '每日自動備份（伺服器啟動與運行中檢查），保留份數與目錄可於下方設定；建議次要目錄指向外接硬碟或雲端同步資料夾達成異地保存。手動備份保留最近 7 份。'
+        '每日自動備份（伺服器啟動與運行中檢查），保留份數與目錄可於下方設定；建議次要目錄指向外接硬碟或雲端同步資料夾達成異地保存。手動備份保留最近 7 份。備份為 zip 包，包含資料庫與全部單據附件（附 SHA256 清單，還原時逐檔驗證）；還原亦接受舊版純 .db 備份，但舊備份不含附件，還原後目前附件將被清除。'
       ),
       secondaryWarn,
       el('div', { class: 'form-grid', style: { padding: '0', border: 'none', boxShadow: 'none', background: 'transparent', marginBottom: '16px' } },
@@ -328,7 +328,7 @@ export async function render(element, params) {
               // E3：伺服器即時產生備份，檔名含時間；以 Content-Disposition 為準。
               const disposition = res.headers.get('content-disposition') || '';
               const match = /filename="([^"]+)"/.exec(disposition);
-              a.download = match ? decodeURIComponent(match[1]) : '進銷存備份.db';
+              a.download = match ? decodeURIComponent(match[1]) : '進銷存備份.zip';
               document.body.appendChild(a);
               a.click();
               document.body.removeChild(a);
@@ -377,10 +377,10 @@ export async function render(element, params) {
         restoreFile,
         el('button', { class: 'btn btn-ghost', disabled: me?.role !== 'admin', onclick: async () => {
           const file = restoreFile.files?.[0];
-          if (!file) return await alertDialog({ title: '尚未選擇檔案', message: '請先選擇 SQLite 備份檔。', tone: 'error' });
+          if (!file) return await alertDialog({ title: '尚未選擇檔案', message: '請先選擇備份檔（zip 備份包或舊版 .db）。', tone: 'error' });
           const ok = await confirmDialog({
             title: '確認還原備份',
-            message: `還原 ${file.name} 會以備份內容取代目前資料。系統會先備份目前資料，確定要繼續嗎？`,
+            message: `還原 ${file.name} 會以備份內容取代目前資料與附件。系統會先備份目前資料（含附件）；若選擇舊版 .db 備份，目前附件將被清除。確定要繼續嗎？`,
             confirmText: '確認還原',
             danger: true,
           });
@@ -389,7 +389,10 @@ export async function render(element, params) {
             const response = await fetch('/api/settings/restore', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || '還原失敗');
-            await alertDialog({ title: '還原完成', message: `還原完成。原資料備份：${result.data.backupPath}` });
+            await alertDialog({ title: '還原完成', message: result.data.legacy
+              ? `已還原舊版 .db 備份，原有 ${result.data.attachments_cleared ?? 0} 份附件已清除。原資料備份：${result.data.backupPath}`
+              : `還原完成，含 ${result.data.attachments_restored ?? 0} 份附件（SHA256 已驗證）。原資料備份：${result.data.backupPath}`
+                + (result.data.pre_restore_backup_warning ? `\n警示：${result.data.pre_restore_backup_warning}` : '') });
             location.hash = '#/dashboard';
             location.reload();
           } catch (err) { await alertDialog({ title: '還原失敗', message: err.message || '還原失敗', tone: 'error' }); }

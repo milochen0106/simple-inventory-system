@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { readBackupBundle } from '../src/backup-bundle.mjs';
 import { openDb } from '../src/db.mjs';
 import { createProduct } from '../src/repo/products.mjs';
 import { createParty, findPartyDuplicates } from '../src/repo/parties.mjs';
@@ -351,8 +352,10 @@ test('E1/E3/E4 HTTP: audit admin-only, reader CSV masking, formula guard, instan
     assert.equal(download.status, 200);
     const disposition = download.headers.get('content-disposition') || '';
     assert.match(decodeURIComponent(disposition), /進銷存-\d{8}-\d{6}/);
+    // Sprint 11：下載備份為 zip 包（DB+附件），解出 inventory.db 驗證即時性。
+    const bundle = readBackupBundle(Buffer.from(await download.arrayBuffer()));
     const backupFile = join(tmpDir, 'downloaded.db');
-    writeFileSync(backupFile, Buffer.from(await download.arrayBuffer()));
+    writeFileSync(backupFile, bundle.dbData);
     const restored = new DatabaseSync(backupFile, { readOnly: true });
     const saleCount = Number(restored.prepare('select count(*) as c from sales').get().c);
     restored.close();
