@@ -12,6 +12,7 @@ import { nowIso, tx, writeAudit } from '../db.mjs';
 import { apportion, periodFor } from '../../shared/domain.mjs';
 import { getParty } from './parties.mjs';
 import { addPayment, syncDocPayment } from './payments.mjs';
+import { partyEntries } from './ledger-entries.mjs';
 
 const DOC_TYPES = new Set(['customer', 'supplier']);
 const DOC_STATUSES = new Set(['draft', 'issued', 'paid', 'void']);
@@ -316,10 +317,18 @@ export function previewStatement(db, { type, party_id, start, end }) {
   totals.returns_gross = returnRows.reduce((sum, r) => sum + Number(r.total_twd), 0);
   totals.pending_returns = returnRows.reduce((sum, r) => sum + Number(r.pending_amount_twd), 0);
 
+  // L3：逐筆流水（期初＋單據－退貨－收付款＋退款＝期末），列印同步顯示。
+  const flow = partyEntries(db, type, party_id, { start: startDate, end: endDate });
+  totals.opening_balance = flow.opening_balance;
+  totals.closing_balance = flow.closing_balance;
+  totals.payments_total = flow.totals.payments_total;
+  totals.refunds_total = flow.totals.refunds_total;
+
   return {
     header: { party, period_start: startDate, period_end: endDate },
     rows,
     returns: returnRows,
+    entries: flow.entries,
     totals,
     overlaps,
   };
@@ -407,6 +416,7 @@ export function setStatementStatus(db, id, status) {
       });
       updates.snapshot_json = JSON.stringify({
         header: snapshot.header, rows: snapshot.rows, totals: snapshot.totals,
+        returns: snapshot.returns, entries: snapshot.entries,
       });
     }
     if (status === 'paid') updates.paid_at = now;
@@ -486,7 +496,7 @@ export function getStatement(db, id) {
       },
     };
   }
-  const { header, rows, totals } = previewStatement(db, {
+  const { header, rows, totals, returns, entries } = previewStatement(db, {
     type: stmt.type,
     party_id: stmt.party_id,
     start: stmt.period_start,
@@ -495,6 +505,8 @@ export function getStatement(db, id) {
   return {
     header: { ...header, doc_no: stmt.doc_no, label: stmt.label, type: stmt.type, status: stmt.status },
     rows,
+    returns,
+    entries,
     totals,
   };
 }
@@ -509,4 +521,25 @@ export function deleteStatement(db, id) {
     writeAudit(db, { action: 'delete', table: 'statements', recordId: id, before, after: null });
     db.prepare('delete from statements where id = ?').run(id);
   });
+}
+
+/**
+ * E6：找出涵蓋指定日期的草稿對帳單（同類型＋同對象）。
+ * 草稿數字即時變動、未定版；期間內新增/修改/刪除單據時提示使用者。
+ */
+export function findDraftStatements(db, type, partyId, date) {
+  return db.prepare(`
+    select id, doc_no, label, period_start, period_end
+      from statements
+     where type = ? and party_id = ? and status = 'draft'
+       and period_start <= ? and period_end >= ?
+     order by period_start, id
+  `).all(type, partyId, date, date);
+}
+
+/** E6：草稿提示文字（無草稿回空陣列）。 */
+export function draftStatementWarnings(db, type, partyId, date) {
+  return findDraftStatements(db, type, partyId, date).map((stmt) =>
+    `此日期落在草稿對帳單 ${stmt.doc_no}（${stmt.period_start}～${stmt.period_end}）期間內，`
+    + '草稿未定版，數字可能變動；若已印出草稿給對方核對，請重新產生。');
 }

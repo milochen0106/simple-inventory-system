@@ -1,6 +1,7 @@
 // 前端主程式：路由、視圖切換、全域錯誤處理。
 import { api } from './lib/api.mjs';
 import { el, parseHash, money, mount } from './lib/dom.mjs';
+import { setCurrentRole } from './lib/role.mjs';
 
 const VIEWS = {
   dashboard: () => import('./views/dashboard.js'),
@@ -87,7 +88,7 @@ function buildNav(user) {
         }, '登出'),
       ),
       el('div', { class: 'nav-footer-row' },
-        el('span', { class: 'nav-footer-ver' }, 'v1.13.2 離線版'),
+        el('span', { class: 'nav-footer-ver' }, 'v1.14.0 離線版'),
         el('button', { class: 'theme-toggle', type: 'button', 'aria-label': '切換深色模式', onclick: () => {
           const dark = document.documentElement.dataset.theme !== 'dark';
           document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -164,6 +165,7 @@ async function renderApp() {
     return;
   }
 
+  setCurrentRole(status.user?.role ?? null);
   const navEl = buildNav(status.user);
   const mainEl = buildMain();
 

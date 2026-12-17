@@ -146,14 +146,14 @@ test('validateSaleForm passes when stock is sufficient', () => {
 test('buildPartySummary renders unpaid in red flag when over zero', () => {
   const s = buildPartySummary({ total_cents: 500000, unpaid_cents: 120000 });
   assert.equal(s.isOverdue, true);
-  assert.equal(s.unpaidText, 'NT$1,200');
+  assert.equal(s.unpaidText, 'NT$1,200.00');
 });
 
 test('buildPartySummary handles zero documents', () => {
   const s = buildPartySummary({ total_cents: 0, unpaid_cents: 0 });
   assert.equal(s.isOverdue, false);
-  assert.equal(s.totalText, 'NT$0');
-  assert.equal(s.unpaidText, 'NT$0');
+  assert.equal(s.totalText, 'NT$0.00');
+  assert.equal(s.unpaidText, 'NT$0.00');
 });
 
 test('statementUrl builds the preview query from the 26-25 period', () => {
@@ -334,11 +334,11 @@ test('buildStatementSummaryCards returns reconciliation cards with doc count and
   assert.equal(cards.length, 6);
   assert.deepEqual(cards.map((c) => c.label), ['單據數', '未稅金額', '稅額', '含稅金額', '已收款', '應收餘額']);
   assert.equal(cards[0].value, '2');
-  assert.equal(cards[1].value, 'NT$350');
-  assert.equal(cards[2].value, 'NT$18');
-  assert.equal(cards[3].value, 'NT$368');
-  assert.equal(cards[4].value, 'NT$105');
-  assert.equal(cards[5].value, 'NT$263');
+  assert.equal(cards[1].value, 'NT$350.00');
+  assert.equal(cards[2].value, 'NT$17.50');
+  assert.equal(cards[3].value, 'NT$367.50');
+  assert.equal(cards[4].value, 'NT$105.00');
+  assert.equal(cards[5].value, 'NT$262.50');
   assert.equal(cards[5].tone, 'danger');
 });
 

@@ -1,6 +1,7 @@
 // 銷貨紀錄頁與銷貨單表單（spec §8.5）。
 import { api } from '../lib/api.mjs';
-import { el, money, twdMoney, lineItemCell, confirmDialog } from '../lib/dom.mjs';
+import { el, money, twdMoney, lineItemCell, confirmDialog, alertDialog, partyOptionLabel } from '../lib/dom.mjs';
+import { canWrite } from '../lib/role.mjs';
 import {
   lineAmount, taxOf, netFromGross, parseAmountOrThrow, qtyToMilli,
 } from '../../shared/domain.mjs';
@@ -244,7 +245,7 @@ export async function renderSales(element, params) {
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '排序'), sortSelect),
     clearBtn,
     el('div', { class: 'toolbar-spacer' }),
-    el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/sales/new'; } }, '+ 新增銷貨'),
+    ...(canWrite() ? [el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/sales/new'; } }, '+ 新增銷貨')] : []),
   );
 
   const tableWrap = el('div', { id: 'sales-table-wrap' });
@@ -256,7 +257,7 @@ export async function renderSales(element, params) {
     try {
       const customers = await api.get('/api/customers?includeInactive=true');
       for (const c of customers) {
-        customerSelect.appendChild(el('option', { value: String(c.id) }, c.name));
+        customerSelect.appendChild(el('option', { value: String(c.id) }, partyOptionLabel(c)));
       }
     } catch {
       // 篩選器失敗不阻擋主列表
@@ -407,7 +408,7 @@ export async function renderSaleForm(element, params) {
   const today = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
 
   const customerSelect = el('select', { style: { width: '100%' } },
-    ...customers.map((c) => el('option', { value: c.id }, c.name))
+    ...customers.map((c) => el('option', { value: c.id }, partyOptionLabel(c)))
   );
   const dateInput = el('input', { type: 'date', value: isNew ? today : '', style: { width: '160px' } });
   const taxRateInput = taxRateSelect(isNew ? (settings.default_tax_rate || '0.05') : '0.05');
@@ -756,10 +757,12 @@ export async function renderSaleForm(element, params) {
       submitting = true;
       submitBtn.disabled = true;
       try {
-        if (isNew) {
-          await api.post('/api/sales', formData, { 'Idempotency-Key': idempotencyKey });
-        } else {
-          await api.put(`/api/sales/${params.id}`, formData);
+        const saved = isNew
+          ? await api.post('/api/sales', formData, { 'Idempotency-Key': idempotencyKey })
+          : await api.put(`/api/sales/${params.id}`, formData);
+        // E6：期間內有草稿對帳單時提示未定版。
+        if (saved?.warnings?.length) {
+          await alertDialog({ title: '草稿對帳單提示', message: saved.warnings.join('\n') });
         }
         location.hash = '#/sales';
       } catch (err) {
@@ -800,7 +803,7 @@ export async function renderSaleForm(element, params) {
     el('div', { class: 'form-section' },
       el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', gap: '12px', flexWrap: 'wrap' } },
         el('h3', { class: 'form-section-title', style: { margin: 0, padding: 0, border: 'none' } }, '銷貨明細'),
-        el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項'),
+        ...(canWrite() ? [el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項')] : []),
       ),
       el('div', { class: 'line-item-header' },
         el('span', {}, '商品'),
@@ -818,7 +821,7 @@ export async function renderSaleForm(element, params) {
     el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px' } },
       deleteBtn,
       el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { location.hash = '#/sales'; } }, '取消'),
-      submitBtn,
+      ...(canWrite() ? [submitBtn] : []),
     ),
   );
 

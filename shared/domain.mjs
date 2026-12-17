@@ -379,12 +379,12 @@ export function fmtMoney(cents) {
   });
 }
 
-/** 新臺幣金額顯示：分 → '1200'（zh-TW 千分位、無小數位）。 */
+/** 新臺幣金額顯示：分 → '1,200.00'（zh-TW 千分位、固定兩位小數，U1/L2）。 */
 export function fmtTwdMoney(cents) {
   if (!Number.isFinite(cents)) throw new AppError('「金額」不是有效數字');
   return (cents / 100).toLocaleString('zh-TW', {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   });
 }
 

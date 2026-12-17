@@ -1,7 +1,8 @@
 // 商品庫存頁與商品詳情（spec §8.3）。
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
-import { el, twdMoney, alertDialog, confirmDialog } from '../lib/dom.mjs';
+import { el, twdMoney, alertDialog, confirmDialog, partyOptionLabel } from '../lib/dom.mjs';
+import { canWrite } from '../lib/role.mjs';
 import { parseAmountOrThrow } from '../../shared/domain.mjs';
 import { createSetComponentsEditor } from '../lib/set-components-editor.mjs';
 import { createPager } from '../lib/pager.mjs';
@@ -132,10 +133,10 @@ export async function renderProducts(element, params) {
       inactiveCheckbox, '顯示已停用',
     ),
     el('div', { class: 'toolbar-spacer' }),
-    el('button', {
+    ...(canWrite() ? [el('button', {
       class: 'btn btn-primary',
       onclick: async () => { await addProduct(element); },
-    }, '+ 新增商品'),
+    }, '+ 新增商品')] : []),
   );
   searchInput.id = 'product-search';
 
@@ -243,7 +244,7 @@ export async function renderProducts(element, params) {
         el('td', {},
           el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
             el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/products/${row.id}`; } }, '詳情'),
-            isActiveBtn
+            ...(canWrite() ? [isActiveBtn] : [])
           )
         )
       );
@@ -425,7 +426,7 @@ export async function renderProductDetail(element, params) {
           )
         ),
 
-        maintenanceSection(product, customers, customerPrices, {
+        ...(canWrite() ? [maintenanceSection(product, customers, customerPrices, {
           onDefaultPriceChange: (cents) => {
             product.default_sale_price_twd = cents;
             defaultPriceValue.textContent = cents != null ? twdMoney(cents) : '未設定';
@@ -440,7 +441,7 @@ export async function renderProductDetail(element, params) {
             buildableQtyValue.textContent = `${product.buildable_qty} 組`;
             buildableQtyValue.style.color = product.buildable_qty === 0 ? 'var(--danger)' : '';
           },
-        }),
+        })] : []),
 
         sectionWithTable('歷史進價',
           ['日期', '供應商', '數量', '單價 (TWD)'],
@@ -525,7 +526,7 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
 
   const customerSelect = el('select', { style: { minWidth: '180px' }, disabled: customers.length === 0 },
     ...(customers.length > 0
-      ? customers.map((c) => el('option', { value: String(c.id) }, c.name))
+      ? customers.map((c) => el('option', { value: String(c.id) }, partyOptionLabel(c)))
       : [el('option', { value: '' }, '尚無客戶，請先建立客戶')]));
   const customerPriceInput = el('input', {
     type: 'text', placeholder: `售價 TWD（${isSet ? '每組' : '每個'}）`, style: { width: '180px' },

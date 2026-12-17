@@ -516,11 +516,13 @@ export function deleteSale(db, id) {
   return tx(db, () => {
     const before = getSale(db, id);
 
-    if (before.header.invoice_status === 'issued') {
+    // L7：有發票號碼（含已作廢）的銷貨單不可刪除，保留號碼連續性稽核軌跡。
+    if (before.header.invoice_no) {
+      const statusLabel = before.header.invoice_status === 'void' ? '已作廢' : '已開立';
       throw new AppError(
-        `銷貨單 ${before.header.doc_no} 發票 ${before.header.invoice_no} 已開立，不可刪除；請先將發票標記作廢，或以退貨折讓處理。`,
+        `銷貨單 ${before.header.doc_no} 發票 ${before.header.invoice_no}（${statusLabel}）已有發票號碼，不可刪除；請保留單據，或以退貨折讓處理。`,
         'CONFLICT',
-        { id, invoice_no: before.header.invoice_no },
+        { id, invoice_no: before.header.invoice_no, invoice_status: before.header.invoice_status },
       );
     }
     assertNoPayments(db, 'sale', id);

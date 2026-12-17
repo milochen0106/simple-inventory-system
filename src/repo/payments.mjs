@@ -2,6 +2,7 @@
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
 import { getAuthUserId } from '../auth-context.mjs';
+import { fmtMoney } from '../../shared/domain.mjs';
 
 const TABLES = { purchase: 'purchases', sale: 'sales' };
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -65,7 +66,7 @@ export function addPayment(db, docType, docId, data = {}) {
     }
     const balance = Number(doc.total_twd) - Number(doc.paid_amount_twd ?? 0);
     if (amount > balance) {
-      throw new AppError(`付款金額 ${amount} 分超過未付餘額 ${balance} 分。`, 'BAD_REQUEST', { amount_twd: amount, balance_twd: balance });
+      throw new AppError(`付款金額 NT$${fmtMoney(amount)} 超過未付餘額 NT$${fmtMoney(balance)}。`, 'BAD_REQUEST', { amount_twd: amount, balance_twd: balance });
     }
     const paidDate = normalizePaidDate(data.paid_date, doc.date);
     const result = db.prepare(
@@ -109,7 +110,7 @@ export function assertTotalCoversPaid(db, docType, docId, newTotal) {
   const paidAmount = Number(doc.paid_amount_twd ?? 0);
   if (newTotal < paidAmount) {
     throw new AppError(
-      `修改後含稅總額 ${newTotal} 分低於已付金額 ${paidAmount} 分，請先刪除付款紀錄。`,
+      `修改後含稅總額 NT$${fmtMoney(newTotal)} 低於已付金額 NT$${fmtMoney(paidAmount)}，請先刪除付款紀錄。`,
       'CONFLICT', { total_twd: newTotal, paid_amount_twd: paidAmount },
     );
   }

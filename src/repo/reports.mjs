@@ -6,7 +6,11 @@ const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const INVOICE_STATUS_LABELS = { not_issued: '未開立', issued: '已開立', void: '已作廢' };
 
 function csvField(value) {
-  const s = value == null ? '' : String(value);
+  let s = value == null ? '' : String(value);
+  // E4：CSV 公式注入防護（同 routes.mjs csvField）。
+  if (typeof value === 'string' && /^\s*[=+\-@]/.test(s) && !/^\s*[-+]\d+(\.\d+)?\s*$/.test(s)) {
+    s = `'${s}`;
+  }
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -80,6 +84,17 @@ export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = t
       INVOICE_STATUS_LABELS[row.invoice_status] ?? row.invoice_status,
     ]));
   }
+  // L4：合計依發票狀態分列（申報用已開立與未開立/作廢分開），總合計保留勾稽。
+  for (const status of ['issued', 'not_issued', 'void']) {
+    const part = sales.filter((row) => row.invoice_status === status);
+    lines.push(csvLine([
+      `銷貨合計（${INVOICE_STATUS_LABELS[status]}）`, '', '', '',
+      yuan(part.reduce((sum, row) => sum + Number(row.subtotal_twd), 0)),
+      yuan(part.reduce((sum, row) => sum + Number(row.tax_twd), 0)),
+      yuan(part.reduce((sum, row) => sum + Number(row.total_twd), 0)),
+      '', '', '',
+    ]));
+  }
   lines.push(csvLine(['銷貨合計', '', '', '', yuan(salesSubtotal), yuan(salesTax), yuan(salesTotal), '', '', '']));
 
   // ── 進貨段（唯讀角色不匯出） ──
@@ -104,6 +119,19 @@ export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = t
         row.date, row.doc_no, row.party_name, row.tax_id ?? '',
         yuan(row.subtotal_twd), yuan(row.tax_twd), yuan(row.total_twd),
         row.supplier_invoice_no ?? '', row.supplier_invoice_date ?? '',
+      ]));
+    }
+    // L4：進貨依有無供應商發票分列（無發票不可扣抵進項）。
+    for (const [label, part] of [
+      ['進貨合計（有供應商發票）', purchases.filter((row) => row.supplier_invoice_no)],
+      ['進貨合計（無供應商發票）', purchases.filter((row) => !row.supplier_invoice_no)],
+    ]) {
+      lines.push(csvLine([
+        label, '', '', '',
+        yuan(part.reduce((sum, row) => sum + Number(row.subtotal_twd), 0)),
+        yuan(part.reduce((sum, row) => sum + Number(row.tax_twd), 0)),
+        yuan(part.reduce((sum, row) => sum + Number(row.total_twd), 0)),
+        '', '',
       ]));
     }
     lines.push(csvLine(['進貨合計', '', '', '', yuan(subtotal), yuan(tax), yuan(total), '', '']));
@@ -140,6 +168,20 @@ export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = t
       row.party_name ?? '', row.tax_id ?? '',
       yuan(row.subtotal_twd), yuan(row.tax_twd), yuan(row.total_twd),
       row.allowance_no ?? '', row.allowance_date ?? '', row.original_doc_no ?? '',
+    ]));
+  }
+  // L4：折讓合計依銷貨/進貨退貨獨立分列，總合計保留勾稽。
+  for (const [label, part] of [
+    ['銷貨退貨折讓合計', returns.filter((row) => row.type === 'sales_return')],
+    ['進貨退貨折讓合計', returns.filter((row) => row.type === 'purchase_return')],
+  ]) {
+    if (!includePurchases && label.startsWith('進貨')) continue;
+    lines.push(csvLine([
+      label, '', '', '', '',
+      yuan(part.reduce((sum, row) => sum + Number(row.subtotal_twd), 0)),
+      yuan(part.reduce((sum, row) => sum + Number(row.tax_twd), 0)),
+      yuan(part.reduce((sum, row) => sum + Number(row.total_twd), 0)),
+      '', '', '',
     ]));
   }
   lines.push(csvLine(['退貨折讓合計', '', '', '', '', yuan(retSubtotal), yuan(retTax), yuan(retTotal), '', '', '']));

@@ -111,12 +111,12 @@ test('F2 issued-invoice sale cannot be edited or deleted, void marking allowed',
   );
   assert.throws(() => updateSale(db, sale.id, { date: '2026-12-03' }), /已開立，不可修改/);
   assert.throws(() => updateSale(db, sale.id, { tax_rate: 0 }), /已開立，不可修改/);
-  assert.throws(() => deleteSale(db, sale.id), /已開立，不可刪除/);
-  // 備註與作廢標記仍可操作；作廢後可刪除。
+  assert.throws(() => deleteSale(db, sale.id), /已有發票號碼，不可刪除/);
+  // 備註與作廢標記仍可操作；L7：作廢後有發票號碼仍不可刪除。
   updateSale(db, sale.id, { note: '會計已開票' });
   updateSale(db, sale.id, { invoice_status: 'void' });
   assert.equal(getSale(db, sale.id).header.invoice_status, 'void');
-  deleteSale(db, sale.id);
+  assert.throws(() => deleteSale(db, sale.id), /已作廢.*已有發票號碼，不可刪除/);
   db.close();
 });
 

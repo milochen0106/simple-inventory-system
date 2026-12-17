@@ -1,6 +1,7 @@
 // D9 退貨折讓頁：列表、建立（可帶入原單明細）、詳情與折讓單號回填。
 import { api } from '../lib/api.mjs';
-import { el, money, twdMoney, lineItemCell, confirmDialog, alertDialog } from '../lib/dom.mjs';
+import { el, money, twdMoney, lineItemCell, confirmDialog, alertDialog, partyOptionLabel } from '../lib/dom.mjs';
+import { canWrite, isAdmin } from '../lib/role.mjs';
 import { lineAmount, taxOf, parseAmountOrThrow } from '../../shared/domain.mjs';
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
@@ -65,7 +66,7 @@ export async function renderReturns(element) {
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '起日'), fromInput),
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '迄日'), toInput),
     el('div', { class: 'toolbar-spacer' }),
-    el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/returns/new'; } }, '+ 新增退貨'),
+    ...(canWrite() ? [el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/returns/new'; } }, '+ 新增退貨')] : []),
   );
   const tableWrap = el('div', { id: 'returns-table-wrap' });
   let currentPage = 1;
@@ -204,6 +205,10 @@ export async function renderReturnForm(element) {
     const picker = createProductPicker({
       productType: typeSelect.value === 'purchase_return' ? 'part' : '',
       onSelect: (product) => {
+        if (product && Number(product.id) !== Number(rowData.product_id)) {
+          rowData.original_unit_price_twd = null;
+          rowData.updatePriceHint?.();
+        }
         rowData.product_id = product?.id ?? '';
         rowData.product_type = product?.product_type ?? 'part';
         if (product?.price_unit) {
@@ -217,6 +222,8 @@ export async function renderReturnForm(element) {
     const qtyInput = el('input', { type: 'text', placeholder: '退貨數量' });
     const priceInput = el('input', { type: 'text', placeholder: '未稅單價 (TWD)' });
     const setHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', display: 'block' } });
+    // E5：原單價與異價警示（帶入原單明細時記錄原單價，改價即顯示價差）。
+    const priceHint = el('span', { style: { fontSize: '11px', color: 'var(--danger)', display: 'block', fontWeight: '600' } });
     const unitSelect = el('select', { disabled: true, 'aria-label': '單位（依商品類型）' },
       el('option', { value: 'pcs' }, 'pcs（每個）'),
       el('option', { value: 'set' }, 'set（每組）'));
@@ -233,7 +240,7 @@ export async function renderReturnForm(element) {
     const rowEl = el('div', { class: 'line-item-row' },
       lineItemCell('商品', picker.container),
       lineItemCell('退貨數量', qtyInput),
-      lineItemCell('未稅單價 (TWD)', priceInput),
+      lineItemCell('未稅單價 (TWD)', priceInput, priceHint),
       lineItemCell('單位', unitSelect, setHint),
       lineItemCell('小計', amountDisplay),
       el('div', { class: 'line-item-actions' }, removeBtn));
@@ -246,6 +253,8 @@ export async function renderReturnForm(element) {
       picker,
       savedComponents: item.components ?? [],
       updateTypeHint: null,
+      original_unit_price_twd: item.original_unit_price_twd ?? item.unit_price_twd ?? null,
+      product_name: item.product_name ?? '',
     };
     function updateTypeHint(product = null) {
       if (typeSelect.value === 'purchase_return' && rowData.product_type === 'set') {
@@ -262,7 +271,19 @@ export async function renderReturnForm(element) {
       }
     }
     rowData.updateTypeHint = updateTypeHint;
+    function updatePriceHint() {
+      const original = rowData.original_unit_price_twd;
+      if (original == null || priceInput.value === '') { priceHint.textContent = ''; return; }
+      try {
+        const current = parseAmountOrThrow(priceInput.value, '單價');
+        priceHint.textContent = current === Number(original)
+          ? ''
+          : `⚠ 與原單價 ${twdMoney(original)} 不同（價差 ${twdMoney(current - Number(original))}）`;
+      } catch { priceHint.textContent = ''; }
+    }
+    rowData.updatePriceHint = updatePriceHint;
     function updateAmount() {
+      updatePriceHint();
       try {
         const qty = Number(qtyInput.value);
         const unitCents = priceInput.value === '' ? 0 : parseAmountOrThrow(priceInput.value, '單價');
@@ -321,7 +342,7 @@ export async function renderReturnForm(element) {
   }
 
   function refreshParties() {
-    partySelect.replaceChildren(...partiesForType().map((p) => el('option', { value: String(p.id) }, p.name)));
+    partySelect.replaceChildren(...partiesForType().map((p) => el('option', { value: String(p.id) }, partyOptionLabel(p))));
     taxRateInput.value = typeSelect.value === 'sales_return' ? '0.05' : '0';
     loadOriginalDocs();
   }
@@ -390,10 +411,26 @@ export async function renderReturnForm(element) {
         errorBox.style.display = 'block';
         return;
       }
+      // E5：異價送出前確認。
+      const diffRows = itemsRows.filter((row) => row.original_unit_price_twd != null
+        && parseAmountOrThrow(String(row.unit_price_twd), '單價') !== Number(row.original_unit_price_twd));
+      if (diffRows.length) {
+        const ok = await confirmDialog({
+          title: '退貨單價與原單不同',
+          message: diffRows.map((row) =>
+            `${row.product_name || '商品'}：原單價 ${twdMoney(row.original_unit_price_twd)}，退貨單價 ${twdMoney(parseAmountOrThrow(String(row.unit_price_twd), '單價'))}`).join('\n')
+            + '\n確定以異價建立退貨單嗎？',
+          confirmText: '仍要建立',
+        });
+        if (!ok) return;
+      }
       submitting = true;
       submitBtn.disabled = true;
       try {
         const created = await api.post('/api/returns', payload);
+        if (created?.warnings?.length) {
+          await alertDialog({ title: '草稿對帳單提示', message: created.warnings.join('\n') });
+        }
         if (Number(created.pending_amount_twd) > 0) {
           await alertDialog({
             title: '退貨單已建立',
@@ -431,13 +468,13 @@ export async function renderReturnForm(element) {
     el('div', { class: 'form-section' },
       el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' } },
         el('h3', { class: 'form-section-title', style: { margin: 0, padding: 0, border: 'none' } }, '退貨明細'),
-        el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項')),
+        ...(canWrite() ? [el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項')] : [])),
       itemsContainer,
       totalsDisplay),
     errorBox,
     el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px' } },
       el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { location.hash = '#/returns'; } }, '取消'),
-      submitBtn));
+      ...(canWrite() ? [submitBtn] : [])));
 
   typeSelect.addEventListener('change', () => {
     refreshParties();
@@ -538,13 +575,17 @@ export async function renderReturnDetail(element, params) {
       el('div', { class: 'table-wrap' }, el('table', {},
         el('thead', {}, el('tr', {},
           el('th', {}, '商品'), el('th', { class: 'numeric' }, '數量'),
-          el('th', { class: 'numeric' }, '未稅單價'), el('th', {}, '單位'),
+          el('th', { class: 'numeric' }, '未稅單價'), el('th', { class: 'numeric' }, '原單價'),
+          el('th', { class: 'numeric' }, '價差'), el('th', {}, '單位'),
           el('th', {}, '組成快照'),
           el('th', { class: 'numeric' }, '未稅小計'))),
         el('tbody', {}, ...(detail.items || []).map((item) => el('tr', {},
           el('td', {}, item.product_spec ? `${item.product_name}（${item.product_spec}）` : item.product_name),
           el('td', { class: 'numeric' }, String(item.qty)),
           el('td', { class: 'numeric' }, item.unit_price_twd == null ? '—' : twdMoney(item.unit_price_twd)),
+          el('td', { class: 'numeric' }, item.original_unit_price_twd == null ? '—' : twdMoney(item.original_unit_price_twd)),
+          el('td', { class: 'numeric', style: item.price_diff_twd ? { color: 'var(--danger)', fontWeight: '700' } : {} },
+            item.price_diff_twd == null ? '—' : (item.price_diff_twd === 0 ? '無價差' : twdMoney(item.price_diff_twd))),
           el('td', {}, item.price_unit),
           el('td', { style: { fontSize: '12px', color: 'var(--muted)' } },
             item.components?.length
@@ -559,7 +600,7 @@ export async function renderReturnDetail(element, params) {
       el('div', { style: { marginTop: '12px' } }, formGroup('備註', noteInput, { width: '100%' })),
       errorBox,
       el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '16px' } },
-        deleteBtn, saveBtn)));
+        ...(isAdmin() ? [deleteBtn] : []), ...(canWrite() ? [saveBtn] : []))));
 }
 
 export async function render(element, params) {

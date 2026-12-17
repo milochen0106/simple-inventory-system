@@ -83,6 +83,7 @@ function originalProductTotals(db, cfg, originalDocId, productId) {
   return {
     rows,
     qtyMilli: rows.reduce((sum, r) => sum + qtyToMilli(Number(r.qty), '數量'), 0),
+    amountTwd: rows.reduce((sum, r) => sum + Number(r.amount_twd ?? 0), 0),
     costTwd: rows.reduce((sum, r) => sum + Number(r.cost_twd ?? r.landed_unit_cost_twd * Number(r.qty) ?? 0), 0),
   };
 }
@@ -203,6 +204,10 @@ function normalizeItems(db, cfg, items, original) {
       components,
       note: optionalText(item.note),
       original_qty_milli: originalTotals?.qtyMilli ?? null,
+      // E5：原單價（多列同商品以金額÷數量加權），供異價警示與詳情價差。
+      original_unit_price_twd: originalTotals && originalTotals.qtyMilli > 0
+        ? divHalfUp(originalTotals.amountTwd, originalTotals.qtyMilli / 1000)
+        : null,
     };
   });
 }
@@ -412,12 +417,24 @@ export function createReturn(db, payload = {}) {
 
     writeAudit(db, { action: 'create', table: 'returns', recordId: id, after: getReturn(db, id) });
     const created = getReturn(db, id);
+    // E5：退貨單價與原單價不同時回警示（不阻擋，詳情亦標示價差）。
+    const priceWarnings = items
+      .filter((item) => item.original_unit_price_twd != null
+        && item.unit_price_twd !== item.original_unit_price_twd)
+      .map((item) => ({
+        product_id: item.product_id,
+        product_name: item.product_name,
+        original_unit_price_twd: item.original_unit_price_twd,
+        unit_price_twd: item.unit_price_twd,
+        price_diff_twd: item.unit_price_twd - item.original_unit_price_twd,
+      }));
     return {
       id,
       doc_no: docNo,
       total_twd: total,
       offset_amount_twd: offsetAmount,
       pending_amount_twd: Number(created.header.pending_amount_twd),
+      price_warnings: priceWarnings,
     };
   });
 }
@@ -453,6 +470,24 @@ export function getReturn(db, id) {
        where ric.return_item_id = ? order by ric.id
     `).all(item.id),
   }));
+  // E5：詳情標示每列原單價與價差（無原單或原單無此商品時為 null）。
+  if (header.original_doc_id) {
+    const cfg = typeConfig(header.type);
+    for (const item of items) {
+      const totals = originalProductTotals(db, cfg, header.original_doc_id, item.product_id);
+      item.original_unit_price_twd = totals && totals.qtyMilli > 0
+        ? divHalfUp(totals.amountTwd, totals.qtyMilli / 1000)
+        : null;
+      item.price_diff_twd = item.original_unit_price_twd == null
+        ? null
+        : Number(item.unit_price_twd) - item.original_unit_price_twd;
+    }
+  } else {
+    for (const item of items) {
+      item.original_unit_price_twd = null;
+      item.price_diff_twd = null;
+    }
+  }
   return { header, items };
 }
 

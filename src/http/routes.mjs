@@ -11,8 +11,7 @@ import { backupDb, getBackupSettings, pruneBackups, resetDb, resolveBackupDir, r
 import { normalizeTaxRate } from '../repo/tax-rate.mjs';
 import { isValidTaxId } from '../repo/tax-id.mjs';
 import { normalizeInvoiceNo } from '../repo/invoice.mjs';
-import { createReadStream, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { existsSync } from 'node:fs';
+import { createReadStream, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -20,7 +19,12 @@ import { decimalPlaces } from '../../shared/domain.mjs';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
 function csvField(value) {
-  const s = value == null ? '' : String(value);
+  let s = value == null ? '' : String(value);
+  // E4：CSV 公式注入防護。字串欄位以 = + - @（可含前置空白）開頭時加單引號前綴，
+  // Excel 開啟不執行公式；純數字字串（如 -123）不是公式，不加前綴。
+  if (typeof value === 'string' && /^\s*[=+\-@]/.test(s) && !/^\s*[-+]\d+(\.\d+)?\s*$/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -551,6 +555,12 @@ function maskReturnsForReader(req, data) {
 export function createRoutes({ router, repo, db }) {
   const r = repo;
 
+  // E6：單據日期落在草稿對帳單期間時，於回應附 warnings 提示未定版。
+  const withDraftWarnings = (data, type, partyId, date) => {
+    const warnings = r.draftStatementWarnings(db, type, partyId, date);
+    return warnings.length ? { ...data, warnings } : data;
+  };
+
   // ---------- 商品 ----------
   router.add('GET', '/api/products', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
@@ -672,7 +682,8 @@ export function createRoutes({ router, repo, db }) {
       payment_type: body.payment_type,
       note: body.note,
     });
-    sendJson(res, 200, { data: { id } });
+    const duplicates = r.findPartyDuplicates(db, 'supplier', { name: body.name, tax_id: body.tax_id, excludeId: id });
+    sendJson(res, 200, { data: duplicates.length ? { id, duplicate_warnings: duplicates } : { id } });
   });
 
   router.add('GET', '/api/suppliers/:id', async (req, res, params) => {
@@ -717,7 +728,8 @@ export function createRoutes({ router, repo, db }) {
       tax_id: body.tax_id,
       note: body.note,
     });
-    sendJson(res, 200, { data: { id } });
+    const duplicates = r.findPartyDuplicates(db, 'customer', { name: body.name, tax_id: body.tax_id, excludeId: id });
+    sendJson(res, 200, { data: duplicates.length ? { id, duplicate_warnings: duplicates } : { id } });
   });
 
   router.add('GET', '/api/customers/:id', async (req, res, params) => {
@@ -820,6 +832,9 @@ export function createRoutes({ router, repo, db }) {
       note: body.note,
       items: body.items,
     }));
+    if (!outcome.replay) {
+      outcome.payload = { data: withDraftWarnings(outcome.payload.data, 'supplier', body.supplier_id, body.date) };
+    }
     sendJson(res, outcome.status, outcome.payload,
       outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
@@ -832,7 +847,8 @@ export function createRoutes({ router, repo, db }) {
   router.add('PUT', '/api/purchases/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
     r.updatePurchase(db, Number(params.id), body);
-    sendJson(res, 200, { data: { ok: true } });
+    const header = r.getPurchase(db, Number(params.id)).header;
+    sendJson(res, 200, { data: withDraftWarnings({ ok: true }, 'supplier', header.supplier_id, header.date) });
   });
 
   router.add('DELETE', '/api/purchases/:id', async (req, res, params) => {
@@ -911,6 +927,9 @@ export function createRoutes({ router, repo, db }) {
       note: body.note,
       items: body.items,
     }));
+    if (!outcome.replay) {
+      outcome.payload = { data: withDraftWarnings(outcome.payload.data, 'customer', body.customer_id, body.date) };
+    }
     sendJson(res, outcome.status, outcome.payload,
       outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
@@ -923,7 +942,8 @@ export function createRoutes({ router, repo, db }) {
   router.add('PUT', '/api/sales/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
     r.updateSale(db, Number(params.id), body);
-    sendJson(res, 200, { data: { ok: true } });
+    const header = r.getSale(db, Number(params.id)).header;
+    sendJson(res, 200, { data: withDraftWarnings({ ok: true }, 'customer', header.customer_id, header.date) });
   });
 
   router.add('DELETE', '/api/sales/:id', async (req, res, params) => {
@@ -950,7 +970,9 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('POST', '/api/returns', async (req, res) => {
     const body = await readJsonBody(req);
-    sendJson(res, 201, { data: r.createReturn(db, body) });
+    const created = r.createReturn(db, body);
+    const kind = body.type === 'sales_return' ? 'customer' : 'supplier';
+    sendJson(res, 201, { data: withDraftWarnings(created, kind, body.party_id, body.date) });
   });
 
   router.add('GET', '/api/returns/:id', async (req, res, params) => {
@@ -1068,7 +1090,15 @@ export function createRoutes({ router, repo, db }) {
       sendJson(res, 200, {
         data: {
           rows: ledger.rows.map(maskRow),
-          totals: { ...ledger.totals, net: null, tax: null, gross: null, paid: null, balance: null },
+          entries: (ledger.entries ?? []).map((entry) => ({
+            ...entry, net: null, tax: null, amount: null, balance: null,
+            pending_amount_twd: entry.pending_amount_twd == null ? entry.pending_amount_twd : null,
+          })),
+          totals: {
+            ...ledger.totals, net: null, tax: null, gross: null, paid: null, balance: null,
+            opening_balance: null, closing_balance: null,
+            payments_total: null, returns_gross: null, refunds_total: null,
+          },
         },
       });
       return;
@@ -1151,23 +1181,12 @@ export function createRoutes({ router, repo, db }) {
   }, { roles: ['admin'] });
 
   router.add('GET', '/api/settings/backup/download', async (req, res) => {
+    // E3：下載前先即時產生備份（含目前全部資料），檔名含產生時間，
+    // 不再下載可能落後於目前資料的最近一次自動備份。
     const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
-    if (!existsSync(dir)) {
-      sendJson(res, 404, { error: '備份目錄不存在' });
-      return;
-    }
-    const files = existsSync(dir)
-      ? readdirSync(dir)
-          .filter((n) => n.startsWith('進銷存-') && n.endsWith('.db'))
-          .sort()
-          .reverse()
-      : [];
-    const latest = files[0];
-    if (!latest) {
-      sendJson(res, 404, { error: '沒有備份檔可供下載' });
-      return;
-    }
-    const filePath = join(dir, latest);
+    const filePath = backupDb(db, dir);
+    pruneBackups(dir, 7);
+    const latest = filePath.split(/[\\/]/).pop();
     res.writeHead(200, {
       'Content-Type': 'application/octet-stream',
       'Content-Disposition': `attachment; filename="${encodeURIComponent(latest)}"`,
@@ -1185,7 +1204,7 @@ export function createRoutes({ router, repo, db }) {
     const rows = db.prepare(`select a.id, a.at, a.action, a.table_name, a.record_id, a.before_json, a.after_json, a.note, a.user_id, u.username
                                  from audit_log a left join users u on u.id = a.user_id ${where.length ? `where ${where.join(' and ')}` : ''} order by a.at desc limit ?`).all(...values, limit);
     sendJson(res, 200, { data: rows });
-  });
+  }, { roles: ['admin'] });
 
   // ---------- CSV 匯出 / 匯入 ----------
   router.add('GET', '/api/settings/csv/export', async (req, res, params) => {
@@ -1213,8 +1232,8 @@ export function createRoutes({ router, repo, db }) {
       filename = '進銷存-客戶.csv';
     } else if (type === 'purchases') {
       const rows = db.prepare(`select p.doc_no, p.date, s.name supplier_name, p.import_mode, p.tax_rate, p.tax_in_cost, p.customs_duty_twd, p.freight_twd, p.paid, p.paid_amount_twd, p.supplier_invoice_no, p.supplier_invoice_date, p.note, p.source_currency, p.source_amount, p.source_exchange_rate, pr.name product_name, pr.spec product_spec, pr.material product_material, pr.sku product_sku, pi.qty, pi.price_unit, pi.unit_price_twd, pi.note item_note from purchases p join suppliers s on s.id=p.supplier_id join purchase_items pi on pi.purchase_id=p.id join products pr on pr.id=pi.product_id order by p.date,p.id,pi.id`).all();
-      // D1：唯讀角色匯出進貨 CSV 時，進貨單價欄留空。
-      if (req.user?.role === 'reader') for (const row of rows) { row.unit_price_twd = ''; row.paid_amount_twd = ''; }
+      // E1：唯讀角色匯出進貨 CSV 時，全部成本欄位留空（單價、已付、關稅、運費、原幣金額與匯率）。
+      if (req.user?.role === 'reader') for (const row of rows) { row.unit_price_twd = ''; row.paid_amount_twd = ''; row.customs_duty_twd = ''; row.freight_twd = ''; row.source_amount = ''; row.source_exchange_rate = ''; }
       csv = toCsv(rows, ['doc_no', 'date', 'supplier_name', 'import_mode', 'tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid', 'paid_amount_twd', 'supplier_invoice_no', 'supplier_invoice_date', 'note', 'source_currency', 'source_amount', 'source_exchange_rate', 'product_name', 'product_spec', 'product_material', 'product_sku', 'qty', 'price_unit', 'unit_price_twd', 'item_note']);
       filename = '進銷存-進貨單.csv';
     } else if (type === 'sales') {

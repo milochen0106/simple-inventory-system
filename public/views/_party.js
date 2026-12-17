@@ -1,6 +1,7 @@
 // 供應商／客戶共用：供應商／客戶詳情的骨架與純函式。
 import { api } from '../lib/api.mjs';
-import { el, twdMoney, alertDialog } from '../lib/dom.mjs';
+import { el, twdMoney, alertDialog, confirmDialog } from '../lib/dom.mjs';
+import { canWrite } from '../lib/role.mjs';
 
 /** 將 getParty 回傳的總額轉成顯示用文字（純函式，可測）。 */
 export function buildPartySummary(party) {
@@ -108,10 +109,10 @@ async function renderPartyList(kind, element) {
       activeOnly, '只顯示啟用',
     ),
     el('div', { class: 'toolbar-spacer' }),
-    el('button', {
+    ...(canWrite() ? [el('button', {
       class: 'btn btn-primary',
       onclick: () => { location.hash = `#/${kind}s/new`; },
-    }, `+ 新增${partyLabel}`),
+    }, `+ 新增${partyLabel}`)] : []),
   );
 
   const tableWrap = el('div', { id: `${kind}-table-wrap` });
@@ -222,10 +223,10 @@ async function renderPartyList(kind, element) {
       el('td', {},
         el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
           el('button', { class: 'btn btn-ghost btn-sm', onclick: () => { location.hash = `#/${kind}s/${row.id}`; } }, '詳情'),
-          el('button', {
+          ...(canWrite() ? [el('button', {
             class: row.is_active ? 'btn btn-danger btn-sm' : 'btn btn-primary btn-sm',
             onclick: () => toggleActive(row.id, !row.is_active),
-          }, row.is_active ? '停用' : '啟用'),
+          }, row.is_active ? '停用' : '啟用')] : []),
         )
       )
       ];
@@ -324,6 +325,19 @@ async function renderPartyForm(kind, element, party) {
       }
 
       try {
+        // L5：同名或同統編先警示確認（不阻擋建立）。
+        const existing = await api.get(`/api/${kind}s?includeInactive=true`).catch(() => []);
+        const duplicates = (existing ?? []).filter((p) =>
+          (isNew || Number(p.id) !== Number(party.id))
+          && (p.name === payload.name || (payload.tax_id && p.tax_id === payload.tax_id)));
+        if (duplicates.length) {
+          const ok = await confirmDialog({
+            title: '可能重複的主檔',
+            message: `已有同名或同統編的${partyLabel}：${duplicates.map((p) => `${p.name}${p.tax_id ? `（統編 ${p.tax_id}）` : ''}`).join('、')}。確定仍要儲存嗎？選錯主檔會使帳掛錯戶。`,
+            confirmText: '仍要儲存',
+          });
+          if (!ok) return;
+        }
         if (isNew) {
           await api.post(`/api/${kind}s`, payload);
         } else {
@@ -348,7 +362,7 @@ async function renderPartyForm(kind, element, party) {
     el('div', { style: { gridColumn: '1 / -1' } }, errorBox),
     el('div', { style: { gridColumn: '1 / -1', display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
       el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = `#/${kind}s`; } }, '取消'),
-      el('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? `新增${partyLabel}` : '儲存變更'),
+      ...(canWrite() ? [el('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? `新增${partyLabel}` : '儲存變更')] : []),
     ),
   );
 
@@ -386,6 +400,7 @@ async function renderPartyDetail(kind, element, id) {
     const summary = buildPartySummary(party);
     const editForm = await renderPartyForm(kind, element, party);
     const rows = ledger?.rows ?? [];
+    const entries = ledger?.entries ?? [];
 
     element.replaceChildren(
       el('div', { class: 'section' },
@@ -428,29 +443,31 @@ async function renderPartyDetail(kind, element, id) {
         el('div', { class: 'section-header' },
           el('h3', { class: 'section-title' }, '往來明細'),
         ),
-        rows.length === 0
+        entries.length <= 1 && rows.length === 0
           ? el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '尚無交易紀錄。'))
           : el('div', { class: 'table-wrap' },
+            // L3：逐筆流水（期初＋單據－退貨－收付款＋退款＝期末餘額）。
             el('table', {},
               el('thead', {},
                 el('tr', {},
                   el('th', {}, '日期'),
+                  el('th', {}, '類型'),
                   el('th', {}, '單號'),
-                  el('th', { class: 'numeric' }, '未稅 (TWD)'),
-                  el('th', { class: 'numeric' }, '含稅 (TWD)'),
-                  el('th', {}, '狀態'),
+                  el('th', { class: 'numeric' }, '增加'),
+                  el('th', { class: 'numeric' }, '減少'),
+                  el('th', { class: 'numeric' }, '餘額'),
                 )
               ),
               el('tbody', {},
-                ...rows.map((r) => el('tr', {
-                  style: { cursor: 'pointer' },
-                  onclick: () => { location.hash = `#/${kind === 'supplier' ? 'purchases' : 'sales'}/${r.id}`; },
+                ...entries.map((entry) => el('tr', {
+                  class: entry.type === 'opening' ? 'total-row' : '',
                 },
-                  el('td', {}, r.date),
-                  el('td', { class: 'mono', style: { fontSize: '13px' } }, r.doc_no),
-                  el('td', { class: 'numeric' }, twdMoney(r.net)),
-                  el('td', { class: 'numeric' }, twdMoney(r.gross)),
-                  el('td', {}, el('span', { class: r.paid ? 'badge badge-ok' : 'badge badge-warn' }, r.paid ? '已結清' : '未結清')),
+                  el('td', {}, entry.date ?? '—'),
+                  el('td', {}, entry.label),
+                  el('td', { class: 'mono', style: { fontSize: '13px' } }, entry.doc_no ?? '—'),
+                  el('td', { class: 'numeric' }, entry.amount == null ? '—' : (entry.type !== 'opening' && Number(entry.amount) > 0 ? twdMoney(entry.amount) : '—')),
+                  el('td', { class: 'numeric' }, entry.amount == null ? '—' : (entry.type !== 'opening' && Number(entry.amount) < 0 ? twdMoney(-entry.amount) : '—')),
+                  el('td', { class: 'numeric', style: { fontWeight: '600' } }, entry.balance == null ? '—' : twdMoney(entry.balance)),
                 ))
               )
             )

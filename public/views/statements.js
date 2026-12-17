@@ -1,6 +1,7 @@
 // 月結帳單頁與列印樣式（spec §8.7）。
 import { api } from '../lib/api.mjs';
-import { el, twdMoney, confirmDialog } from '../lib/dom.mjs';
+import { el, twdMoney, confirmDialog, partyOptionLabel } from '../lib/dom.mjs';
+import { canWrite, isAdmin as roleIsAdmin } from '../lib/role.mjs';
 import { periodFor } from '../../shared/domain.mjs';
 
 /** 建立預覽查詢字串。 */
@@ -35,7 +36,7 @@ export function buildStatementSummaryCards({ rows = [], totals = {} } = {}, type
   const docCount = new Set((rows || []).map((r) => r.doc_id)).size;
   const paidLabel = type === 'supplier' ? '已付款' : '已收款';
   const balanceLabel = type === 'supplier' ? '應付餘額' : '應收餘額';
-  const balance = Number(totals.balance ?? 0);
+  const balance = Number(totals.closing_balance ?? totals.balance ?? 0);
   // 全台幣化：供應商與客戶對帳單一律台幣分。
   return [
     { label: '單據數', value: String(docCount), tone: '' },
@@ -80,7 +81,7 @@ export async function renderStatements(element, params) {
       toolbarGroup('迄日', endInput),
       el('div', { class: 'toolbar-spacer' }),
       previewBtn,
-      createBtn,
+      ...(canWrite() ? [createBtn] : []),
       printBtn,
     ),
     errorBox,
@@ -97,7 +98,7 @@ export async function renderStatements(element, params) {
   let isAdmin = false;
 
   const STATUS_LABEL = {
-    draft: '草稿',
+    draft: '草稿（未定版，數字可能變動）',
     issued: '已開立（鎖定期間）',
     paid: '已結清（鎖定期間）',
     void: '已作廢',
@@ -140,7 +141,7 @@ export async function renderStatements(element, params) {
   async function loadParties() {
     try {
       parties = await api.get(`/api/${typeSelect.value}s`);
-      partySelect.replaceChildren(...parties.map((p) => el('option', { value: p.id }, p.name)));
+      partySelect.replaceChildren(...parties.map((p) => el('option', { value: p.id }, partyOptionLabel(p))));
     } catch {
       parties = [];
       partySelect.replaceChildren();
@@ -264,12 +265,12 @@ export async function renderStatements(element, params) {
         },
       }, '預覽'),
     ];
-    if (s.status === 'draft') {
+    if (s.status === 'draft' && canWrite()) {
       actions.push(
         el('button', { class: 'btn btn-primary btn-sm', onclick: () => changeStatus(s.id, 'issued') }, '開立'),
         ...(isAdmin ? [el('button', { class: 'btn btn-danger btn-sm', onclick: () => removeStatement(s.id) }, '刪除')] : []),
       );
-    } else if (s.status === 'issued') {
+    } else if (s.status === 'issued' && canWrite()) {
       actions.push(
         el('button', { class: 'btn btn-primary btn-sm', onclick: () => changeStatus(s.id, 'paid') }, s.type === 'customer' ? '標記已收款' : '標記已付款'),
         ...(isAdmin ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => changeStatus(s.id, 'void') }, '作廢')] : []),
@@ -316,7 +317,7 @@ export async function renderStatements(element, params) {
   }
 
   function renderPreview(preview) {
-    const { header, rows = [], returns: returnRows = [], totals, overlaps = [] } = preview;
+    const { header, rows = [], returns: returnRows = [], entries = [], totals, overlaps = [] } = preview;
     const partyName = header.party?.name ?? '(未選擇)';
     const summaryCards = buildStatementSummaryCards({ rows, totals }, kind);
     const status = selectedStatement?.status;
@@ -326,13 +327,20 @@ export async function renderStatements(element, params) {
 
     const actionBar = el('div', { class: 'no-print', style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', margin: '16px 0 0' } },
       el('span', { style: { fontSize: '13px', color: 'var(--muted)', marginRight: '4px' } }, '操作：'),
-      el('button', { class: 'btn btn-primary btn-sm', onclick: () => createDraft() }, '產生對帳單'),
-      el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'issued'), disabled: !selectedStatement || selectedStatement.status !== 'draft' }, '開立'),
-      el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'paid'), disabled: !selectedStatement || selectedStatement.status !== 'issued' }, kind === 'customer' ? '標記已收款' : '標記已付款'),
-      el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'void'), disabled: !selectedStatement || selectedStatement.status === 'void' }, '作廢'),
+      ...(canWrite() ? [el('button', { class: 'btn btn-primary btn-sm', onclick: () => createDraft() }, '產生對帳單')] : []),
+      ...(canWrite() ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'issued'), disabled: !selectedStatement || selectedStatement.status !== 'draft' }, '開立')] : []),
+      ...(canWrite() ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'paid'), disabled: !selectedStatement || selectedStatement.status !== 'issued' }, kind === 'customer' ? '標記已收款' : '標記已付款')] : []),
+      ...(roleIsAdmin() ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => selectedStatement && changeStatus(selectedStatement.id, 'void'), disabled: !selectedStatement || selectedStatement.status === 'void' }, '作廢')] : []),
       el('button', { class: 'btn btn-ghost btn-sm', onclick: () => window.print() }, '列印'),
       el('span', { style: { marginLeft: 'auto', fontSize: '13px', color: 'var(--muted)' } }, selectedStatement ? `目前帳單：${selectedStatement.doc_no}` : '目前為期間預覽'),
     );
+
+    const draftBanner = (!selectedStatement || selectedStatement.status === 'draft')
+      ? el('div', { class: 'no-print', style: { marginTop: '14px', padding: '12px 14px', background: 'var(--warning-soft, #fff7e0)', border: '1px solid var(--warning, #d9a400)', fontSize: '13px', fontWeight: '600', borderRadius: 'var(--radius)' } },
+        selectedStatement
+          ? '草稿未定版，數字可能變動：期間內單據異動會即時反映於此草稿，開立後才凍結快照。'
+          : '預覽未定版，數字可能變動：尚未建立對帳單，期間內單據異動會即時反映。')
+      : null;
 
     const summaryGrid = el('div', {
       class: 'stat-grid statement-summary-grid no-print',
@@ -395,6 +403,30 @@ export async function renderStatements(element, params) {
             el('td', { class: 'mono', style: { fontSize: '13px' } }, r.allowance_no ?? '未回填')))))))
       : null;
 
+    // L3：逐筆流水（期初＋單據－退貨－收付款＋退款＝期末），畫面與列印同一份。
+    const entriesHtml = entries.length > 0
+      ? el('div', { style: { marginTop: '14px' } },
+        el('h4', { style: { margin: '0 0 8px', fontSize: '14px' } },
+          `往來流水（期初 ${twdMoney(totals.opening_balance ?? 0)} ＋ 本期單據 ${twdMoney(totals.gross ?? 0)} － 退貨 ${twdMoney(totals.returns_gross ?? 0)} － ${kind === 'customer' ? '收款' : '付款'} ${twdMoney(totals.payments_total ?? 0)}${Number(totals.refunds_total ?? 0) > 0 ? ` ＋ 退款 ${twdMoney(totals.refunds_total)}` : ''} ＝ 期末 ${twdMoney(totals.closing_balance ?? totals.balance ?? 0)}）`),
+        el('div', { class: 'table-wrap' }, el('table', {},
+          el('thead', {}, el('tr', {},
+            el('th', {}, '日期'), el('th', {}, '類型'), el('th', {}, '單號'),
+            el('th', { class: 'numeric' }, '增加'), el('th', { class: 'numeric' }, '減少'),
+            el('th', { class: 'numeric' }, '餘額'))),
+          el('tbody', {}, ...entries.map((entry) => el('tr', {
+            class: entry.type === 'opening' ? 'total-row' : '',
+          },
+            el('td', { style: { whiteSpace: 'nowrap' } }, entry.date ?? '—'),
+            el('td', {}, entry.label),
+            el('td', { class: 'mono', style: { fontSize: '13px' } }, entry.doc_no ?? '—'),
+            el('td', { class: 'numeric' }, entry.type !== 'opening' && Number(entry.amount) > 0 ? twdMoney(entry.amount) : '—'),
+            el('td', { class: 'numeric' }, entry.type !== 'opening' && Number(entry.amount) < 0 ? twdMoney(-entry.amount) : '—'),
+            el('td', { class: 'numeric', style: { fontWeight: '600' } }, twdMoney(entry.balance))))),
+          el('tfoot', {}, el('tr', { class: 'total-row balance-row' },
+            el('td', { colSpan: 5, style: { fontWeight: '700' } }, kind === 'customer' ? '期末應收餘額' : '期末應付餘額'),
+            el('td', { class: 'numeric', style: { fontWeight: '700' } }, twdMoney(totals.closing_balance ?? totals.balance ?? 0)))))))
+      : null;
+
     const overlapsHtml = overlaps.length > 0
       ? el('div', { class: 'no-print', style: { marginTop: '14px', padding: '12px 14px', background: 'var(--danger-soft)', border: '1px solid var(--danger)', color: 'var(--danger)', fontSize: '13px', fontWeight: '600', borderRadius: 'var(--radius)' } },
         `⚠ 與既有已開立對帳單重疊：${overlaps.map((o) => `${o.doc_no}（${o.period_start}~${o.period_end}）`).join('；')}。請確認期間，避免重複對帳。`)
@@ -419,7 +451,9 @@ export async function renderStatements(element, params) {
           ),
         ),
         summaryGrid,
+        draftBanner,
         overlapsHtml,
+        entriesHtml,
         returnsHtml,
         rows.length === 0
           ? el('div', { class: 'empty-state', style: { marginTop: '16px' } }, el('div', { class: 'empty-state-desc' }, '此期間無交易明細。'))

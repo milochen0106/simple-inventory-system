@@ -3,8 +3,9 @@
 // 不得自行寫一套金額演算法。金額一律台幣整數分；原幣別備註欄不參與計算。
 import { api } from '../lib/api.mjs';
 import {
-  el, twdMoney, lineItemCell, confirmDialog,
+  el, twdMoney, lineItemCell, confirmDialog, alertDialog, partyOptionLabel,
 } from '../lib/dom.mjs';
+import { canWrite } from '../lib/role.mjs';
 import {
   lineAmount, taxOf, apportion, divHalfUp, decimalPlaces, parseAmountOrThrow,
 } from '../../shared/domain.mjs';
@@ -187,7 +188,7 @@ export async function renderPurchases(element, params) {
     el('div', { class: 'toolbar-group' }, el('span', { class: 'toolbar-label' }, '排序'), sortSelect),
     clearBtn,
     el('div', { class: 'toolbar-spacer' }),
-    el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/purchases/new'; } }, '+ 新增進貨'),
+    ...(canWrite() ? [el('button', { class: 'btn btn-primary', onclick: () => { location.hash = '#/purchases/new'; } }, '+ 新增進貨')] : []),
   );
 
   const tableWrap = el('div', { id: 'purchases-table-wrap' });
@@ -199,7 +200,7 @@ export async function renderPurchases(element, params) {
     try {
       const suppliers = await api.get('/api/suppliers?includeInactive=true');
       for (const s of suppliers) {
-        supplierSelect.appendChild(el('option', { value: String(s.id) }, s.name));
+        supplierSelect.appendChild(el('option', { value: String(s.id) }, partyOptionLabel(s)));
       }
     } catch {
       // 篩選器失敗不阻擋主列表
@@ -349,7 +350,7 @@ export async function renderPurchaseForm(element, params) {
 
   const supplierSelect = el('select', { required: true, 'aria-label': '選擇供應商' },
     el('option', { value: '' }, '請選擇供應商'),
-    ...suppliers.map((s) => el('option', { value: s.id }, s.name)),
+    ...suppliers.map((s) => el('option', { value: s.id }, partyOptionLabel(s))),
   );
   const dateInput = el('input', { type: 'date', value: isNew ? today : '', style: { width: '160px' } });
 
@@ -677,10 +678,11 @@ export async function renderPurchaseForm(element, params) {
       submitting = true;
       submitBtn.disabled = true;
       try {
-        if (isNew) {
-          await api.post('/api/purchases', formData, { 'Idempotency-Key': idempotencyKey });
-        } else {
-          await api.put(`/api/purchases/${params.id}`, formData);
+        const saved = isNew
+          ? await api.post('/api/purchases', formData, { 'Idempotency-Key': idempotencyKey })
+          : await api.put(`/api/purchases/${params.id}`, formData);
+        if (saved?.warnings?.length) {
+          await alertDialog({ title: '草稿對帳單提示', message: saved.warnings.join('\n') });
         }
         location.hash = '#/purchases';
       } catch (err) {
@@ -739,7 +741,7 @@ export async function renderPurchaseForm(element, params) {
     el('div', { class: 'form-section' },
       el('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', gap: '12px', flexWrap: 'wrap' } },
         el('h3', { class: 'form-section-title', style: { margin: 0, padding: 0, border: 'none' } }, '進貨明細（單價台幣）'),
-        el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項'),
+        ...(canWrite() ? [el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => addItemRow() }, '+ 新增品項')] : []),
       ),
       el('div', { class: 'line-item-header purchase-line-item-header' },
         el('span', {}, '商品'),
@@ -758,7 +760,7 @@ export async function renderPurchaseForm(element, params) {
     el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px' } },
       deleteBtn,
       el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { location.hash = '#/purchases'; } }, '取消'),
-      submitBtn,
+      ...(canWrite() ? [submitBtn] : []),
     ),
   );
 

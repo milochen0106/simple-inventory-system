@@ -557,3 +557,24 @@ export function deleteParty(db, kind, id) {
     writeAudit(db, { action: 'delete', table, recordId: id, before, after: null });
   });
 }
+
+/**
+ * L5：同名或同統編的既有主檔（警示用，不阻擋建立）。
+ * excludeId 供編輯時排除自己；統編空白不比對。
+ */
+export function findPartyDuplicates(db, kind, { name, tax_id, excludeId = null } = {}) {
+  const table = partyTable(kind);
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  const trimmedTaxId = typeof tax_id === 'string' ? tax_id.trim() : '';
+  if (!trimmedName && !trimmedTaxId) return [];
+  const rows = db.prepare(
+    `select id, name, tax_id, is_active from ${table} where (name = ? or (? != '' and tax_id = ?))`,
+  ).all(trimmedName, trimmedTaxId, trimmedTaxId);
+  return rows
+    .filter((row) => excludeId == null || Number(row.id) !== Number(excludeId))
+    .map((row) => ({
+      ...row,
+      same_name: trimmedName !== '' && row.name === trimmedName,
+      same_tax_id: trimmedTaxId !== '' && row.tax_id === trimmedTaxId,
+    }));
+}
