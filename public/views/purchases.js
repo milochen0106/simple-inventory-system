@@ -3,7 +3,7 @@
 // 不得自行寫一套金額演算法。金額台幣整數分、到岸單位成本整數毫分（M4）；原幣別備註欄不參與計算。
 import { api } from '../lib/api.mjs';
 import {
-  el, twdMoney, lineItemCell, confirmDialog, alertDialog, partyOptionLabel,
+  el, twdMoney, unitCost, lineItemCell, confirmDialog, alertDialog, partyOptionLabel,
 } from '../lib/dom.mjs';
 import { canWrite } from '../lib/role.mjs';
 import {
@@ -93,6 +93,11 @@ export function buildPurchaseTotals(form) {
     total_cost_twd: subtotalTwd + overheadTwd,
     lines,
   };
+}
+
+/** 到岸單位成本顯示：NT$ 4 位小數；reader（不可寫入角色）一律遮蔽。 */
+export function purchaseLandedCostLabel(milli, canViewCost = canWrite()) {
+  return canViewCost && Number.isSafeInteger(milli) ? unitCost(milli) : '—';
 }
 
 /** 驗證進貨表單，回傳 { ok, errors }。金額欄位一律台幣分。 */
@@ -455,6 +460,11 @@ export async function renderPurchaseForm(element, params) {
     const unitSelect = el('select', { disabled: true, 'aria-label': '單位（進貨固定 pcs）' },
       el('option', { value: 'pcs' }, 'pcs（每個）')
     );
+    const landedCostDisplay = el('span', {
+      class: 'mono purchase-landed-cost',
+      style: { fontSize: '13px', textAlign: 'right' },
+      'aria-label': '到岸單位成本',
+    }, purchaseLandedCostLabel(item.landed_unit_cost_milli));
     const amountDisplay = el('span', { class: 'mono line-item-subtotal', style: { fontSize: '13px', textAlign: 'right' } }, '0.00');
     const removeBtn = el('button', {
       type: 'button',
@@ -473,6 +483,7 @@ export async function renderPurchaseForm(element, params) {
       lineItemCell('單價 (TWD)', priceInput),
       lineItemCell('提示', setHint),
       lineItemCell('單位', unitSelect),
+      lineItemCell('到岸單位成本 (TWD/個)', landedCostDisplay),
       lineItemCell('小計 (TWD)', amountDisplay),
       el('div', { class: 'line-item-actions' }, removeBtn),
     );
@@ -483,6 +494,7 @@ export async function renderPurchaseForm(element, params) {
       unit_price_twd: item.unit_price_twd != null ? centsToInput(item.unit_price_twd) : '',
       price_unit: 'pcs',
       priceInput,
+      landedCostDisplay,
     };
 
     function selectedProduct() {
@@ -590,8 +602,18 @@ export async function renderPurchaseForm(element, params) {
       setTotal('t-tax', twdMoney(t.tax_twd));
       setTotal('t-total', twdMoney(t.total_twd));
       setTotal('t-cost', twdMoney(t.total_cost_twd));
+      itemsRows.forEach((row, i) => {
+        if (row.landedCostDisplay) {
+          row.landedCostDisplay.textContent = Number(row.qty) > 0
+            ? purchaseLandedCostLabel(t.lines[i]?.landed_unit_cost_milli)
+            : '—';
+        }
+      });
     } catch {
       ['t-sub', 't-tax', 't-total', 't-cost'].forEach((k) => setTotal(k, '—'));
+      itemsRows.forEach((row) => {
+        if (row.landedCostDisplay) row.landedCostDisplay.textContent = '—';
+      });
     }
   }
 
@@ -763,6 +785,7 @@ export async function renderPurchaseForm(element, params) {
         el('span', {}, '單價 (TWD)'),
         el('span', { style: { fontSize: '12px', color: 'var(--muted)' } }, '換算提示'),
         el('span', {}, '單位'),
+        el('span', { style: { textAlign: 'right' } }, '到岸單位成本 (TWD/個)'),
         el('span', { style: { textAlign: 'right' } }, '小計 (TWD)'),
         el('span', {}, ''),
       ),

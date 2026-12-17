@@ -444,12 +444,13 @@ export async function renderProductDetail(element, params) {
         })] : []),
 
         sectionWithTable('歷史進價',
-          ['日期', '供應商', '數量', '單價 (TWD)'],
+          ['日期', '供應商', '數量', '單價 (TWD)', '到岸單位成本 (TWD/個)'],
           [...(history.purchases ?? [])].reverse().map((p) => [
             p.date,
             p.supplier_name,
             { text: `${p.qty} (${p.price_unit})`, numeric: true },
             { text: p.unit_price_twd == null ? '—' : twdMoney(p.unit_price_twd), numeric: true },
+            { text: unitCost(p.unit_cost_milli), numeric: true },
           ]),
           '尚無進貨紀錄。'
         ),

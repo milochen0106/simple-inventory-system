@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildProductRows, buildProductListQuery } from '../public/views/products.js';
-import { buildPurchaseTotals, validatePurchaseForm, buildPurchaseListQuery, purchaseRowClass } from '../public/views/purchases.js';
+import {
+  buildPurchaseTotals, validatePurchaseForm, buildPurchaseListQuery, purchaseRowClass,
+  purchaseLandedCostLabel,
+} from '../public/views/purchases.js';
 import { buildSaleTotals, validateSaleForm, buildSaleListQuery, saleRowClass } from '../public/views/sales.js';
 import { buildPartySummary, buildPartyRows, buildPartyPayload } from '../public/views/_party.js';
 import { statementUrl, groupRowsForPrint, buildStatementSummaryCards } from '../public/views/statements.js';
@@ -87,6 +90,14 @@ test('buildPurchaseTotals excludes tax from cost for overseas imports', () => {
     items: [{ qty: 100, unit_price_twd: 430, price_unit: 'pcs' }] });
   assert.equal(t.tax_twd, 0);
   assert.equal(t.total_cost_twd, 43000);
+});
+
+test('purchase landed unit cost displays NT$ 4 decimals and masks reader', () => {
+  assert.equal(purchaseLandedCostLabel(5062500, true), 'NT$50.6250');
+  assert.equal(purchaseLandedCostLabel(30400, true), 'NT$0.3040');
+  assert.equal(purchaseLandedCostLabel(5062500, false), '—');
+  assert.equal(purchaseLandedCostLabel(null, true), '—');
+  assert.equal(purchaseLandedCostLabel(undefined, true), '—');
 });
 
 test('form rejects a line with qty 0 before sending', () => {
