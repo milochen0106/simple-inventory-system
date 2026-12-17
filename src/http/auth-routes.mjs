@@ -27,12 +27,18 @@ import {
 
 const SESSION_COOKIE = 'session';
 
-/** 從 Cookie 標頭解析工作階段 token。 */
+/** 從 Cookie 標頭解析工作階段 token。畸形跳脫視為無 token（F-1，不可 crash）。 */
 export function parseSessionCookie(req) {
   const header = req.headers?.cookie ?? '';
-  for (const part of header.split(';')) {
+  for (const part of String(header).split(';')) {
     const [key, ...rest] = part.trim().split('=');
-    if (key === SESSION_COOKIE) return decodeURIComponent(rest.join('='));
+    if (key === SESSION_COOKIE) {
+      try {
+        return decodeURIComponent(rest.join('='));
+      } catch {
+        return null;
+      }
+    }
   }
   return null;
 }

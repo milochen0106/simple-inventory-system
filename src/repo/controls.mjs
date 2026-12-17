@@ -379,8 +379,20 @@ export function detectAnomalies(db, kind, payload = {}, { today = todayTaipei() 
       if ((data.paid === 1 || data.paid === true)) out.push(...missingMethodAnomaly(data, '銷貨收款'));
       return out;
     }
-    case 'return':
-      return dateAnomalies(data.date, '退貨單', today);
+    case 'return': {
+      const out = dateAnomalies(data.date, '退貨單', today);
+      // 無原單退貨一律警示確認（備註必填、稽核留痕）；歷史量/價上限與
+      // admin 超限規則在 repo 層 assertNoOriginalReturnAllowed 把關。
+      if (data.original_doc_id == null || data.original_doc_id === '') {
+        out.push({
+          code: 'NO_ORIGINAL_RETURN',
+          label: '無原單退貨',
+          message: '退貨未連結原單據，無法自動核對可退數量與單價；'
+            + '數量與單價不得超過與該對象的歷史交易上限，超限僅管理者可建立',
+        });
+      }
+      return out;
+    }
     case 'adjustment':
       return dateAnomalies(data.date, '庫存調整單', today);
     case 'payment':

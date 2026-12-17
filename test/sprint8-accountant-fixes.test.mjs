@@ -70,7 +70,9 @@ test('L3 statement and ledger entries reconcile opening to closing (hand calc)',
     type: 'customer', party_id: customerId, start: '2026-10-26', end: '2026-11-25',
   });
   assert.equal(preview.totals.opening_balance, 75000);
-  assert.equal(preview.totals.gross, 52500);
+  // Batch1 B組：totals.gross 扣退貨（52500-10500），扣退貨前保留 docs_gross。
+  assert.equal(preview.totals.gross, 42000);
+  assert.equal(preview.totals.docs_gross, 52500);
   assert.equal(preview.totals.returns_gross, 10500);
   assert.equal(preview.totals.payments_total, 20000);
   assert.equal(preview.totals.closing_balance, 97000);
@@ -305,14 +307,9 @@ test('E1/E3/E4 HTTP: audit admin-only, reader CSV masking, formula guard, instan
     assert.equal((await operator(`${baseUrl}/api/settings/audit`)).status, 403);
     assert.equal((await admin(`${baseUrl}/api/settings/audit`)).status, 200);
 
-    // E1：reader 進貨 CSV 成本欄全遮蔽（關稅/運費/原幣/匯率/單價/已付）。
-    const readerCsv = await (await reader(`${baseUrl}/api/settings/csv/export?type=purchases`)).text();
-    const [headerLine, rowLine] = readerCsv.replace(/^\uFEFF/, '').split('\r\n');
-    const headers = headerLine.split(',');
-    const cells = rowLine.split(',');
-    for (const field of ['customs_duty_twd', 'freight_twd', 'unit_price_twd', 'paid_amount_twd', 'source_amount', 'source_exchange_rate']) {
-      assert.equal(cells[headers.indexOf(field)], '', `${field} 應遮蔽`);
-    }
+    // B-07（batch1 A組）：全量 CSV 匯出（含個資/成本）限 admin/operator，reader 403。
+    assert.equal((await reader(`${baseUrl}/api/settings/csv/export?type=purchases`)).status, 403);
+    assert.equal((await reader(`${baseUrl}/api/settings/csv/export?type=customers`)).status, 403);
     const adminCsv = await (await admin(`${baseUrl}/api/settings/csv/export?type=purchases`)).text();
     assert.match(adminCsv, /98000/);
     assert.match(adminCsv, /60000/);

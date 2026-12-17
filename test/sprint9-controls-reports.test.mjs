@@ -441,11 +441,14 @@ test('F2/F3 repo: payments summary, valuation and flow reconcile with hand calc'
     assert.equal(section.items_amount_twd, section.net_twd);
   }
   const flowA = flow.by_product.find((r) => r.product_id === aId);
+  // Batch1 B組：零件銷貨量含 set 扣料（直接 20＋set 10 組×2＝40），
+  // 金額仍僅直接銷貨 40000（不分攤 set 售價）；扣料量另列揭露。
   assert.deepEqual(
     [flowA.purchase_qty, flowA.purchase_amount_twd, flowA.sales_qty, flowA.sales_amount_twd,
       flowA.sales_return_qty, flowA.adjustment_qty_delta],
-    [150, 165000, 20, 40000, 5, 10],
+    [150, 165000, 40, 40000, 5, 10],
   );
+  assert.equal(flowA.sales_component_qty, 20);
 
   // CSV 金額（元，2 位小數）與手算一致。
   const paymentsCsv = paymentsSummaryCsv(db, period);

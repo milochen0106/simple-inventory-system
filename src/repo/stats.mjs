@@ -23,6 +23,19 @@ function optionalText(value) {
 export function dashboard(db, today) {
   const { start, end, label } = periodFor(today);
 
+  // 期間退貨彙總（Batch1 B組）：總覽進/銷/毛利一律扣退貨後的淨額口徑，
+  // 退貨以退貨單日期歸屬期間（與銷貨/進貨單日期歸屬一致）。
+  const returnsAgg = db.prepare(`
+    select
+      coalesce(sum(case when type = 'sales_return' then subtotal_twd else 0 end), 0) as sr_net,
+      coalesce(sum(case when type = 'sales_return' then total_twd else 0 end), 0) as sr_gross,
+      coalesce(sum(case when type = 'sales_return' then cost_twd else 0 end), 0) as sr_cost,
+      coalesce(sum(case when type = 'purchase_return' then subtotal_twd else 0 end), 0) as pr_net,
+      coalesce(sum(case when type = 'purchase_return' then cost_twd else 0 end), 0) as pr_cost
+      from returns
+     where date >= ? and date <= ?
+  `).get(start, end);
+
   const purchases = db.prepare(`
     select coalesce(sum(subtotal_twd), 0) as net,
            coalesce(sum(total_cost_twd), 0) as net_twd,
@@ -30,7 +43,12 @@ export function dashboard(db, today) {
       from purchases
      where date >= ? and date <= ?
   `).get(start, end);
-  const p = { net: Number(purchases.net), net_twd: Number(purchases.net_twd), count: Number(purchases.count) };
+  const p = {
+    // net：進貨未稅扣進貨退貨未稅；net_twd：到岸總成本扣進退成本快照。
+    net: Number(purchases.net) - Number(returnsAgg.pr_net),
+    net_twd: Number(purchases.net_twd) - Number(returnsAgg.pr_cost),
+    count: Number(purchases.count),
+  };
 
   const sales = db.prepare(`
     select coalesce(sum(subtotal_twd), 0) as net,
@@ -39,16 +57,20 @@ export function dashboard(db, today) {
       from sales
      where date >= ? and date <= ?
   `).get(start, end);
-  const s = { net: Number(sales.net), gross: Number(sales.gross), count: Number(sales.count) };
+  const s = {
+    net: Number(sales.net) - Number(returnsAgg.sr_net),
+    gross: Number(sales.gross) - Number(returnsAgg.sr_gross),
+    count: Number(sales.count),
+  };
 
-  // 毛利：銷貨未稅淨額 − 該期間內 sale_items 的成本加總。
+  // 毛利：（銷貨未稅 − 銷退未稅）−（銷貨成本 − 銷退成本快照）。
   const profitRow = db.prepare(`
     select coalesce(sum(si.cost_twd), 0) as cost
       from sale_items si
       join sales s on s.id = si.sale_id
      where s.date >= ? and s.date <= ?
   `).get(start, end);
-  const cost = Number(profitRow.cost);
+  const cost = Number(profitRow.cost) - Number(returnsAgg.sr_cost);
 
   const grossProfit = s.net - cost;
   const margin = s.net === 0 ? 0 : roundHalfUp((grossProfit / s.net) * 10000) / 100;

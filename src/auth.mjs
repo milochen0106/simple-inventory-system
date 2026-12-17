@@ -14,6 +14,7 @@ export const ABSOLUTE_MAX_MS = 24 * 60 * 60 * 1000;
 export const MAX_FAILED_ATTEMPTS = 5;
 export const LOCK_MINUTES = 15;
 export const MIN_PASSWORD_LENGTH = 8;
+export const MAX_PASSWORD_LENGTH = 256;
 
 const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
@@ -38,6 +39,9 @@ function validatePassword(password) {
   if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
     throw new AppError(`密碼長度至少 ${MIN_PASSWORD_LENGTH} 字元。`, 'BAD_REQUEST');
   }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    throw new AppError(`密碼長度不可超過 ${MAX_PASSWORD_LENGTH} 字元。`, 'BAD_REQUEST');
+  }
   return password;
 }
 
@@ -57,6 +61,7 @@ export function hashPassword(password, saltHex = null) {
 
 /** 定時安全比較密碼；雜湊格式異常時一律視為不符（不洩漏原因）。 */
 export function verifyPassword(password, saltHex, hashHex) {
+  if (typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH) return false;
   try {
     const expected = Buffer.from(String(hashHex), 'hex');
     const actual = scryptSync(String(password), Buffer.from(String(saltHex), 'hex'), HASH_BYTES, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
@@ -65,6 +70,10 @@ export function verifyPassword(password, saltHex, hashHex) {
     return false;
   }
 }
+
+// 帳號不存在/停用時跑一次等成本 scrypt，避免以回應時間洩漏帳號存在性。
+const DUMMY_SALT_HEX = '00'.repeat(SALT_BYTES);
+const DUMMY_HASH_HEX = '00'.repeat(HASH_BYTES);
 
 /** 工作階段 token 的 SHA-256（hex）；token 本身絕不存入資料庫。 */
 export function hashToken(token) {
@@ -202,6 +211,7 @@ export function login(db, { username, password }) {
   const generic = new AppError('帳號或密碼錯誤。', 'UNAUTHORIZED');
 
   if (!user || Number(user.is_active) !== 1) {
+    verifyPassword(password ?? '', DUMMY_SALT_HEX, DUMMY_HASH_HEX);
     writeAudit(db, { action: 'login_failed', table: 'users', recordId: user?.id ?? null, note: `登入失敗：${user ? '帳號已停用' : '帳號不存在'}（${name}）。`, userId: user?.id ?? null });
     throw generic;
   }
@@ -263,7 +273,8 @@ export function validateSession(db, token) {
   }
 
   const newExpires = Math.min(now + IDLE_TIMEOUT_MS, createdAt + ABSOLUTE_MAX_MS);
-  if (Date.parse(row.last_seen_at) <= now - 60 * 1000 || newExpires !== expiresAt) {
+  // 只在 last_seen 超過 60 秒未更新時寫回，避免每請求一次 UPDATE+fsync（中-3）。
+  if (Date.parse(row.last_seen_at) <= now - 60 * 1000) {
     db.prepare('update sessions set last_seen_at = ?, expires_at = ? where id = ?')
       .run(new Date(now).toISOString(), new Date(newExpires).toISOString(), row.id);
   }
@@ -300,12 +311,27 @@ export function changePassword(db, userId, { currentPassword, newPassword }, cur
   const user = getUserById(db, userId);
   if (!user) throw new AppError('找不到此使用者。', 'NOT_FOUND', { userId });
   if (!verifyPassword(currentPassword ?? '', user.salt, user.password_hash)) {
+    // 持 session 線上猜目前密碼比照登入鎖定：累計失敗，達上限鎖帳並撤銷全部 session。
+    const failed = Number(user.failed_attempts) + 1;
+    tx(db, () => {
+      if (failed >= MAX_FAILED_ATTEMPTS) {
+        const lockedUntil = new Date(Date.now() + LOCK_MINUTES * 60 * 1000).toISOString();
+        db.prepare('update users set failed_attempts = ?, locked_until = ?, updated_at = ? where id = ?')
+          .run(failed, lockedUntil, nowIso(), userId);
+        revokeAllSessions(db, userId);
+        writeAudit(db, { action: 'lock', table: 'users', recordId: userId, note: `變更密碼時目前密碼連續錯誤 ${failed} 次，帳號鎖定 ${LOCK_MINUTES} 分鐘並撤銷全部工作階段。`, userId });
+      } else {
+        db.prepare('update users set failed_attempts = ?, updated_at = ? where id = ?')
+          .run(failed, nowIso(), userId);
+        writeAudit(db, { action: 'login_failed', table: 'users', recordId: userId, note: `變更密碼失敗：目前密碼錯誤（連續 ${failed} 次）。`, userId });
+      }
+    });
     throw new AppError('目前密碼錯誤。', 'UNAUTHORIZED');
   }
   validatePassword(newPassword);
   const { hash, salt } = hashPassword(newPassword);
   tx(db, () => {
-    db.prepare('update users set password_hash = ?, salt = ?, password_must_change = 0, updated_at = ? where id = ?')
+    db.prepare('update users set password_hash = ?, salt = ?, password_must_change = 0, failed_attempts = 0, locked_until = NULL, updated_at = ? where id = ?')
       .run(hash, salt, nowIso(), userId);
     revokeAllSessions(db, userId, currentSessionId ?? null);
     writeAudit(db, { action: 'update', table: 'users', recordId: userId, note: '使用者自行變更密碼，並撤銷其他工作階段。', userId });

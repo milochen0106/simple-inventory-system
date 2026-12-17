@@ -37,12 +37,14 @@ export function buildStatementSummaryCards({ rows = [], totals = {} } = {}, type
   const paidLabel = type === 'supplier' ? '已付款' : '已收款';
   const balanceLabel = type === 'supplier' ? '應付餘額' : '應收餘額';
   const balance = Number(totals.closing_balance ?? totals.balance ?? 0);
+  // 新口徑 totals.net/gross 已扣退貨（有 docs_gross）；舊快照維持原標籤。
+  const netSuffix = totals.docs_gross != null ? '（扣退貨）' : '';
   // 全台幣化：供應商與客戶對帳單一律台幣分。
   return [
     { label: '單據數', value: String(docCount), tone: '' },
-    { label: '未稅金額', value: twdMoney(totals.net ?? 0), tone: '' },
+    { label: `未稅金額${netSuffix}`, value: twdMoney(totals.net ?? 0), tone: '' },
     { label: '稅額', value: twdMoney(totals.tax ?? 0), tone: '' },
-    { label: '含稅金額', value: twdMoney(totals.gross ?? 0), tone: '' },
+    { label: `含稅金額${netSuffix}`, value: twdMoney(totals.gross ?? 0), tone: '' },
     { label: paidLabel, value: twdMoney(totals.paid ?? 0), tone: '' },
     { label: balanceLabel, value: twdMoney(balance), tone: balance > 0 ? 'danger' : '' },
   ];
@@ -388,7 +390,7 @@ export async function renderStatements(element, params) {
     const returnsHtml = returnRows.length > 0
       ? el('div', { style: { marginTop: '14px' } },
         el('h4', { style: { margin: '0 0 8px', fontSize: '14px' } },
-          `期間退貨（合計 ${twdMoney(totals.returns_gross ?? 0)}，待處理 ${twdMoney(totals.pending_returns ?? 0)}；沖抵已反映於已收／已付，不重複扣減）`),
+          `期間退貨（合計 ${twdMoney(totals.returns_gross ?? 0)}，待處理 ${twdMoney(totals.pending_returns ?? 0)}；已自上方合計扣減；沖抵亦反映於已收／已付，餘額不重複扣減）`),
         el('div', { class: 'table-wrap' }, el('table', {},
           el('thead', {}, el('tr', {},
             el('th', {}, '退貨單號'), el('th', {}, '日期'),
@@ -407,7 +409,7 @@ export async function renderStatements(element, params) {
     const entriesHtml = entries.length > 0
       ? el('div', { style: { marginTop: '14px' } },
         el('h4', { style: { margin: '0 0 8px', fontSize: '14px' } },
-          `往來流水（期初 ${twdMoney(totals.opening_balance ?? 0)} ＋ 本期單據 ${twdMoney(totals.gross ?? 0)} － 退貨 ${twdMoney(totals.returns_gross ?? 0)} － ${kind === 'customer' ? '收款' : '付款'} ${twdMoney(totals.payments_total ?? 0)}${Number(totals.refunds_total ?? 0) > 0 ? ` ＋ 退款 ${twdMoney(totals.refunds_total)}` : ''} ＝ 期末 ${twdMoney(totals.closing_balance ?? totals.balance ?? 0)}）`),
+          `往來流水（期初 ${twdMoney(totals.opening_balance ?? 0)} ＋ 本期單據 ${twdMoney(totals.docs_gross ?? totals.gross ?? 0)} － 退貨 ${twdMoney(totals.returns_gross ?? 0)} － ${kind === 'customer' ? '收款' : '付款'} ${twdMoney(totals.payments_total ?? 0)}${Number(totals.refunds_total ?? 0) > 0 ? ` ＋ 退款 ${twdMoney(totals.refunds_total)}` : ''} ＝ 期末 ${twdMoney(totals.closing_balance ?? totals.balance ?? 0)}）`),
         el('div', { class: 'table-wrap' }, el('table', {},
           el('thead', {}, el('tr', {},
             el('th', {}, '日期'), el('th', {}, '類型'), el('th', {}, '單號'),

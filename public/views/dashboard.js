@@ -34,8 +34,8 @@ export function buildDashboardCards(d) {
   const purchaseNetTwd = purchases.net_twd;
 
   return [
-    { label: '進貨總額', periodLabel: label, range, value: purchaseNetTwd == null ? '—' : twdMoney(purchaseNetTwd), subtitle: `${purchases.count} 筆進貨（未稅，台幣總成本）`, tone: '' },
-    { label: '銷貨總額', periodLabel: label, range, value: twdMoney(sales.net), subtitle: `${sales.count} 筆銷貨（未稅）`, tone: 'is-accent' },
+    { label: '進貨總額', periodLabel: label, range, value: purchaseNetTwd == null ? '—' : twdMoney(purchaseNetTwd), subtitle: `${purchases.count} 筆進貨（未稅，台幣總成本，扣進貨退貨）`, tone: '' },
+    { label: '銷貨總額', periodLabel: label, range, value: twdMoney(sales.net), subtitle: `${sales.count} 筆銷貨（未稅，扣銷貨退貨）`, tone: 'is-accent' },
     { label: '毛利', periodLabel: label, range, value: gross_profit == null ? '—' : twdMoney(gross_profit), subtitle: margin == null ? '毛利率 —' : `毛利率 ${margin}%`, tone: gross_profit != null && gross_profit < 0 ? 'is-danger' : '' },
     { label: '本期銷貨未收', periodLabel: label, range, value: twdMoney(receivable), subtitle: `本期銷貨未收（含稅）；全部未收 ${twdMoney(receivable_all ?? receivable)}`, tone: Number(receivable) > 0 ? 'is-warn' : '' },
   ];

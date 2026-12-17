@@ -44,13 +44,15 @@ export async function render(element) {
         )),
       ))),
     ));
+    // 冪等鍵：頁面開啟時產生，失敗重試沿用；成功後 render 產生新鍵。
+    const idempotencyKey = crypto.randomUUID();
     const save = el('button', { class: 'btn btn-primary', onclick: async () => {
       error.hidden = true;
       const delta = Number(qty.value);
       const payload = { product_id: Number(picker.getProduct()?.id ?? 0), date: date.value, qty_delta: delta, reason: reason.value, note: note.value };
       if (delta > 0) payload.unit_cost_milli = mulHalfUp(Number(cost.value), 100000); // NT$ → 毫分
-      try { await api.post('/api/inventory-adjustments', payload); render(element); }
-      catch (err) { error.textContent = err.message || '新增調整失敗'; error.hidden = false; }
+      try { save.disabled = true; await api.post('/api/inventory-adjustments', payload, { 'Idempotency-Key': idempotencyKey }); render(element); }
+      catch (err) { save.disabled = false; error.textContent = err.message || '新增調整失敗'; error.hidden = false; }
     } }, '新增庫存調整');
     const form = el('section', { class: 'form-section' },
       el('h2', { class: 'form-section-title' }, '期初庫存與盤點調整'),

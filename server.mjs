@@ -7,7 +7,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter } from './src/http/router.mjs';
@@ -29,7 +29,7 @@ import * as reportsRepo from './src/repo/reports.mjs';
 import * as customerPricesRepo from './src/repo/customer-prices.mjs';
 import * as attachmentsRepo from './src/repo/attachments.mjs';
 import * as printRepo from './src/repo/print.mjs';
-import { startAutoBackupScheduler } from './src/backup.mjs';
+import { reconcileAttachmentsOnStartup, startAutoBackupScheduler } from './src/backup.mjs';
 import { detectSeedData } from './src/seed.mjs';
 
 // 檢查 node:sqlite 是否可用（需要 Node.js v22+）
@@ -84,7 +84,30 @@ export function createApp({ db }) {
   createRoutes({ router, repo, db });
   createAuthRoutes({ router, db });
 
+  // F-1：handler 最外層例外邊界。守門段（router/cookie/session/DB）任何例外
+  // 都回 500 通用錯誤，不可成為 unhandled rejection 打掛程序。
   return async (req, res) => {
+    try {
+      await handleRequest(req, res);
+    } catch (err) {
+      sendError(res, err);
+    }
+  };
+
+  async function handleRequest(req, res) {
+    // 安全標頭：API 回應含帳務資料，不可被快取/框入/嗅探。
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    if (String(req.url ?? '').startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    // Host 守門（DNS rebinding 防護）：本機服務只接受 loopback Host。
+    if (!isLoopbackHost(req.headers.host)) {
+      sendJson(res, 403, { error: '拒絕非本機來源存取。' });
+      return;
+    }
     const origin = req.headers.origin;
     if (origin && !isAllowedLocalOrigin(origin, req.headers.host)) {
       sendJson(res, 403, { error: '拒絕跨來源存取本機進銷存資料。' });
@@ -97,7 +120,7 @@ export function createApp({ db }) {
       return;
     }
 
-    const pathname = req.url.split('?')[0];
+    const pathname = String(req.url ?? '/').split('?')[0];
 
     // D1：/api/* 驗證守門（唯一分派點）。未登入回 401、權限不足回 403；
     // 401（無工作階段／逾時）不寫稽核，避免前端探測造成紀錄氾濫，
@@ -162,12 +185,16 @@ export function createApp({ db }) {
         ? ['admin', 'operator', 'reader']
         : ['admin', 'operator']);
       if (!roles.includes(req.user.role)) {
-        writeAudit(db, {
-          action: 'forbidden',
-          table: 'api',
-          note: `${req.method} ${pathname}：角色 ${req.user.role} 無權限。`,
-          userId: req.user.id,
-        });
+        try {
+          writeAudit(db, {
+            action: 'forbidden',
+            table: 'api',
+            note: `${req.method} ${pathname}：角色 ${req.user.role} 無權限。`,
+            userId: req.user.id,
+          });
+        } catch (err) {
+          console.error('403 稽核寫入失敗（不影響拒絕回應）：', err);
+        }
         sendJson(res, 403, { error: '此帳號沒有執行此操作的權限。' });
         return;
       }
@@ -197,7 +224,18 @@ export function createApp({ db }) {
     }
 
     sendJson(res, 404, { error: '找不到此路徑' });
-  };
+  }
+}
+
+/** Host 標頭是否為 loopback（127.0.0.1/localhost/::1，可帶 port）。 */
+function isLoopbackHost(hostHeader) {
+  if (!hostHeader) return false;
+  try {
+    const { hostname } = new URL(`http://${hostHeader}`);
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+  } catch {
+    return false;
+  }
 }
 
 /** 只允許同一個 loopback origin，避免任意網站讀寫 localhost API。 */
@@ -235,7 +273,7 @@ function sendStaticFile(res, target) {
 
 /** 提供靜態檔，防止路徑遍歷。 */
 function serveStatic(req, res) {
-  let pathname = req.url.split('?')[0];
+  let pathname = String(req.url ?? '/').split('?')[0];
   if (pathname === '/') pathname = '/index.html';
 
   // 共用錯誤類別（瀏覽器載入 /shared/domain.mjs 時會依賴 /src/errors.mjs）
@@ -251,8 +289,17 @@ function serveStatic(req, res) {
   const relPath = isShared ? pathname.slice('/shared/'.length) : pathname.slice(1);
   const target = resolve(root, relPath);
 
-  // 路徑遍歷防護：解析後必須仍在根目錄內
-  if ((target.startsWith(root + sep) || target === root) && sendStaticFile(res, target)) {
+  // 路徑遍歷防護：解析後必須仍在根目錄內，且實體路徑（解 symlink 後）亦然。
+  let realTarget = null;
+  let realRoot = root;
+  try {
+    realTarget = realpathSync(target);
+    realRoot = realpathSync(root);
+  } catch { /* 檔案不存在，走 404 */ }
+  if (realTarget
+    && (realTarget.startsWith(realRoot + sep) || realTarget === realRoot)
+    && (target.startsWith(root + sep) || target === root)
+    && sendStaticFile(res, realTarget)) {
     return;
   }
 
@@ -271,6 +318,23 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
+let processGuardsInstalled = false;
+/**
+ * 全域例外防護（F-1）：未捕捉 rejection/exception 只記錄不退出，
+ * 避免單一壞請求或背景工作打掛整個本機服務。handler 本身已有例外邊界，
+ * 此為最後防線；錯誤仍完整寫入 console 供追蹤。
+ */
+export function installProcessGuards() {
+  if (processGuardsInstalled) return;
+  processGuardsInstalled = true;
+  process.on('unhandledRejection', (err) => {
+    console.error('未處理的 promise rejection（程序繼續運行）：', err);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('未捕捉的例外（程序繼續運行）：', err);
+  });
+}
+
 /** 啟動伺服器：EADDRINUSE 時重試 port+1，最多 MAX_PORT_RETRIES 次。 */
 export async function startServer({
   dbFile = resolve(__dirname, 'data', 'inventory.db'),
@@ -279,6 +343,10 @@ export async function startServer({
   autoBackup = true,
 } = {}) {
   const db = openDb(dbFile);
+
+  // N1 啟動對帳：還原/重設曾在 DB 交易與附件目錄切換之間中斷時，
+  // 依 pending marker/孤兒目錄補完成或回滾切換（警示由對帳函式輸出）。
+  reconcileAttachmentsOnStartup(db);
 
   // D8：冪等鍵保留至少 7 天，啟動時清除 30 天前紀錄。
   db.prepare("delete from idempotency_keys where created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')").run();
@@ -303,8 +371,22 @@ export async function startServer({
 
   // D14：自動備份排程（啟動檢查＋每小時檢查，滿 24 小時備份）。
   const backupTimer = autoBackup ? startAutoBackupScheduler(db) : null;
+  installProcessGuards();
   const app = createApp({ db });
   const server = createServer(app);
+  // DoS 基本防護：慢速標頭/慢速請求不可無限佔用連線（本機使用，門檻寬鬆；
+  // requestTimeout 須容納 1 GiB 還原上傳，故設 10 分鐘）。
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 600_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxHeadersCount = 100;
+  server.on('clientError', (err, socket) => {
+    // 畸形 HTTP 請求（壞標頭等）只斷該連線，不影響程序。
+    try {
+      if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      else socket.destroy();
+    } catch { /* 連線已斷 */ }
+  });
 
   let currentPort = port;
   let lastError;

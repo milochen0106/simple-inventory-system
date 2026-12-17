@@ -317,6 +317,19 @@ export function previewStatement(db, { type, party_id, start, end }) {
   `).all(returnType, party_id, startDate, endDate);
   totals.returns_gross = returnRows.reduce((sum, r) => sum + Number(r.total_twd), 0);
   totals.pending_returns = returnRows.reduce((sum, r) => sum + Number(r.pending_amount_twd), 0);
+  // Batch1 B組：totals.net/tax/gross（供應商另含 twd）為扣期間退貨後淨額，
+  // 與逐筆流水口徑一致；扣退貨前單據合計保留於 docs_net/docs_tax/docs_gross。
+  // paid/balance 維持單據口徑（paid 含退貨沖抵付款，balance = docs_gross − paid），
+  // 避免沖抵重複扣減；期末應收/應付以 closing_balance 為準。
+  totals.docs_net = totals.net;
+  totals.docs_tax = totals.tax;
+  totals.docs_gross = totals.gross;
+  totals.returns_net = returnRows.reduce((sum, r) => sum + Number(r.subtotal_twd), 0);
+  totals.returns_tax = returnRows.reduce((sum, r) => sum + Number(r.tax_twd), 0);
+  totals.net -= totals.returns_net;
+  totals.tax -= totals.returns_tax;
+  totals.gross -= totals.returns_gross;
+  if (type === 'supplier') totals.twd = totals.gross;
 
   // L3：逐筆流水（期初＋單據－退貨－收付款＋退款＝期末），列印同步顯示。
   const flow = partyEntries(db, type, party_id, { start: startDate, end: endDate });
@@ -439,7 +452,7 @@ export function setStatementStatus(db, id, status) {
           paid_date: today >= doc.date ? today : doc.date,
           method: '對帳單結清',
           note: `對帳單結清 ${stmt.doc_no}`,
-        });
+        }, { statement_id: stmt.id });
       }
     }
     if (status === 'void') {
@@ -449,11 +462,15 @@ export function setStatementStatus(db, id, status) {
   });
 }
 
-/** 刪除某對帳單自動建立的付款紀錄並同步單頭快取。 */
+/**
+ * 刪除某對帳單自動建立的付款紀錄並同步單頭快取。
+ * 以 statement_id 來源欄位精確比對（schema v15），不以備註文字比對：
+ * 手動付款即使備註恰為「對帳單結清 <doc_no>」也不會被誤刪。
+ */
 function removeStatementPayments(db, stmt) {
   const rows = db.prepare(
-    "select id, doc_type, doc_id, paid_date from payments where note = ?",
-  ).all(`對帳單結清 ${stmt.doc_no}`);
+    'select id, doc_type, doc_id, paid_date from payments where statement_id = ?',
+  ).all(stmt.id);
   // F1：關帳期間內的結清付款不可因作廢/刪除對帳單被移除。
   for (const row of rows) assertNotClosed(db, row.paid_date, '收付款');
   const affected = new Map();

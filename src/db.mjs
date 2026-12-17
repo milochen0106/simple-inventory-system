@@ -10,10 +10,10 @@ import { AppError } from './errors.mjs';
 import { getAuthUserId } from './auth-context.mjs';
 import { divHalfUp, mulHalfUp, normalizeProductKey, qtyToMilli } from '../shared/domain.mjs';
 import { computeDueDate, termsFromParty, todayTaipei } from './repo/payment-terms.mjs';
-import { createBackupBundle } from './backup-bundle.mjs';
+import { createBackupBundleWithReport } from './backup-bundle.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -184,6 +184,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
 
       if (current < 14) migrateV14(db, { fresh: current === 0 });
 
+      if (current < 15) migrateV15(db, { fresh: current === 0 });
+
       if (rebuildingV7 || rebuildingV11 || rebuildingV12) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
         if (violations.length > 0) {
@@ -200,6 +202,10 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
   } finally {
     if (rebuildingSetUnit || rebuildingV7 || rebuildingV11 || rebuildingV12) db.exec('PRAGMA foreign_keys = ON');
   }
+  // 啟動對帳（part3 M4）：sqlite_sequence 不得低於既有 id 與孤兒多型指向
+  // （已刪單據的付款/附件/退貨原單/對帳對象），否則新單據重用 id 會靜默串帳。
+  // 還原舊版程式產生的備份、或 sequence 曾遺失的 DB，開啟時在此自動抬升。
+  ensureSequenceFloors(db);
   if (v11Plan) {
     v11Plan.status = 'completed';
     v11Plan.completed_at = nowIso();
@@ -223,6 +229,85 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
 
 function hasColumn(db, table, column) {
   return db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+}
+
+/**
+ * 將各 AUTOINCREMENT 表的 sqlite_sequence 抬升至安全下限（只升不降）：
+ * max(既有最大 id, 孤兒多型指向的最大 id)。多型指向無外鍵，單據/對象刪除後
+ * 付款（payments.doc_id）、附件（attachments.doc_id）、退貨原單與對象
+ * （returns.original_doc_id/party_id）、對帳單對象（statements.party_id）、
+ * 沖抵付款（returns.offset_payment_id）、結清來源（payments.statement_id）
+ * 與稽核紀錄（audit_log.record_id）仍指向舊 id；sequence 若低於這些值，
+ * 新紀錄重用 id 即靜默繼承孤兒付款/附件（part3 M4）。
+ * 於 migrate（啟動）與還原交易內呼叫；回傳實際抬升的表名清單。
+ */
+export function ensureSequenceFloors(db) {
+  const hasSequence = db.prepare(
+    "select name from sqlite_master where type = 'table' and name = 'sqlite_sequence'",
+  ).get();
+  if (!hasSequence) return [];
+  const tables = db.prepare(
+    "select name from sqlite_master where type = 'table' and sql like '%AUTOINCREMENT%'",
+  ).all().map((row) => row.name);
+  const present = new Set(db.prepare(
+    "select name from sqlite_master where type = 'table'",
+  ).all().map((row) => row.name));
+  const floors = new Map();
+  const raise = (table, value) => {
+    const n = Number(value ?? 0);
+    if (Number.isFinite(n) && n > (floors.get(table) ?? 0)) floors.set(table, n);
+  };
+  for (const table of tables) {
+    if (hasColumn(db, table, 'id')) {
+      raise(table, db.prepare(`select max(id) as m from "${table}"`).get()?.m);
+    }
+  }
+  // [來源表, 指向欄位, 類型欄位, 類型值 -> 目標表]
+  const polymorphic = [
+    ['payments', 'doc_id', 'doc_type', { purchase: 'purchases', sale: 'sales' }],
+    ['attachments', 'doc_id', 'doc_type', { purchase: 'purchases', sale: 'sales', return: 'returns' }],
+    ['returns', 'original_doc_id', 'type', { sales_return: 'sales', purchase_return: 'purchases' }],
+    ['returns', 'party_id', 'type', { sales_return: 'customers', purchase_return: 'suppliers' }],
+    ['statements', 'party_id', 'type', { customer: 'customers', supplier: 'suppliers' }],
+  ];
+  for (const [source, column, typeColumn, targets] of polymorphic) {
+    if (!present.has(source) || !hasColumn(db, source, column) || !hasColumn(db, source, typeColumn)) continue;
+    for (const [typeValue, target] of Object.entries(targets)) {
+      if (!present.has(target)) continue;
+      raise(target, db.prepare(
+        `select max("${column}") as m from "${source}" where "${typeColumn}" = ?`,
+      ).get(typeValue)?.m);
+    }
+  }
+  const directRefs = [
+    ['returns', 'offset_payment_id', 'payments'],
+    ['payments', 'statement_id', 'statements'],
+  ];
+  for (const [source, column, target] of directRefs) {
+    if (!present.has(source) || !present.has(target) || !hasColumn(db, source, column)) continue;
+    raise(target, db.prepare(`select max("${column}") as m from "${source}"`).get()?.m);
+  }
+  if (present.has('audit_log') && hasColumn(db, 'audit_log', 'record_id')
+    && hasColumn(db, 'audit_log', 'table_name')) {
+    for (const row of db.prepare(
+      'select table_name, max(record_id) as m from audit_log group by table_name',
+    ).all()) {
+      if (tables.includes(row.table_name)) raise(row.table_name, row.m);
+    }
+  }
+  const current = new Map(db.prepare('select name, seq from sqlite_sequence').all()
+    .map((row) => [row.name, Number(row.seq)]));
+  const raised = [];
+  for (const table of tables) {
+    const floor = floors.get(table) ?? 0;
+    if (floor <= (current.get(table) ?? 0)) continue;
+    const updated = db.prepare('update sqlite_sequence set seq = ? where name = ?').run(floor, table);
+    if (!updated.changes) {
+      db.prepare('insert into sqlite_sequence (name, seq) values (?, ?)').run(table, floor);
+    }
+    raised.push(table);
+  }
+  return raised;
 }
 
 /** v4: immutable statement snapshots, CSV source idempotency, and stock adjustments. */
@@ -259,16 +344,21 @@ function migrateV4(db) {
   `);
 }
 
-/** 遷移前以 VACUUM INTO 備份檔案型資料庫；失敗時直接丟錯，遷移不執行。 */
+/**
+ * 遷移前備份檔案型資料庫；備份本身失敗（目錄不可寫等）時丟錯、遷移不執行。
+ * 但單一附件遺失/損壞不可擋住遷移（part3 M3）：降級備份明示缺檔後照常遷移，
+ * DB 本體（金額帳）仍有回復點。
+ */
 function backupBeforeMigration(db) {
   // 與手動／自動備份同一基準（見 backupBaseDir；測試時隔離到暫存目錄）。
   // Sprint 11 起遷移前備份同為 DB+附件 zip 包（v13 前無附件表時附件清單為空），
   // 確保成本毫分（v14）等遷移的回復點包含附件。
   const dir = join(backupBaseDir(), 'backups');
   const current = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-  const file = createBackupBundle(db, dir, { schemaVersion: current });
-  console.warn(`[遷移] 結構升級前已自動備份至 ${file}`);
-  return file;
+  const report = createBackupBundleWithReport(db, dir, { schemaVersion: current });
+  console.warn(`[遷移] 結構升級前已自動備份至 ${report.path}`);
+  if (report.warning) console.warn(`[遷移] 警示：${report.warning}（遷移照常進行）`);
+  return report.path;
 }
 
 /**
@@ -379,6 +469,51 @@ function migrateV14(db, { fresh = false } = {}) {
     table: 'settings',
     after: { schema_to: 14, milli_cost_columns: converted },
     note: 'schema v13→v14（Sprint 12）：單位成本改毫分整數（欄位 *_twd 改名 *_milli 並 ×1000 精確轉換）；金額帳與庫存量不變',
+  });
+}
+
+/**
+ * v14 → v15（Batch1 B組）：payments 新增 statement_id 來源欄位。
+ * 交易內執行、失敗整體回滾；檔案型 DB 遷移前已由 backupBeforeMigration
+ * 備份（DB+附件 zip 包）。對帳單作廢/刪除改以此欄位精確移除系統自動
+ * 結清付款，不再以備註文字比對（手動付款備註恰同文曾被誤刪）。
+ * 既有資料回填僅限可判定為系統建立者：method='對帳單結清'、備註為
+ * 「對帳單結清 <doc_no>」、該對帳單狀態 paid，且單據屬該對象與期間；
+ * 手動付款（方式為現金/匯款等）即使備註同文也不回填。
+ */
+function migrateV15(db, { fresh = false } = {}) {
+  if (!hasColumn(db, 'payments', 'statement_id')) {
+    db.exec('ALTER TABLE payments ADD COLUMN statement_id INTEGER');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_payments_statement ON payments (statement_id)');
+  const result = db.prepare(`
+    update payments
+       set statement_id = (
+         select s.id from statements s
+          where s.doc_no = substr(payments.note, length('對帳單結清 ') + 1)
+            and s.status = 'paid'
+            and (
+              (s.type = 'customer' and payments.doc_type = 'sale' and exists (
+                select 1 from sales d
+                 where d.id = payments.doc_id and d.customer_id = s.party_id
+                   and d.date >= s.period_start and d.date <= s.period_end))
+              or
+              (s.type = 'supplier' and payments.doc_type = 'purchase' and exists (
+                select 1 from purchases d
+                 where d.id = payments.doc_id and d.supplier_id = s.party_id
+                   and d.date >= s.period_start and d.date <= s.period_end))
+            )
+       )
+     where statement_id is null
+       and method = '對帳單結清'
+       and note like '對帳單結清 %'
+  `).run();
+  const backfilled = Number(result.changes ?? 0);
+  if (!fresh) writeAudit(db, {
+    action: 'migrate',
+    table: 'settings',
+    after: { schema_to: 15, statement_payments_backfilled: backfilled },
+    note: `schema v14→v15（Batch1 B組）：payments 新增 statement_id 來源欄位，回填系統對帳單結清付款 ${backfilled} 筆；手動付款不回填，金額與餘額不變`,
   });
 }
 

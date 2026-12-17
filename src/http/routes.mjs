@@ -7,7 +7,7 @@
 
 import { AppError } from '../errors.mjs';
 import { tx, writeAudit } from '../db.mjs';
-import { backupDb, getBackupSettings, pruneBackups, resetDb, resolveBackupDir, restoreDb, runAutoBackup } from '../backup.mjs';
+import { backupDbWithReport, getBackupSettings, pruneBackups, resetDb, resolveBackupDir, restoreDb, runAutoBackup } from '../backup.mjs';
 import { normalizeTaxRate } from '../repo/tax-rate.mjs';
 import { isValidTaxId } from '../repo/tax-id.mjs';
 import { normalizeInvoiceNo } from '../repo/invoice.mjs';
@@ -25,9 +25,9 @@ import {
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
 function csvField(value) {
   let s = value == null ? '' : String(value);
-  // E4：CSV 公式注入防護。字串欄位以 = + - @（可含前置空白）開頭時加單引號前綴，
+  // E4：CSV 公式注入防護。字串欄位以 = + - @ |（可含前置空白）開頭時加單引號前綴，
   // Excel 開啟不執行公式；純數字字串（如 -123）不是公式，不加前綴。
-  if (typeof value === 'string' && /^\s*[=+\-@]/.test(s) && !/^\s*[-+]\d+(\.\d+)?\s*$/.test(s)) {
+  if (typeof value === 'string' && /^\s*[=+\-@|]/.test(s) && !/^\s*[-+]\d+(\.\d+)?\s*$/.test(s)) {
     s = `'${s}`;
   }
   if (/[",\r\n]/.test(s)) {
@@ -353,7 +353,17 @@ export function readJsonBody(req) {
       if (overflow) return reject(tooLarge());
       const body = Buffer.concat(chunks).toString('utf8');
       if (!body.trim()) return resolve({});
-      try { resolve(JSON.parse(body)); } catch (err) { reject(err); }
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        return reject(new AppError('請求內容不是有效的 JSON。', 'BAD_REQUEST'));
+      }
+      // handler 一律以物件存取 body 欄位；null/陣列/純量回 400 而非 TypeError 500。
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return reject(new AppError('請求內容必須是 JSON 物件。', 'BAD_REQUEST'));
+      }
+      return resolve(parsed);
     });
     req.on('error', reject);
   });
@@ -362,6 +372,12 @@ export function readJsonBody(req) {
 /** 讀取有限大小的文字 body，避免 CSV 匯入無上限佔用記憶體。 */
 function readTextBody(req, maxBytes = 5 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume?.();
+      reject(new AppError('CSV 檔案不可超過 5 MB。', 'BAD_REQUEST'));
+      return;
+    }
     const chunks = [];
     let size = 0;
     let tooLarge = false;
@@ -388,6 +404,12 @@ function readTextBody(req, maxBytes = 5 * 1024 * 1024) {
 /** 讀取有限大小的原始 body（附件上傳）；超過上限回 413 並停止累積。 */
 function readRawBody(req, maxBytes) {
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.resume?.();
+      reject(new AppError('附件單檔不可超過 10 MB。', 'PAYLOAD_TOO_LARGE'));
+      return;
+    }
     const chunks = [];
     let size = 0;
     let overflow = false;
@@ -407,15 +429,32 @@ function readRawBody(req, maxBytes) {
   });
 }
 
-/** 回傳 JSON。 */
+/** 回傳 JSON。序列化失敗或回應已送出時不可再拋錯打掛程序（F-1）。 */
 export function sendJson(res, status, payload, extraHeaders = {}) {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
-    ...extraHeaders,
-  });
-  res.end(body);
+  if (res.writableEnded) return;
+  let body;
+  try {
+    body = JSON.stringify(payload, (key, value) => (
+      typeof value === 'bigint' ? value.toString() : value
+    ));
+  } catch (err) {
+    console.error('回應序列化失敗：', err);
+    status = 500;
+    body = JSON.stringify({ error: '系統發生錯誤，請重試。' });
+  }
+  try {
+    if (!res.headersSent) {
+      res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        ...extraHeaders,
+      });
+    }
+    res.end(body);
+  } catch (err) {
+    console.error('回應送出失敗：', err);
+    try { res.destroy?.(); } catch { /* 連線已斷 */ }
+  }
 }
 
 /** D6：解析 page/page_size 查詢參數（預設 1/50，上限 200，非法回 400）。 */
@@ -429,7 +468,9 @@ export function parsePagination(q) {
   };
   const page = parse(q.page, 1, 'page');
   const pageSize = parse(q.page_size, 50, 'page_size');
-  if (page < 1) throw new AppError('「page」必須是正整數。', 'BAD_REQUEST', { page: q.page });
+  if (page < 1 || page > 1000000) {
+    throw new AppError('「page」必須是 1–1000000 的整數。', 'BAD_REQUEST', { page: q.page });
+  }
   if (pageSize < 1 || pageSize > 200) {
     throw new AppError('「page_size」必須是 1–200 的整數。', 'BAD_REQUEST', { page_size: q.page_size });
   }
@@ -448,17 +489,20 @@ function stableStringify(value) {
 /**
  * D8：冪等建立。帶 Idempotency-Key 時，同鍵同內容回原回應（replay），
  * 同鍵不同內容 409；冪等紀錄與建立在同一交易內寫入。
- * createFn 回傳要放在 { data } 的結果。
+ * createFn 回傳要放在 { data } 的結果；opts.status 為建立成功狀態碼（預設 200）。
+ * hash 只算客戶端原始 body：伺服器寫回的 anomalies/credit_warnings 一律排除，
+ * 且呼叫端應把異常/信用確認放進 createFn 內，先查 replay 再確認（B-04）。
  */
-export function idempotentCreate(db, req, endpoint, body, createFn) {
+export function idempotentCreate(db, req, endpoint, body, createFn, { status = 200 } = {}) {
   const rawKey = req.headers?.['idempotency-key'];
-  if (rawKey == null || rawKey === '') return { status: 200, payload: { data: createFn() }, replay: false };
+  if (rawKey == null || rawKey === '') return { status, payload: { data: createFn() }, replay: false };
   const key = String(rawKey).trim();
   if (!key || key.length > 128) {
     throw new AppError('「Idempotency-Key」長度須為 1–128 字元。', 'BAD_REQUEST');
   }
   const userId = req.user?.id ?? 0;
-  const hash = createHash('sha256').update(stableStringify(body)).digest('hex');
+  const { anomalies: _a, credit_warnings: _c, ...clientBody } = body ?? {};
+  const hash = createHash('sha256').update(stableStringify(clientBody)).digest('hex');
   return tx(db, () => {
     const existing = db.prepare(
       'select * from idempotency_keys where key = ? and endpoint = ? and user_id = ?',
@@ -479,31 +523,40 @@ export function idempotentCreate(db, req, endpoint, body, createFn) {
     db.prepare(
       `insert into idempotency_keys (key, endpoint, user_id, request_hash, response_status, response_json)
        values (?, ?, ?, ?, ?, ?)`,
-    ).run(key, endpoint, userId, hash, 200, JSON.stringify(payload));
-    return { status: 200, payload, replay: false };
+    ).run(key, endpoint, userId, hash, status, JSON.stringify(payload));
+    return { status, payload, replay: false };
   });
 }
 
-/** 回傳錯誤 JSON（AppError → 對應 status；其餘 → 500 + 通用訊息）。 */
+/** 回傳錯誤 JSON（已知 AppError → 對應 status；未知錯誤一律 500 通用訊息，不洩漏細節）。 */
 export function sendError(res, err) {
-  if (err instanceof AppError) {
-    const status = STATUS_BY_CODE[err.code] ?? 500;
+  if (err instanceof AppError && STATUS_BY_CODE[err.code] != null) {
     const payload = { error: err.message };
     if (err.details != null) payload.details = err.details;
-    sendJson(res, status, payload);
+    sendJson(res, STATUS_BY_CODE[err.code], payload);
     return;
   }
   console.error('未預期錯誤：', err);
   sendJson(res, 500, { error: '系統發生錯誤，請重試。' });
 }
 
-/** 將查詢字串解析成物件。 */
+/** 將查詢字串解析成物件。畸形跳脫回 400；值可含 =；+ 視為空白。 */
 export function parseQuery(queryString) {
   const params = {};
   if (!queryString) return params;
+  const decode = (value) => {
+    try {
+      return decodeURIComponent(String(value).replace(/\+/g, ' '));
+    } catch {
+      throw new AppError('查詢參數格式不正確。', 'BAD_REQUEST');
+    }
+  };
   for (const pair of queryString.split('&')) {
-    const [k, v] = pair.split('=');
-    if (k !== undefined) params[decodeURIComponent(k)] = v !== undefined ? decodeURIComponent(v) : '';
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    const k = eq === -1 ? pair : pair.slice(0, eq);
+    const v = eq === -1 ? '' : pair.slice(eq + 1);
+    params[decode(k)] = decode(v);
   }
   return params;
 }
@@ -562,8 +615,11 @@ function maskCustomerPricesForReader(req, data) {
   return Array.isArray(data) ? data.map(maskOne) : maskOne(data);
 }
 
-/** 進貨單頭金額欄（與銷貨同名，僅進貨遮蔽）：唯讀角色設 null。 */
-const PURCHASE_AMOUNT_FIELDS = ['subtotal_twd', 'tax_twd', 'total_twd', 'paid_amount_twd', 'total_cost_twd'];
+/** 進貨單頭金額欄（與銷貨同名，僅進貨遮蔽）：唯讀角色設 null。原幣金額/匯率可反推總額，一併遮蔽。 */
+const PURCHASE_AMOUNT_FIELDS = [
+  'subtotal_twd', 'tax_twd', 'total_twd', 'paid_amount_twd', 'total_cost_twd',
+  'source_amount', 'source_exchange_rate',
+];
 function maskPurchaseForReader(req, data) {
   if (req.user?.role !== 'reader') return data;
   const masked = maskCosts(data);
@@ -590,12 +646,18 @@ function maskReturnsForReader(req, data) {
     if (node && typeof node === 'object') {
       if (node.type === 'purchase_return') {
         const masked = maskPurchaseForReader(req, node);
-        return { ...masked, pending_amount_twd: null };
+        return { ...masked, pending_amount_twd: null, offset_amount_twd: null };
       }
       if (node.header && node.header.type === 'purchase_return') {
         return {
-          header: { ...maskPurchaseForReader(req, node.header), pending_amount_twd: null },
-          items: maskCosts(node.items),
+          header: {
+            ...maskPurchaseForReader(req, node.header),
+            pending_amount_twd: null, offset_amount_twd: null,
+          },
+          // 原單價/價差同為進價資訊，一併遮蔽。
+          items: maskCosts(node.items).map((item) => ({
+            ...item, original_unit_price_twd: null, price_diff_twd: null,
+          })),
         };
       }
       return node;
@@ -603,6 +665,60 @@ function maskReturnsForReader(req, data) {
     return node;
   };
   return maskCosts(maskOne(data));
+}
+
+/** B-01/M-2：reader 遮蔽供應商金額統計（累計應付/本月進貨/逾期），筆數保留。 */
+const SUPPLIER_AMOUNT_FIELDS = [
+  'total_cents', 'unpaid_cents', 'this_month_total',
+  'last_month_unreceived', 'this_month_received', 'overdue_cents',
+];
+function maskSupplierForReader(req, data) {
+  if (req.user?.role !== 'reader') return data;
+  const maskOne = (row) => {
+    if (!row || typeof row !== 'object') return row;
+    const out = { ...row };
+    for (const field of SUPPLIER_AMOUNT_FIELDS) if (field in out) out[field] = null;
+    return out;
+  };
+  return Array.isArray(data) ? data.map(maskOne) : maskOne(data);
+}
+
+/**
+ * B-01/M-2：reader 遮蔽供應商對帳單（preview/詳情）全部金額：
+ * 逐列進價、退貨、逐筆流水、totals 與 header.party 統計。
+ * 客戶對帳單為銷貨金額，reader 本可見，原樣回傳。
+ */
+function maskStatementForReader(req, data, knownType = null) {
+  if (req.user?.role !== 'reader' || !data || typeof data !== 'object') return data;
+  // preview 的 header 無 type，由呼叫端傳入查詢的 type。
+  const type = knownType ?? data.header?.type ?? data.type;
+  if (type !== 'supplier') return data;
+  const nullFields = (row, fields) => {
+    if (!row || typeof row !== 'object') return row;
+    const out = { ...row };
+    for (const field of fields) if (field in out) out[field] = null;
+    return out;
+  };
+  return {
+    ...data,
+    header: {
+      ...data.header,
+      party: maskSupplierForReader(req, data.header?.party),
+    },
+    rows: (data.rows ?? []).map((row) => nullFields(row, ['unit_price', 'net', 'tax', 'gross', 'twd'])),
+    returns: (data.returns ?? []).map((row) => nullFields(
+      row, ['subtotal_twd', 'tax_twd', 'total_twd', 'pending_amount_twd'],
+    )),
+    entries: (data.entries ?? []).map((row) => nullFields(
+      row, ['net', 'tax', 'amount', 'balance', 'pending_amount_twd'],
+    )),
+    totals: nullFields(data.totals, [
+      'net', 'tax', 'gross', 'paid', 'balance', 'twd', 'returns_gross',
+      'docs_net', 'docs_tax', 'docs_gross', 'returns_net', 'returns_tax',
+      'pending_returns', 'opening_balance', 'closing_balance',
+      'payments_total', 'refunds_total',
+    ]),
+  };
 }
 
 /** 建立 routes：routerouter.add(...) 的全部呼叫集中在此。repo 物件必須包含所有 repo 函式。 */
@@ -716,8 +832,13 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/inventory-adjustments', async (req, res) => {
-    const body = confirmAnomalies('adjustment', await readJsonBody(req));
-    sendJson(res, 201, { data: r.createInventoryAdjustment(db, body) });
+    const body = await readJsonBody(req);
+    const outcome = idempotentCreate(db, req, 'POST /api/inventory-adjustments', body, () => {
+      confirmAnomalies('adjustment', body);
+      return r.createInventoryAdjustment(db, body);
+    }, { status: 201 });
+    sendJson(res, outcome.status, outcome.payload,
+      outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
 
   router.add('GET', '/api/inventory-adjustments/:id', async (req, res, params) => {
@@ -747,7 +868,7 @@ export function createRoutes({ router, repo, db }) {
       sort: q.sort ?? '',
       dir: q.dir ?? '',
     });
-    sendJson(res, 200, { data: suppliers });
+    sendJson(res, 200, { data: maskSupplierForReader(req, suppliers) });
   });
 
   router.add('POST', '/api/suppliers', async (req, res) => {
@@ -774,7 +895,7 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/suppliers/:id', async (req, res, params) => {
     const party = r.getParty(db, 'supplier', Number(params.id));
-    sendJson(res, 200, { data: party });
+    sendJson(res, 200, { data: maskSupplierForReader(req, party) });
   });
 
   router.add('PUT', '/api/suppliers/:id', async (req, res, params) => {
@@ -919,8 +1040,10 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/purchases', async (req, res) => {
-    const body = confirmAnomalies('purchase', await readJsonBody(req));
-    const outcome = idempotentCreate(db, req, 'POST /api/purchases', body, () => r.createPurchase(db, {
+    const body = await readJsonBody(req);
+    const outcome = idempotentCreate(db, req, 'POST /api/purchases', body, () => {
+      confirmAnomalies('purchase', body);
+      return r.createPurchase(db, {
       supplier_id: body.supplier_id,
       date: body.date,
       import_mode: body.import_mode,
@@ -941,9 +1064,10 @@ export function createRoutes({ router, repo, db }) {
       payment_method: body.payment_method ?? body.method,
       check_no: body.check_no,
       check_due_date: body.check_due_date,
-      anomaly_note: body.anomaly_note,
-      anomalies: body.anomalies,
-    }));
+        anomaly_note: body.anomaly_note,
+        anomalies: body.anomalies,
+      });
+    });
     if (!outcome.replay) {
       outcome.payload = { data: withDraftWarnings(outcome.payload.data, 'supplier', body.supplier_id, body.date) };
     }
@@ -983,10 +1107,16 @@ export function createRoutes({ router, repo, db }) {
   router.add('POST', '/api/purchases/:id/payments', async (req, res, params) => {
     const body = await readJsonBody(req);
     const doc = r.getPurchase(db, Number(params.id)).header;
-    body.anomalies = assertAnomaliesConfirmed(db, 'payment', {
-      paid_date: body.paid_date ?? doc.date, method: body.method, anomaly_note: body.anomaly_note,
-    });
-    sendJson(res, 201, { data: r.addPayment(db, 'purchase', Number(params.id), body) });
+    const outcome = idempotentCreate(
+      db, req, `POST /api/purchases/${params.id}/payments`, body, () => {
+        body.anomalies = assertAnomaliesConfirmed(db, 'payment', {
+          paid_date: body.paid_date ?? doc.date, method: body.method, anomaly_note: body.anomaly_note,
+        });
+        return r.addPayment(db, 'purchase', Number(params.id), body);
+      }, { status: 201 },
+    );
+    sendJson(res, outcome.status, outcome.payload,
+      outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
   router.add('GET', '/api/sales/:id/payments', async (req, res, params) => {
     sendJson(res, 200, { data: r.listPayments(db, 'sale', Number(params.id)) });
@@ -994,10 +1124,16 @@ export function createRoutes({ router, repo, db }) {
   router.add('POST', '/api/sales/:id/payments', async (req, res, params) => {
     const body = await readJsonBody(req);
     const doc = r.getSale(db, Number(params.id)).header;
-    body.anomalies = assertAnomaliesConfirmed(db, 'payment', {
-      paid_date: body.paid_date ?? doc.date, method: body.method, anomaly_note: body.anomaly_note,
-    });
-    sendJson(res, 201, { data: r.addPayment(db, 'sale', Number(params.id), body) });
+    const outcome = idempotentCreate(
+      db, req, `POST /api/sales/${params.id}/payments`, body, () => {
+        body.anomalies = assertAnomaliesConfirmed(db, 'payment', {
+          paid_date: body.paid_date ?? doc.date, method: body.method, anomaly_note: body.anomaly_note,
+        });
+        return r.addPayment(db, 'sale', Number(params.id), body);
+      }, { status: 201 },
+    );
+    sendJson(res, outcome.status, outcome.payload,
+      outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
   router.add('DELETE', '/api/payments/:id', async (req, res, params) => {
     sendJson(res, 200, { data: r.deletePayment(db, Number(params.id)) });
@@ -1053,8 +1189,10 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/sales', async (req, res) => {
-    const body = confirmSale(await readJsonBody(req));
-    const outcome = idempotentCreate(db, req, 'POST /api/sales', body, () => r.createSale(db, {
+    const body = await readJsonBody(req);
+    const outcome = idempotentCreate(db, req, 'POST /api/sales', body, () => {
+      confirmSale(body);
+      return r.createSale(db, {
       customer_id: body.customer_id,
       date: body.date,
       tax_rate: body.tax_rate,
@@ -1070,9 +1208,10 @@ export function createRoutes({ router, repo, db }) {
       check_due_date: body.check_due_date,
       anomaly_note: body.anomaly_note,
       credit_note: body.credit_note,
-      anomalies: body.anomalies,
-      credit_warnings: body.credit_warnings,
-    }));
+        anomalies: body.anomalies,
+        credit_warnings: body.credit_warnings,
+      });
+    });
     if (!outcome.replay) {
       outcome.payload = { data: withDraftWarnings(outcome.payload.data, 'customer', body.customer_id, body.date) };
     }
@@ -1128,10 +1267,17 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/returns', async (req, res) => {
-    const body = confirmAnomalies('return', await readJsonBody(req));
-    const created = r.createReturn(db, body);
-    const kind = body.type === 'sales_return' ? 'customer' : 'supplier';
-    sendJson(res, 201, { data: withDraftWarnings(created, kind, body.party_id, body.date) });
+    const body = await readJsonBody(req);
+    const outcome = idempotentCreate(db, req, 'POST /api/returns', body, () => {
+      confirmAnomalies('return', body);
+      return r.createReturn(db, body);
+    }, { status: 201 });
+    if (!outcome.replay) {
+      const kind = body.type === 'sales_return' ? 'customer' : 'supplier';
+      outcome.payload = { data: withDraftWarnings(outcome.payload.data, kind, body.party_id, body.date) };
+    }
+    sendJson(res, outcome.status, outcome.payload,
+      outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
 
   router.add('GET', '/api/returns/:id', async (req, res, params) => {
@@ -1325,12 +1471,12 @@ export function createRoutes({ router, repo, db }) {
       start: q.start,
       end: q.end,
     });
-    sendJson(res, 200, { data: preview });
+    sendJson(res, 200, { data: maskStatementForReader(req, preview, q.type) });
   });
 
   router.add('GET', '/api/statements/:id', async (req, res, params) => {
     const statement = r.getStatement(db, Number(params.id));
-    sendJson(res, 200, { data: statement });
+    sendJson(res, 200, { data: maskStatementForReader(req, statement) });
   });
 
   router.add('DELETE', '/api/statements/:id', async (req, res, params) => {
@@ -1359,7 +1505,7 @@ export function createRoutes({ router, repo, db }) {
       dashboard.purchases = { net: null, net_twd: null, count: dashboard.purchases.count };
       dashboard.gross_profit = null;
       dashboard.margin = null;
-      if (dashboard.returns) dashboard.returns = { ...dashboard.returns, purchase_return_total: null };
+      if (dashboard.returns) dashboard.returns = { ...dashboard.returns, purchase_return_total: null, pending_total: null };
       if (dashboard.credit) {
         dashboard.credit = {
           ...dashboard.credit,
@@ -1410,6 +1556,16 @@ export function createRoutes({ router, repo, db }) {
     const rows = db.prepare('select key, value from settings').all();
     const settings = {};
     for (const row of rows) settings[row.key] = row.value;
+    // M-2/B-07：非 admin 只回前端必要的公司資料與預設稅率（allowlist），
+    // 備份路徑/狀態、遷移刪除清單等一律不外洩給 reader/operator。
+    if (req.user?.role !== 'admin') {
+      const allowed = ['company_name', 'company_tax_id', 'company_phone',
+        'company_address', 'default_tax_rate'];
+      const filtered = {};
+      for (const key of allowed) if (key in settings) filtered[key] = settings[key];
+      sendJson(res, 200, { data: filtered });
+      return;
+    }
     // 顯示實際解析後的絕對路徑，避免使用者誤判相對目錄的備份位置。
     const backupCfg = getBackupSettings(db);
     settings.backup_dir_resolved = backupCfg.backup_dir_resolved;
@@ -1460,9 +1616,17 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('POST', '/api/settings/backup', async (req, res) => {
     const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
-    const path = backupDb(db, dir);
+    // 附件缺檔時為降級備份，結果明示缺檔清單與警示（不靜默缺檔）。
+    const report = backupDbWithReport(db, dir);
     pruneBackups(dir, 7);
-    sendJson(res, 200, { data: { path } });
+    sendJson(res, 200, {
+      data: {
+        path: report.path,
+        degraded: report.degraded,
+        missing_attachments: report.missing_attachments,
+        warning: report.warning,
+      },
+    });
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/backup/auto-now', async (req, res) => {
@@ -1480,6 +1644,11 @@ export function createRoutes({ router, repo, db }) {
     // Sprint 11：備份包含附件，改串流寫入暫存檔（不佔記憶體），上限 1 GiB；
     // 接受 zip 備份包與舊版純 .db（restoreDb 依檔頭判斷並驗證）。
     const MAX_RESTORE_BYTES = 1024 * 1024 * 1024;
+    const declared = Number(req.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_RESTORE_BYTES) {
+      req.resume?.();
+      throw new AppError('備份檔不可超過 1 GiB。', 'PAYLOAD_TOO_LARGE');
+    }
     const dir = mkdtempSync(join(tmpdir(), 'inventory-restore-'));
     const file = join(dir, 'upload.bin');
     try {
@@ -1508,14 +1677,25 @@ export function createRoutes({ router, repo, db }) {
     // E3：下載前先即時產生備份（含目前全部資料），檔名含產生時間，
     // 不再下載可能落後於目前資料的最近一次自動備份。
     const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
-    const filePath = backupDb(db, dir);
+    const report = backupDbWithReport(db, dir);
+    const filePath = report.path;
     pruneBackups(dir, 7);
     const latest = filePath.split(/[\\/]/).pop();
     res.writeHead(200, {
       'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename="${encodeURIComponent(latest)}"`,
+      // 降級備份（附件缺檔）以標頭明示，前端下載後警示使用者。
+      ...(report.degraded
+        ? { 'X-Backup-Degraded': '1', 'X-Backup-Warning': encodeURIComponent(report.warning ?? '') }
+        : {}),
     });
-    createReadStream(filePath).pipe(res);
+    const stream = createReadStream(filePath);
+    stream.on('error', (err) => {
+      console.error('備份下載串流失敗：', err);
+      if (!res.headersSent) sendError(res, err);
+      else res.destroy();
+    });
+    stream.pipe(res);
   }, { roles: ['admin'] });
 
   router.add('GET', '/api/settings/audit', async (req, res, params) => {
@@ -1524,7 +1704,11 @@ export function createRoutes({ router, repo, db }) {
     const where = [];
     const values = [];
     if (q.action) { where.push('action = ?'); values.push(q.action); }
-    if (q.q?.trim()) { where.push('(table_name like ? or action like ? or coalesce(note, \'\') like ? or cast(record_id as text) like ?)'); const like = `%${q.q.trim()}%`; values.push(like, like, like, like); }
+    if (q.q?.trim()) {
+      where.push("(table_name like ? escape '\\' or action like ? escape '\\' or coalesce(note, '') like ? escape '\\' or cast(record_id as text) like ? escape '\\')");
+      const like = `%${q.q.trim().replace(/[\\%_]/g, '\\$&')}%`;
+      values.push(like, like, like, like);
+    }
     const rows = db.prepare(`select a.id, a.at, a.action, a.table_name, a.record_id, a.before_json, a.after_json, a.note, a.user_id, u.username
                                  from audit_log a left join users u on u.id = a.user_id ${where.length ? `where ${where.join(' and ')}` : ''} order by a.at desc limit ?`).all(...values, limit);
     sendJson(res, 200, { data: rows });
@@ -1576,7 +1760,7 @@ export function createRoutes({ router, repo, db }) {
       'Content-Length': Buffer.byteLength(bom + csv),
     });
     res.end(bom + csv);
-  });
+  }, { roles: ['admin', 'operator'] }); // B-07：全量匯出（含個資）限 admin/operator
 
   router.add('POST', '/api/settings/csv/preview', async (req, res) => {
     const q = parseQuery(req.url.split('?')[1] || '');
