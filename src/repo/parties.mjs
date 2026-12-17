@@ -3,6 +3,7 @@
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
 import { normalizeTaxId } from './tax-id.mjs';
+import { normalizePaymentTerms, todayTaipei } from './payment-terms.mjs';
 
 const PARTY_TABLES = Object.freeze({
   supplier: 'suppliers',
@@ -79,6 +80,8 @@ function emptySupplierStats() {
     last_month_unreceived: 0,
     this_month_received: 0,
     last_doc_date: null,
+    overdue_cents: 0,
+    overdue_count: 0,
   };
 }
 
@@ -93,7 +96,7 @@ function supplierStatsByParty(db, partyIds, {
 
   const placeholders = partyIds.map(() => '?').join(', ');
   const rows = db.prepare(`
-    select p.supplier_id, p.date, p.paid, p.total_twd, p.paid_amount_twd
+    select p.supplier_id, p.date, p.due_date, p.paid, p.total_twd, p.paid_amount_twd
       from purchases p
      where p.supplier_id in (${placeholders})
      order by p.id
@@ -112,6 +115,11 @@ function supplierStatsByParty(db, partyIds, {
       agg.last_doc_date = header.date;
     }
     agg.unpaid_cents += payable - Number(header.paid_amount_twd ?? 0);
+    const balance = payable - Number(header.paid_amount_twd ?? 0);
+    if (balance > 0 && header.due_date && header.due_date < todayTaipei()) {
+      agg.overdue_cents += balance;
+      agg.overdue_count += 1;
+    }
     if (header.date >= curStart && header.date <= curEnd) {
       agg.this_month_total += payable;
       agg.this_month_received += Number(header.paid_amount_twd ?? 0);
@@ -202,6 +210,29 @@ function normalizeIsActive(value) {
   return value;
 }
 
+/** M3 信用額度（分）：0／空白／null = 不設限（存 NULL）；負數或非整數拒絕。 */
+function normalizeCreditLimit(value) {
+  if (value == null || value === '' || value === 0) return null;
+  const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+  if (!Number.isInteger(n) || n < 0) {
+    throw new AppError('信用額度必須是大於或等於 0 的整數（分），0 或空白表示不設限。', 'BAD_REQUEST', { credit_limit_twd: value });
+  }
+  return n === 0 ? null : n;
+}
+
+/** M3 額度使用率：未收／額度（未設限回 null）；逾期金額一併附上。 */
+function withCreditUsage(row) {
+  const limit = row.credit_limit_twd == null ? null : Number(row.credit_limit_twd);
+  return {
+    ...row,
+    credit_limit_twd: limit,
+    credit_usage_ratio: limit && limit > 0
+      ? Math.round((Number(row.unpaid_cents ?? 0) / limit) * 10000) / 10000 : null,
+    credit_over_twd: limit && limit > 0
+      ? Math.max(0, Number(row.unpaid_cents ?? 0) - limit) : 0,
+  };
+}
+
 function optionalText(value) {
   if (value == null || value === '') return null;
   return String(value);
@@ -282,6 +313,8 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
         this_month_total: agg.this_month_total,
         last_month_unreceived: agg.last_month_unreceived,
         this_month_received: agg.this_month_received,
+        overdue_cents: agg.overdue_cents,
+        overdue_count: agg.overdue_count,
       };
     });
 
@@ -313,7 +346,9 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
            -- 上月未收/未付（未結清）
            coalesce(sum(case when d.date >= ? and d.date <= ? then ${docs.totalExpr} - coalesce(d.paid_amount_twd,0) else 0 end), 0) as last_month_unreceived,
            -- 本月已收/已付
-           coalesce(sum(case when d.date >= ? and d.date <= ? then coalesce(d.paid_amount_twd,0) else 0 end), 0) as this_month_received
+           coalesce(sum(case when d.date >= ? and d.date <= ? then coalesce(d.paid_amount_twd,0) else 0 end), 0) as this_month_received,
+           coalesce(sum(case when d.due_date is not null and d.due_date < ? and ${docs.totalExpr} - coalesce(d.paid_amount_twd,0) > 0 then ${docs.totalExpr} - coalesce(d.paid_amount_twd,0) else 0 end), 0) as overdue_cents,
+           coalesce(sum(case when d.due_date is not null and d.due_date < ? and ${docs.totalExpr} - coalesce(d.paid_amount_twd,0) > 0 then 1 else 0 end), 0) as overdue_count
       from ${table} p
       left join ${docs.table} d on d.${docs.column} = p.id
      ${where.length ? `where ${where.join(' and ')}` : ''}
@@ -321,7 +356,7 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
     order by ${orderBy}
   `;
   const rows = db.prepare(sql)
-    .all(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, ...params)
+    .all(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, todayTaipei(), todayTaipei(), ...params)
     .map((row) => ({
     ...row,
     total_cents: Number(row.total_cents),
@@ -330,7 +365,9 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
     this_month_total: Number(row.this_month_total ?? 0),
     last_month_unreceived: Number(row.last_month_unreceived ?? 0),
     this_month_received: Number(row.this_month_received ?? 0),
-  }));
+    overdue_cents: Number(row.overdue_cents ?? 0),
+    overdue_count: Number(row.overdue_count ?? 0),
+  })).map(withCreditUsage);
   return rows;
 }
 
@@ -368,6 +405,8 @@ export function getParty(db, kind, id) {
       this_month_total: agg.this_month_total,
       last_month_unreceived: agg.last_month_unreceived,
       this_month_received: agg.this_month_received,
+      overdue_cents: agg.overdue_cents,
+      overdue_count: agg.overdue_count,
     };
   }
 
@@ -381,13 +420,15 @@ export function getParty(db, kind, id) {
        -- 上月未收/未付（未結清）
        coalesce(sum(case when date >= ? and date <= ? then ${docs.totalExpr} - coalesce(paid_amount_twd,0) else 0 end), 0) as last_month_unreceived,
        -- 本月已收/已付
-       coalesce(sum(case when date >= ? and date <= ? then coalesce(paid_amount_twd,0) else 0 end), 0) as this_month_received
+       coalesce(sum(case when date >= ? and date <= ? then coalesce(paid_amount_twd,0) else 0 end), 0) as this_month_received,
+       coalesce(sum(case when due_date is not null and due_date < ? and total_twd - coalesce(paid_amount_twd,0) > 0 then total_twd - coalesce(paid_amount_twd,0) else 0 end), 0) as overdue_cents,
+       coalesce(sum(case when due_date is not null and due_date < ? and total_twd - coalesce(paid_amount_twd,0) > 0 then 1 else 0 end), 0) as overdue_count
       from ${docs.table}
      where ${docs.column} = ?
     `,
-  ).get(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, id);
+  ).get(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, todayTaipei(), todayTaipei(), id);
 
-  return {
+  return withCreditUsage({
     ...party,
     total_cents: Number(totals.total_cents),
     unpaid_cents: Number(totals.unpaid_cents),
@@ -395,7 +436,9 @@ export function getParty(db, kind, id) {
     this_month_total: Number(totals.this_month_total ?? 0),
     last_month_unreceived: Number(totals.last_month_unreceived ?? 0),
     this_month_received: Number(totals.this_month_received ?? 0),
-  };
+    overdue_cents: Number(totals.overdue_cents ?? 0),
+    overdue_count: Number(totals.overdue_count ?? 0),
+  });
 }
 
 /**
@@ -410,13 +453,23 @@ export function getParty(db, kind, id) {
 export function createParty(db, kind, data = {}) {
   const table = partyTable(kind);
   const name = requireName(data.name);
-  const paymentType = normalizePaymentType(kind, data.payment_type);
+  const terms = normalizePaymentTerms(data);
+  let paymentType = normalizePaymentType(kind, data.payment_type);
+  // 供應商：給了結構化條件但未給舊 payment_type 時，同步舊欄位為條件類型。
+  if (kind === 'supplier' && data.payment_type == null
+    && (data.payment_term_type != null || data.payment_cutoff_day != null
+      || data.payment_due_rule != null || data.payment_custom_days != null)) {
+    paymentType = terms.payment_term_type;
+  }
+  const creditLimit = kind === 'customer' ? normalizeCreditLimit(data.credit_limit_twd) : null;
   const taxId = normalizeTaxId(data.tax_id);
 
   return tx(db, () => {
     const result = db.prepare(
-      `insert into ${table} (name, contact, phone, mobile, fax, address, tax_id, payment_type, note, is_active)
-            values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      `insert into ${table} (name, contact, phone, mobile, fax, address, tax_id, payment_type,
+              payment_term_type, payment_cutoff_day, payment_due_rule, payment_due_day,
+              payment_custom_days, ${kind === 'customer' ? 'credit_limit_twd, ' : ''}note, is_active)
+            values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${kind === 'customer' ? '?, ' : ''}?, 1)`,
     ).run(
       name,
       optionalText(data.contact),
@@ -426,6 +479,12 @@ export function createParty(db, kind, data = {}) {
       optionalText(data.address),
       taxId,
       paymentType,
+      terms.payment_term_type,
+      terms.payment_cutoff_day,
+      terms.payment_due_rule,
+      terms.payment_due_day,
+      terms.payment_custom_days,
+      ...(kind === 'customer' ? [creditLimit] : []),
       optionalText(data.note),
     );
     const id = Number(result.lastInsertRowid);
@@ -482,6 +541,25 @@ export function updateParty(db, kind, id, data = {}) {
   if (Object.hasOwn(data, 'payment_type')) {
     sets.push('payment_type = ?');
     params.push(normalizePaymentType(kind, data.payment_type));
+  }
+  const termFields = ['payment_term_type', 'payment_cutoff_day', 'payment_due_rule',
+    'payment_due_day', 'payment_custom_days'];
+  if (termFields.some((field) => Object.hasOwn(data, field))
+    || Object.hasOwn(data, 'payment_type')) {
+    const terms = normalizePaymentTerms(data, before);
+    for (const field of termFields) {
+      sets.push(`${field} = ?`);
+      params.push(terms[field]);
+    }
+    if (kind === 'supplier' && !Object.hasOwn(data, 'payment_type')
+      && termFields.some((field) => Object.hasOwn(data, field))) {
+      sets.push('payment_type = ?');
+      params.push(terms.payment_term_type);
+    }
+  }
+  if (kind === 'customer' && Object.hasOwn(data, 'credit_limit_twd')) {
+    sets.push('credit_limit_twd = ?');
+    params.push(normalizeCreditLimit(data.credit_limit_twd));
   }
   if (Object.hasOwn(data, 'note')) {
     sets.push('note = ?');

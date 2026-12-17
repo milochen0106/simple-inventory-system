@@ -108,7 +108,7 @@ test('D10-T4 aging buckets by document age', () => {
   mk('2026-12-04', 10); // 10 天前，10000
   mk('2026-10-30', 20); // 45 天前，20000
   mk('2026-09-05', 30); // 100 天前，30000
-  const result = aging(db, 'customer', '2026-12-14');
+  const result = aging(db, 'customer', '2026-12-14', { basis: 'doc' }); // Sprint 10：預設改到期日基準，本案例驗單據日基準
   assert.equal(result.parties.length, 1);
   assert.equal(result.parties[0].d0_30, 10000);
   assert.equal(result.parties[0].d31_60, 20000);

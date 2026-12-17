@@ -2,6 +2,21 @@
 import { api } from '../lib/api.mjs';
 import { el, twdMoney, alertDialog, confirmDialog } from '../lib/dom.mjs';
 import { canWrite } from '../lib/role.mjs';
+import { parseAmountOrThrow } from '../../shared/domain.mjs';
+
+/** 付款條件中文摘要（純函式）。 */
+export function paymentTermsLabel(party) {
+  const type = party?.payment_term_type
+    ?? (party?.payment_type === 'prepaid' ? 'prepaid' : 'monthly');
+  if (type === 'prepaid') return '預付';
+  if (type === 'custom') return `自訂 ${party?.payment_custom_days ?? 30} 天`;
+  const rule = party?.payment_due_rule === 'next_month_day'
+    ? `次月 ${party?.payment_due_day} 日到期`
+    : party?.payment_due_rule === 'days_after_cutoff'
+      ? `結帳日後 ${party?.payment_custom_days ?? 30} 天到期`
+      : '次月月底到期';
+  return `月結（${party?.payment_cutoff_day ?? 25} 日結帳、${rule}）`;
+}
 
 /** 將 getParty 回傳的總額轉成顯示用文字（純函式，可測）。 */
 export function buildPartySummary(party) {
@@ -53,6 +68,17 @@ export function buildPartyPayload(form, kind) {
     }
     payload.payment_type = pt;
   }
+  // Sprint 10 M2/M3：付款條件結構化＋信用額度（客戶）。
+  if (form.payment_term_type) {
+    payload.payment_term_type = form.payment_term_type;
+    payload.payment_cutoff_day = form.payment_cutoff_day ?? 25;
+    payload.payment_due_rule = form.payment_due_rule ?? 'next_month_end';
+    payload.payment_due_day = form.payment_due_day ?? null;
+    payload.payment_custom_days = form.payment_custom_days ?? null;
+  }
+  if (kind === 'customer' && form.credit_limit_twd !== undefined) {
+    payload.credit_limit_twd = form.credit_limit_twd;
+  }
   return payload;
 }
 
@@ -68,6 +94,16 @@ export function buildPartyRows(parties) {
     address: p.address ?? '',
     tax_id: p.tax_id ?? '',
     payment_type: p.payment_type ?? '',
+    payment_term_type: p.payment_term_type ?? null,
+    payment_cutoff_day: p.payment_cutoff_day ?? 25,
+    payment_due_rule: p.payment_due_rule ?? 'next_month_end',
+    payment_due_day: p.payment_due_day ?? null,
+    payment_custom_days: p.payment_custom_days ?? null,
+    credit_limit_twd: p.credit_limit_twd ?? null,
+    credit_usage_ratio: p.credit_usage_ratio ?? null,
+    credit_over_twd: Number(p.credit_over_twd ?? 0),
+    overdue_cents: Number(p.overdue_cents ?? 0),
+    overdue_count: Number(p.overdue_count ?? 0),
     is_active: p.is_active ?? 1,
     total_cents: Number(p.total_cents ?? 0),
     unpaid_cents: Number(p.unpaid_cents ?? 0),
@@ -164,9 +200,7 @@ async function renderPartyList(kind, element) {
     }
 
     // 動態建構欄位：供應商額外加「結帳方式」欄
-    const extraCols = kind === 'supplier'
-      ? [el('th', {}, '結帳方式')]
-      : [];
+    const extraCols = [el('th', {}, '付款條件')];
 
     const headerCols = [
       el('th', {}, '名稱'),
@@ -175,6 +209,8 @@ async function renderPartyList(kind, element) {
       el('th', {}, '地址'),
       ...extraCols,
       el('th', { class: 'numeric' }, kind === 'supplier' ? '未付款' : '未收款'),
+      el('th', { class: 'numeric' }, '逾期未收付'),
+      ...(kind === 'customer' ? [el('th', {}, '信用額度使用')] : []),
       ...(kind === 'customer' ? [el('th', {}, '本期收付')] : []),
       el('th', {}, '狀態'),
       el('th', {}, '操作'),
@@ -198,12 +234,21 @@ async function renderPartyList(kind, element) {
         el('td', {}, row.contact || '—'),
         el('td', { class: 'mono', style: { fontSize: '13px' } }, phoneText),
         el('td', { style: { fontSize: '13px', maxWidth: '220px' } }, addressText),
-        ...(kind === 'supplier'
-          ? [el('td', {}, el('span', { class: row.payment_type === 'prepaid' ? 'badge badge-warn' : 'badge badge-muted' }, row.payment_type === 'prepaid' ? '現付' : '月結'))]
-          : []),
+        el('td', { style: { fontSize: '13px' } },
+          el('span', { class: row.payment_term_type === 'prepaid' ? 'badge badge-warn' : 'badge badge-muted' },
+            paymentTermsLabel(row))),
         el('td', { class: 'numeric', style: summary.isOverdue ? { color: 'var(--danger)', fontWeight: '600' } : {} },
           summary.unpaidText,
         ),
+        el('td', {
+          class: 'numeric',
+          style: row.overdue_cents > 0 ? { color: 'var(--danger)', fontWeight: '600' } : {},
+        }, row.overdue_cents > 0 ? `${twdMoney(row.overdue_cents)}（${row.overdue_count} 張）` : '—'),
+        ...(kind === 'customer' ? [el('td', { style: { fontSize: '13px' } },
+          row.credit_limit_twd == null ? '不設限'
+            : `${twdMoney(row.unpaid_cents)} / ${twdMoney(row.credit_limit_twd)}`
+              + `（${row.credit_usage_ratio == null ? '—' : `${Math.round(row.credit_usage_ratio * 100)}%`}）`
+              + (row.credit_over_twd > 0 ? ` 超額 ${twdMoney(row.credit_over_twd)}` : ''))] : []),
         ...(kind === 'supplier'
           ? []
           : [el('td', { style: { fontSize: '13px', lineHeight: '1.4' } },
@@ -284,13 +329,59 @@ async function renderPartyForm(kind, element, party) {
   taxIdInput.addEventListener('input', updateTaxIdHint);
   updateTaxIdHint();
   const addressInput = el('input', { type: 'text', value: party?.address ?? '', placeholder: '地址' });
-  const paymentSelect = el('select', {},
+  // Sprint 10 M2：付款條件結構化（月結/預付/自訂天數、結帳日、到期規則）。
+  const termTypeSelect = el('select', { 'aria-label': '付款條件類型' },
     el('option', { value: 'monthly' }, '月結'),
-    el('option', { value: 'prepaid' }, '現付'),
-    el('option', { value: '__custom__' }, '自訂…'),
+    el('option', { value: 'prepaid' }, '預付'),
+    el('option', { value: 'custom' }, '自訂天數'),
   );
-  if (party?.payment_type) paymentSelect.value = party.payment_type;
-  const paymentCustomInput = el('input', { type: 'text', value: party?.payment_type && !['monthly', 'prepaid'].includes(party.payment_type) ? party.payment_type : '', placeholder: '例如：週結、貨到付款', style: { display: paymentSelect.value === '__custom__' ? 'block' : 'none', marginTop: '6px' } });
+  termTypeSelect.value = party?.payment_term_type
+    ?? (party?.payment_type === 'prepaid' ? 'prepaid' : 'monthly');
+  const cutoffInput = el('input', {
+    type: 'number', min: '1', max: '31', value: party?.payment_cutoff_day ?? 25,
+    'aria-label': '月結結帳日', style: { width: '90px' },
+  });
+  const dueRuleSelect = el('select', { 'aria-label': '到期規則' },
+    el('option', { value: 'next_month_end' }, '次月月底到期'),
+    el('option', { value: 'next_month_day' }, '次月指定日到期'),
+    el('option', { value: 'days_after_cutoff' }, '結帳日後 N 天到期'),
+  );
+  dueRuleSelect.value = party?.payment_due_rule ?? 'next_month_end';
+  const dueDayInput = el('input', {
+    type: 'number', min: '1', max: '31', value: party?.payment_due_day ?? '',
+    placeholder: '次月幾日', 'aria-label': '次月到期日', style: { width: '110px' },
+  });
+  const customDaysInput = el('input', {
+    type: 'number', min: '0', value: party?.payment_custom_days ?? '',
+    placeholder: '天數', 'aria-label': '自訂天數', style: { width: '110px' },
+  });
+  const termsHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', display: 'block', marginTop: '2px' } },
+    '月結：結帳日預設 25 日（配合 26–25 月結期），到期暫定次月月底，可逐對象調整；改條件不回溯既有單據到期日。');
+  const monthlyRow = el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px', alignItems: 'center' } },
+    el('span', { style: { fontSize: '13px' } }, '結帳日'), cutoffInput,
+    el('span', { style: { fontSize: '13px' } }, '日'), dueRuleSelect, dueDayInput, customDaysInput);
+  const syncTermsVisibility = () => {
+    monthlyRow.style.display = termTypeSelect.value === 'monthly' ? 'flex' : 'none';
+    dueDayInput.style.display = dueRuleSelect.value === 'next_month_day' ? '' : 'none';
+    customDaysInput.style.display = (termTypeSelect.value === 'custom'
+      || dueRuleSelect.value === 'days_after_cutoff') ? '' : 'none';
+    if (termTypeSelect.value === 'custom') {
+      monthlyRow.style.display = 'flex';
+      cutoffInput.style.display = 'none';
+      dueRuleSelect.style.display = 'none';
+    } else {
+      cutoffInput.style.display = '';
+      dueRuleSelect.style.display = '';
+    }
+  };
+  termTypeSelect.addEventListener('change', syncTermsVisibility);
+  dueRuleSelect.addEventListener('change', syncTermsVisibility);
+  syncTermsVisibility();
+  const creditInput = el('input', {
+    type: 'text',
+    value: party?.credit_limit_twd != null ? String(Number(party.credit_limit_twd) / 100) : '',
+    placeholder: '信用額度（TWD，空白/0 = 不設限）', 'aria-label': '信用額度',
+  });
   const noteInput = el('input', { type: 'text', value: party?.note ?? '', placeholder: '備註' });
   const errorBox = el('div', { class: 'field-error', style: { display: 'none' } });
 
@@ -309,8 +400,16 @@ async function renderPartyForm(kind, element, party) {
         address: addressInput.value,
         tax_id: taxIdInput.value,
         note: noteInput.value,
-        payment_type: paymentSelect.value,
-        payment_custom: paymentCustomInput.value,
+        payment_type: termTypeSelect.value,
+        payment_term_type: termTypeSelect.value,
+        payment_cutoff_day: Number(cutoffInput.value || 25),
+        payment_due_rule: dueRuleSelect.value,
+        payment_due_day: dueDayInput.value === '' ? null : Number(dueDayInput.value),
+        payment_custom_days: customDaysInput.value === '' ? null : Number(customDaysInput.value),
+        credit_limit_twd: kind === 'customer'
+          ? (creditInput.value.trim() === '' ? null
+            : parseAmountOrThrow(creditInput.value, '信用額度'))
+          : undefined,
       }, kind);
 
       if (!payload.name) {
@@ -357,7 +456,10 @@ async function renderPartyForm(kind, element, party) {
     formField('傳真', faxInput),
     formField('統編', el('div', {}, taxIdInput, taxIdHint)),
     formField('地址', addressInput),
-    ...(kind === 'supplier' ? [formField('結帳方式', el('div', {}, paymentSelect, paymentCustomInput))] : []),
+    formField('付款條件', el('div', {}, termTypeSelect, monthlyRow, termsHint)),
+    ...(kind === 'customer' ? [formField('信用額度', el('div', {}, creditInput,
+      el('span', { style: { fontSize: '11px', color: 'var(--muted)', display: 'block', marginTop: '2px' } },
+        '超額或有逾期未收時銷貨跳警示、備註必填，不硬擋。')))] : []),
     formField('備註', noteInput),
     el('div', { style: { gridColumn: '1 / -1' } }, errorBox),
     el('div', { style: { gridColumn: '1 / -1', display: 'flex', gap: '8px', justifyContent: 'flex-end' } },
@@ -365,10 +467,6 @@ async function renderPartyForm(kind, element, party) {
       ...(canWrite() ? [el('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? `新增${partyLabel}` : '儲存變更')] : []),
     ),
   );
-
-  paymentSelect.addEventListener('change', () => {
-    paymentCustomInput.style.display = paymentSelect.value === '__custom__' ? 'block' : 'none';
-  });
 
   if (isNew) {
     element.replaceChildren(
@@ -437,8 +535,28 @@ async function renderPartyDetail(kind, element, id) {
             : []
           ),
         ),
+        el('div', { class: 'info-bar' },
+          el('div', { class: 'info-bar-item' },
+            el('span', { class: 'info-bar-label' }, '付款條件'),
+            el('span', { class: 'info-bar-value' }, paymentTermsLabel(party)),
+          ),
+          el('div', { class: 'info-bar-item' },
+            el('span', { class: 'info-bar-label' }, kind === 'supplier' ? '逾期未付' : '逾期未收'),
+            el('span', { class: `info-bar-value ${Number(party.overdue_cents ?? 0) > 0 ? 'danger' : ''}`.trim() },
+              Number(party.overdue_cents ?? 0) > 0
+                ? `${twdMoney(party.overdue_cents)}（${party.overdue_count} 張）` : '—'),
+          ),
+          ...(kind === 'customer' ? [el('div', { class: 'info-bar-item' },
+            el('span', { class: 'info-bar-label' }, '信用額度'),
+            el('span', { class: 'info-bar-value' },
+              party.credit_limit_twd == null ? '不設限'
+                : `${twdMoney(party.unpaid_cents)} / ${twdMoney(party.credit_limit_twd)}`
+                  + `（${party.credit_usage_ratio == null ? '—' : `${Math.round(party.credit_usage_ratio * 100)}%`}）`),
+          )] : []),
+        ),
         editForm,
       ),
+      ...(kind === 'customer' ? [priceHistorySection(id)] : []),
       el('section', { class: 'section' },
         el('div', { class: 'section-header' },
           el('h3', { class: 'section-title' }, '往來明細'),
@@ -485,4 +603,50 @@ async function renderPartyDetail(kind, element, id) {
       ),
     );
   }
+}
+
+/** F4：客戶詳情價格歷史（誰、何時、舊→新、生效日）；reader 金額由後端遮蔽。 */
+function priceHistorySection(customerId) {
+  const wrap = el('section', { class: 'section' },
+    el('div', { class: 'section-header' },
+      el('h3', { class: 'section-title' }, '客戶別價格歷史')),
+    el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…')));
+  const actionLabel = { create: '新增', update: '修改', delete: '刪除（結束生效）', migration: '遷移起點' };
+  api.get(`/api/customer-prices/history?customer_id=${encodeURIComponent(customerId)}`)
+    .then((rows) => {
+      if (!rows.length) {
+        wrap.replaceChildren(
+          el('div', { class: 'section-header' },
+            el('h3', { class: 'section-title' }, '客戶別價格歷史')),
+          el('div', { class: 'empty-state' },
+            el('div', { class: 'empty-state-desc' }, '尚無價格歷史。')));
+        return;
+      }
+      wrap.replaceChildren(
+        el('div', { class: 'section-header' },
+          el('h3', { class: 'section-title' }, '客戶別價格歷史')),
+        el('div', { class: 'table-wrap' }, el('table', {},
+          el('thead', {}, el('tr', {},
+            el('th', {}, '商品'), el('th', {}, '動作'),
+            el('th', { class: 'numeric' }, '舊價'), el('th', { class: 'numeric' }, '新價'),
+            el('th', {}, '生效日'), el('th', {}, '變更者'), el('th', {}, '變更時間'),
+            el('th', {}, '備註'))),
+          el('tbody', {}, ...rows.map((r) => el('tr', {},
+            el('td', {}, r.product_name ?? `#${r.product_id}`),
+            el('td', {}, actionLabel[r.action] ?? r.action),
+            el('td', { class: 'numeric' }, r.old_price_twd == null ? '—' : twdMoney(r.old_price_twd)),
+            el('td', { class: 'numeric' }, r.new_price_twd == null ? '—' : twdMoney(r.new_price_twd)),
+            el('td', {}, r.effective_from),
+            el('td', {}, r.changed_by_name ?? '系統／遷移'),
+            el('td', {}, String(r.changed_at ?? '').replace('T', ' ').slice(0, 19)),
+            el('td', {}, r.note ?? '—')))))));
+    })
+    .catch((err) => {
+      wrap.replaceChildren(
+        el('div', { class: 'section-header' },
+          el('h3', { class: 'section-title' }, '客戶別價格歷史')),
+        el('div', { class: 'empty-state' },
+          el('div', { class: 'empty-state-desc' }, err.message || '載入失敗')));
+    });
+  return wrap;
 }

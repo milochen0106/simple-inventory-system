@@ -25,6 +25,7 @@ import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 import { assertInvoiceNoUnique, normalizePurchaseInvoice } from './invoice.mjs';
 import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
+import { computeDueDate, requireDateStr, termsFromParty } from './payment-terms.mjs';
 
 const PRICE_UNITS = new Set(['pcs']);
 
@@ -324,6 +325,10 @@ export function createPurchase(db, payload = {}) {
 
     const invoice = normalizePurchaseInvoice(data);
     assertInvoiceNoUnique(db, 'purchases', 'supplier_invoice_no', invoice.supplier_invoice_no);
+    // M2：到期日快照（逐單指定優先，否則依供應商付款條件推算）。
+    const dueDate = data.due_date != null && data.due_date !== ''
+      ? requireDateStr(data.due_date, '到期日')
+      : computeDueDate(termsFromParty(supplier), date);
     const paid = 0;
     const paidAt = null;
     const docNo = nextDocNo(db, 'purchase', date);
@@ -331,16 +336,18 @@ export function createPurchase(db, payload = {}) {
 
     const result = db.prepare(
       `insert into purchases
-         (doc_no, source_doc_no, supplier_id, date, import_mode, tax_rate, tax_in_cost,
+         (doc_no, source_doc_no, supplier_id, date, due_date, due_date_estimated,
+          import_mode, tax_rate, tax_in_cost,
           subtotal_twd, tax_twd, total_twd, customs_duty_twd, freight_twd,
           total_cost_twd, source_currency, source_amount, source_exchange_rate,
           paid, paid_at, supplier_invoice_no, supplier_invoice_date, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       values (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       docNo,
       optionalText(data.source_doc_no),
       supplier.id,
       date,
+      dueDate,
       importMode,
       taxRate,
       taxInCost,
@@ -365,10 +372,12 @@ export function createPurchase(db, payload = {}) {
     const id = Number(result.lastInsertRowid);
     insertItemsAndApplyStock(db, id, items, totals.shares);
     // D10：預付供應商或建立時標記已付款 → 建立全額付款紀錄。
-    if ((supplier.payment_type === 'prepaid' || data.paid === 1 || data.paid === true) && totals.total_twd > 0) {
+    if ((supplier.payment_type === 'prepaid' || supplier.payment_term_type === 'prepaid'
+      || data.paid === 1 || data.paid === true) && totals.total_twd > 0) {
       addPayment(db, 'purchase', id, {
         amount_twd: totals.total_twd, paid_date: date,
         method: data.payment_method ?? data.method ?? null,
+        check_no: data.check_no, check_due_date: data.check_due_date,
         note: data.payment_note ?? (supplier.payment_type === 'prepaid' ? '預付供應商自動付款' : '建立時已付款'),
       });
     }
@@ -546,10 +555,21 @@ export function updatePurchase(db, id, payload = {}) {
       throw new AppError('此單據已有付款紀錄，請先由管理者刪除付款紀錄，不能直接標記未付款。', 'CONFLICT', { id });
     }
     let paidAt = header.paid_at;
+    // M2：到期日逐單修改（未提供沿用快照；空值依目前供應商條件重算）。
+    let dueDate = header.due_date ?? null;
+    let dueEstimated = Number(header.due_date_estimated ?? 0);
+    if (data.due_date !== undefined) {
+      dueDate = data.due_date == null || data.due_date === ''
+        ? computeDueDate(termsFromParty(supplier), date)
+        : requireDateStr(data.due_date, '到期日');
+      dueEstimated = 0;
+    }
+    const dueChanged = dueDate !== (header.due_date ?? null);
 
     db.prepare(
       `update purchases
-          set supplier_id = ?, date = ?, import_mode = ?, tax_rate = ?,
+          set supplier_id = ?, date = ?, due_date = ?, due_date_estimated = ?,
+              import_mode = ?, tax_rate = ?,
               tax_in_cost = ?, subtotal_twd = ?, tax_twd = ?, total_twd = ?,
               customs_duty_twd = ?, freight_twd = ?, total_cost_twd = ?,
               source_currency = ?, source_amount = ?, source_exchange_rate = ?,
@@ -559,6 +579,8 @@ export function updatePurchase(db, id, payload = {}) {
     ).run(
       supplier.id,
       date,
+      dueDate,
+      dueEstimated,
       importMode,
       taxRate,
       taxInCost,
@@ -602,10 +624,22 @@ export function updatePurchase(db, id, payload = {}) {
       const balance = totals.total_twd - Number(header.paid_amount_twd ?? 0);
       if (balance > 0) {
         const payDate = data.paid_at ? String(data.paid_at).slice(0, 10) : date;
-        addPayment(db, 'purchase', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, method: data.payment_method ?? data.method ?? null, note: data.payment_note ?? '標記已付款' });
+        addPayment(db, 'purchase', id, {
+          amount_twd: balance, paid_date: payDate >= date ? payDate : date,
+          method: data.payment_method ?? data.method ?? null,
+          check_no: data.check_no, check_due_date: data.check_due_date,
+          note: data.payment_note ?? '標記已付款',
+        });
       } else syncDocPayment(db, 'purchase', id);
     } else syncDocPayment(db, 'purchase', id);
-    writeAudit(db, { action: 'update', table: 'purchases', recordId: id, before, after: getPurchase(db, id), note: anomalyAuditNote(data) });
+    const auditNotes = [
+      anomalyAuditNote(data),
+      dueChanged ? `到期日修改：${header.due_date ?? '（無）'} → ${dueDate}` : null,
+    ].filter(Boolean);
+    writeAudit(db, {
+      action: 'update', table: 'purchases', recordId: id, before, after: getPurchase(db, id),
+      note: auditNotes.length ? auditNotes.join('；') : null,
+    });
   });
 }
 

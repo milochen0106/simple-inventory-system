@@ -98,6 +98,8 @@ export function dashboard(db, today) {
     demo_seed_warning: detectSeedData(db),
     // F1：總覽顯示目前關帳狀態。
     period_close: getPeriodClose(db),
+    // M3：信用額度總覽（超額客戶、逾期未收合計；reader 由路由遮蔽）。
+    credit: creditOverview(db, today),
   };
 }
 
@@ -296,4 +298,42 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     'BAD_REQUEST',
     { kind },
   );
+}
+
+/**
+ * M3 信用總覽：設有額度客戶的使用情形＋全體逾期未收。
+ * over_limit_customers 僅列未收 > 額度者；overdue 為全部客戶逾期未收合計。
+ */
+export function creditOverview(db, today) {
+  const rows = db.prepare(`
+    select c.id, c.name, c.credit_limit_twd,
+           coalesce(sum(case when s.total_twd - s.paid_amount_twd > 0
+                             then s.total_twd - s.paid_amount_twd else 0 end), 0) as unpaid_twd,
+           coalesce(sum(case when s.due_date is not null and s.due_date < ?
+                              and s.total_twd - s.paid_amount_twd > 0
+                             then s.total_twd - s.paid_amount_twd else 0 end), 0) as overdue_twd
+      from customers c
+      left join sales s on s.customer_id = c.id
+     group by c.id
+    having unpaid_twd > 0 or c.credit_limit_twd is not null
+     order by overdue_twd desc, unpaid_twd desc`).all(today);
+  const customers = rows.map((row) => {
+    const limit = row.credit_limit_twd == null ? null : Number(row.credit_limit_twd);
+    const unpaid = Number(row.unpaid_twd);
+    return {
+      customer_id: row.id,
+      customer_name: row.name,
+      credit_limit_twd: limit,
+      unpaid_twd: unpaid,
+      overdue_twd: Number(row.overdue_twd),
+      usage_ratio: limit && limit > 0 ? Math.round((unpaid / limit) * 10000) / 10000 : null,
+      over_twd: limit && limit > 0 ? Math.max(0, unpaid - limit) : 0,
+    };
+  });
+  return {
+    today,
+    overdue_total_twd: customers.reduce((sum, c) => sum + c.overdue_twd, 0),
+    over_limit_count: customers.filter((c) => c.over_twd > 0).length,
+    customers: customers.filter((c) => c.over_twd > 0 || c.overdue_twd > 0),
+  };
 }

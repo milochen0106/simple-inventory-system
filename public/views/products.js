@@ -531,6 +531,43 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
   const customerPriceInput = el('input', {
     type: 'text', placeholder: `售價 TWD（${isSet ? '每組' : '每個'}）`, style: { width: '180px' },
   });
+  const _now = new Date();
+  const effectiveInput = el('input', {
+    type: 'date', 'aria-label': '價格生效日期', style: { width: '160px' },
+    value: `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`,
+  });
+  const priceNoteInput = el('input', {
+    type: 'text', placeholder: '變更備註（選填）', style: { width: '180px' },
+  });
+  const historyWrap = el('div', {});
+  async function reloadHistory() {
+    try {
+      const rows = await api.get(`/api/customer-prices/history?product_id=${product.id}`);
+      const actionLabel = { create: '新增', update: '修改', delete: '刪除（結束生效）', migration: '遷移起點' };
+      historyWrap.replaceChildren(
+        el('div', { style: { fontWeight: '600', margin: '14px 0 8px' } }, '價格歷史（不可刪除）'),
+        rows.length
+          ? el('div', { class: 'table-wrap' }, el('table', {},
+            el('thead', {}, el('tr', {},
+              el('th', {}, '客戶'), el('th', {}, '動作'),
+              el('th', { class: 'numeric' }, '舊價'), el('th', { class: 'numeric' }, '新價'),
+              el('th', {}, '生效日'), el('th', {}, '變更者'), el('th', {}, '變更時間'),
+              el('th', {}, '備註'))),
+            el('tbody', {}, ...rows.map((r) => el('tr', {},
+              el('td', {}, r.customer_name ?? `#${r.customer_id}`),
+              el('td', {}, actionLabel[r.action] ?? r.action),
+              el('td', { class: 'numeric' }, r.old_price_twd == null ? '—' : twdMoney(r.old_price_twd)),
+              el('td', { class: 'numeric' }, r.new_price_twd == null ? '—' : twdMoney(r.new_price_twd)),
+              el('td', {}, r.effective_from),
+              el('td', {}, r.changed_by_name ?? '系統／遷移'),
+              el('td', {}, String(r.changed_at ?? '').replace('T', ' ').slice(0, 19)),
+              el('td', {}, r.note ?? '—'))))))
+          : el('div', { style: { fontSize: '13px', color: 'var(--muted)' } }, '尚無價格歷史。'),
+      );
+    } catch {
+      historyWrap.replaceChildren();
+    }
+  }
 
   let prices = [...customerPrices];
 
@@ -554,6 +591,7 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
       // 重新查詢失敗時保留原本畫面
     }
     renderPriceTable();
+    reloadHistory();
   }
 
   function renderPriceTable() {
@@ -566,6 +604,8 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
     const rows = prices.map((row) => el('tr', {},
       el('td', {}, row.customer_name),
       el('td', { class: 'numeric' }, twdMoney(row.price_twd)),
+      el('td', {}, row.effective_from ?? '—'),
+      el('td', {}, row.note ?? '—'),
       el('td', {}, el('button', {
         class: 'btn btn-danger btn-sm',
         onclick: async () => {
@@ -584,11 +624,13 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
     pricesWrap.replaceChildren(
       el('div', { class: 'table-wrap' }, el('table', {},
         el('thead', {}, el('tr', {},
-          el('th', {}, '客戶'), el('th', { class: 'numeric' }, '售價 (TWD)'), el('th', {}, '操作'))),
+          el('th', {}, '客戶'), el('th', { class: 'numeric' }, '售價 (TWD)'),
+          el('th', {}, '生效日'), el('th', {}, '備註'), el('th', {}, '操作'))),
         el('tbody', {}, ...rows))),
     );
   }
   renderPriceTable();
+  reloadHistory();
 
   return el('section', { class: 'section' },
     el('div', { class: 'section-header' },
@@ -633,11 +675,13 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
       ] : []),
       el('div', {},
         el('div', { style: { fontWeight: '600', marginBottom: '8px' } },
-          `客戶別價格（${isSet ? '每組' : '每個'}，銷貨自動帶入）`),
+          `客戶別價格（${isSet ? '每組' : '每個'}，銷貨依單據日帶生效價；可設未來生效日預告調價）`),
         pricesWrap,
         el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '10px' } },
           customerSelect,
           customerPriceInput,
+          effectiveInput,
+          priceNoteInput,
           el('button', {
             class: 'btn btn-primary btn-sm',
             disabled: customers.length === 0,
@@ -648,13 +692,17 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
                   customer_id: Number(customerSelect.value),
                   product_id: product.id,
                   price_twd: parseAmountOrThrow(customerPriceInput.value.trim(), '客戶別售價'),
+                  effective_from: effectiveInput.value || undefined,
+                  note: priceNoteInput.value.trim() || undefined,
                 });
                 customerPriceInput.value = '';
+                priceNoteInput.value = '';
                 await reloadPrices();
               }, '儲存客戶別價格失敗', '已儲存客戶別價格');
             },
           }, '新增／更新客戶別價格'),
         ),
+        historyWrap,
       ),
     ),
   );

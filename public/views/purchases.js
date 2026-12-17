@@ -251,6 +251,7 @@ export async function renderPurchases(element, params) {
       el('tr', {},
         el('th', {}, '單號'),
         el('th', {}, '日期'),
+        el('th', {}, '到期日'),
         el('th', {}, '供應商'),
         el('th', {}, '模式'),
         el('th', { class: 'numeric' }, '未稅 (TWD)'),
@@ -266,6 +267,7 @@ export async function renderPurchases(element, params) {
     const bodyRows = purchases.map((p) => el('tr', { class: purchaseRowClass() },
       el('td', { class: 'mono', style: { fontSize: '13px' } }, p.doc_no),
       el('td', {}, p.date),
+      el('td', {}, p.due_date ? `${p.due_date}${p.due_date_estimated ? '（推算）' : ''}` : '—'),
       el('td', { style: { fontWeight: '500' } }, p.supplier_name),
       el('td', {}, p.import_mode === 'local' ? '本土' : '海外'),
       el('td', { class: 'numeric' }, twdMoney(p.subtotal_twd)),
@@ -353,6 +355,9 @@ export async function renderPurchaseForm(element, params) {
     ...suppliers.map((s) => el('option', { value: s.id }, partyOptionLabel(s))),
   );
   const dateInput = el('input', { type: 'date', value: isNew ? today : '', style: { width: '160px' } });
+  const dueDateInput = el('input', { type: 'date', 'aria-label': '到期日', style: { width: '160px' } });
+  const dueHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', display: 'block' } },
+    isNew ? '留空依供應商付款條件自動推算' : '到期日快照，可逐單修改（留稽核）');
 
   // 海外進口 / 本土進貨 模式切換
   const importModeSelect = el('select', { style: { width: '150px' } },
@@ -643,6 +648,7 @@ export async function renderPurchaseForm(element, params) {
         formData = {
           supplier_id: Number(supplierSelect.value),
           date: dateInput.value,
+          due_date: dueDateInput.value || (isNew ? undefined : ''),
           import_mode: importModeSelect.value,
           tax_rate: isOverseas ? 0 : Number(taxRateInput.value || 0),
           tax_in_cost: isOverseas ? 0 : (taxInCostCheckbox.checked ? 1 : 0),
@@ -703,6 +709,7 @@ export async function renderPurchaseForm(element, params) {
       el('div', { class: 'form-row' },
         formGroup('供應商', supplierSelect, { minWidth: '200px' }),
         formGroup('日期', dateInput),
+        formGroup('到期日', el('div', {}, dueDateInput, dueHint)),
       ),
     ),
 
@@ -775,6 +782,8 @@ export async function renderPurchaseForm(element, params) {
       const h = purchase.header || purchase;
       supplierSelect.value = h.supplier_id;
       dateInput.value = h.date;
+      dueDateInput.value = h.due_date || '';
+      if (h.due_date_estimated) dueHint.textContent = '此到期日為遷移推算值，可逐單修改（留稽核）';
       importModeSelect.value = h.import_mode === 'local' ? 'local' : 'overseas';
       taxRateInput.value = Number(h.tax_rate) === 0 ? '0' : '0.05';
       taxInCostCheckbox.checked = h.tax_in_cost === 1;

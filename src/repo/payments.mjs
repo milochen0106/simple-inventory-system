@@ -4,6 +4,9 @@ import { nowIso, tx, writeAudit } from '../db.mjs';
 import { getAuthUserId } from '../auth-context.mjs';
 import { fmtMoney } from '../../shared/domain.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
+import {
+  normalizePaymentMethod, paymentMethodLabel, todayTaipei, validDateStr,
+} from './payment-terms.mjs';
 
 const TABLES = { purchase: 'purchases', sale: 'sales' };
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -55,7 +58,9 @@ export function syncDocPayment(db, docType, docId) {
 
 export function listPayments(db, docType, docId) {
   docRow(db, docType, docId);
-  return db.prepare('select * from payments where doc_type = ? and doc_id = ? order by paid_date, id').all(docType, docId);
+  return db.prepare('select * from payments where doc_type = ? and doc_id = ? order by paid_date, id')
+    .all(docType, docId)
+    .map((row) => ({ ...row, method_label: paymentMethodLabel(row.method) }));
 }
 
 export function addPayment(db, docType, docId, data = {}) {
@@ -71,12 +76,19 @@ export function addPayment(db, docType, docId, data = {}) {
     }
     const paidDate = normalizePaidDate(data.paid_date, doc.date);
     assertNotClosed(db, paidDate, docType === 'purchase' ? '付款' : '收款');
-    const result = db.prepare(
-      `insert into payments (doc_type, doc_id, amount_twd, paid_date, method, note, created_at, created_by)
-       values (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(docType, docId, amount, paidDate,
-      data.method ? String(data.method) : null,
+    const methodInfo = normalizePaymentMethod(data);
+    const noteParts = [
+      methodInfo.original_method ? `方式（原始）：${methodInfo.original_method}` : null,
       data.note ? String(data.note) : null,
+    ].filter(Boolean);
+    const result = db.prepare(
+      `insert into payments (doc_type, doc_id, amount_twd, paid_date, method,
+              check_no, check_due_date, check_cleared, note, created_at, created_by)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(docType, docId, amount, paidDate,
+      methodInfo.method, methodInfo.check_no, methodInfo.check_due_date,
+      methodInfo.check_cleared,
+      noteParts.length ? noteParts.join('；') : null,
       nowIso(), data.created_by ?? getAuthUserId() ?? null);
     const id = Number(result.lastInsertRowid);
     const summary = syncDocPayment(db, docType, docId);
@@ -119,34 +131,59 @@ export function assertTotalCoversPaid(db, docType, docId, newTotal) {
   }
 }
 
-/** 帳齡：依單據日期距 today 天數分桶，未付餘額加總。 */
-export function aging(db, type, today) {
+/**
+ * 帳齡（M2）：預設以到期日分桶（未到期／逾期 1–30／31–60／61–90／90+），
+ * basis='doc' 保留單據日檢視（0–30／31–60／61–90／91+，舊欄位相容）。
+ * 兩種基準合計（total）必須一致——同一批未付餘額，僅分桶不同。
+ * due_date 為空的舊單（理論上遷移已回填）以單據日代替並計入 estimated_count。
+ */
+export function aging(db, type, today, { basis = 'due' } = {}) {
   if (!['customer', 'supplier'].includes(type)) {
     throw new AppError(`帳齡類型「${type}」不正確，應為 customer 或 supplier。`, 'BAD_REQUEST', { type });
   }
-  const ref = today && DATE_PATTERN.test(today) ? today : new Date().toISOString().slice(0, 10);
+  if (!['due', 'doc'].includes(basis)) {
+    throw new AppError(`帳齡基準「${basis}」不正確，應為 due（到期日）或 doc（單據日）。`, 'BAD_REQUEST', { basis });
+  }
+  const ref = validDateStr(today) ?? todayTaipei();
   const isCustomer = type === 'customer';
   const rows = db.prepare(`
     select d.${isCustomer ? 'customer_id' : 'supplier_id'} as party_id, p.name as party_name,
-           d.date, (d.total_twd - d.paid_amount_twd) as balance
+           d.date, d.due_date, d.due_date_estimated,
+           (d.total_twd - d.paid_amount_twd) as balance
       from ${isCustomer ? 'sales' : 'purchases'} d
       join ${isCustomer ? 'customers' : 'suppliers'} p on p.id = d.${isCustomer ? 'customer_id' : 'supplier_id'}
      where d.total_twd - d.paid_amount_twd > 0
      order by p.name, d.date`).all();
+  const emptyBuckets = () => (basis === 'due'
+    ? { not_due: 0, overdue_1_30: 0, overdue_31_60: 0, overdue_61_90: 0, overdue_90_plus: 0 }
+    : { d0_30: 0, d31_60: 0, d61_90: 0, d91_plus: 0 });
   const byParty = new Map();
   const refMs = Date.parse(`${ref}T00:00:00Z`);
+  let estimatedCount = 0;
   for (const row of rows) {
-    const days = Math.floor((refMs - Date.parse(`${row.date}T00:00:00Z`)) / 86400000);
-    const bucket = days <= 30 ? 'd0_30' : days <= 60 ? 'd31_60' : days <= 90 ? 'd61_90' : 'd91_plus';
+    if (Number(row.due_date_estimated) === 1) estimatedCount += 1;
+    const baseDate = basis === 'due' ? (row.due_date ?? row.date) : row.date;
+    const days = Math.floor((refMs - Date.parse(`${baseDate}T00:00:00Z`)) / 86400000);
+    let bucket;
+    if (basis === 'due') {
+      bucket = days <= 0 ? 'not_due'
+        : days <= 30 ? 'overdue_1_30'
+          : days <= 60 ? 'overdue_31_60'
+            : days <= 90 ? 'overdue_61_90' : 'overdue_90_plus';
+    } else {
+      bucket = days <= 30 ? 'd0_30' : days <= 60 ? 'd31_60' : days <= 90 ? 'd61_90' : 'd91_plus';
+    }
     if (!byParty.has(row.party_id)) {
-      byParty.set(row.party_id, { party_id: row.party_id, party_name: row.party_name, d0_30: 0, d31_60: 0, d61_90: 0, d91_plus: 0, total: 0 });
+      byParty.set(row.party_id, {
+        party_id: row.party_id, party_name: row.party_name, ...emptyBuckets(), total: 0,
+      });
     }
     const entry = byParty.get(row.party_id);
     entry[bucket] += Number(row.balance);
     entry.total += Number(row.balance);
   }
   const parties = [...byParty.values()];
-  const totals = { d0_30: 0, d31_60: 0, d61_90: 0, d91_plus: 0, total: 0 };
+  const totals = { ...emptyBuckets(), total: 0 };
   for (const p of parties) for (const k of Object.keys(totals)) totals[k] += p[k];
   // D9-6：待處理退貨（沖抵超出餘額或待處理結算）另列提示，不併入帳齡桶。
   const pendingReturns = db.prepare(`
@@ -159,5 +196,66 @@ export function aging(db, type, today) {
   `).all(isCustomer ? 'sales_return' : 'purchase_return')
     .map((row) => ({ party_id: row.party_id, party_name: row.party_name, amount: Number(row.amount) }));
   totals.pending_returns = pendingReturns.reduce((sum, row) => sum + row.amount, 0);
-  return { type, today: ref, parties, totals, pending_returns: pendingReturns };
+  return {
+    type, today: ref, basis, parties, totals,
+    pending_returns: pendingReturns, estimated_due_count: estimatedCount,
+  };
+}
+
+/**
+ * 未兌現支票（M2）：method=check、未標記兌現、票到期日 >= today。
+ * includeOverdue=true 時一併列出已到期未兌現者（overdue 標示）。
+ */
+export function unclearedChecks(db, { today = todayTaipei(), includeOverdue = false } = {}) {
+  const ref = validDateStr(today) ?? todayTaipei();
+  const rows = db.prepare(`
+    select p.id, p.doc_type, p.doc_id, p.amount_twd, p.paid_date, p.method,
+           p.check_no, p.check_due_date, p.check_cleared, p.note,
+           case when p.doc_type = 'sale' then s.doc_no else pu.doc_no end as doc_no,
+           case when p.doc_type = 'sale' then c.name else su.name end as party_name
+      from payments p
+      left join sales s on p.doc_type = 'sale' and s.id = p.doc_id
+      left join customers c on c.id = s.customer_id
+      left join purchases pu on p.doc_type = 'purchase' and pu.id = p.doc_id
+      left join suppliers su on su.id = pu.supplier_id
+     where p.method = 'check' and p.check_cleared = 0
+       and p.check_due_date is not null
+       ${includeOverdue ? '' : 'and p.check_due_date >= ?'}
+     order by p.check_due_date, p.id`).all(...(includeOverdue ? [] : [ref]));
+  const entries = rows.map((row) => ({
+    ...row,
+    amount_twd: Number(row.amount_twd),
+    kind: row.doc_type === 'sale' ? 'receipt' : 'payment',
+    overdue: row.check_due_date < ref,
+  }));
+  return {
+    today: ref,
+    entries,
+    count: entries.length,
+    total_twd: entries.reduce((sum, row) => sum + row.amount_twd, 0),
+    receipts_twd: entries.filter((r) => r.kind === 'receipt')
+      .reduce((sum, row) => sum + row.amount_twd, 0),
+    payments_twd: entries.filter((r) => r.kind === 'payment')
+      .reduce((sum, row) => sum + row.amount_twd, 0),
+  };
+}
+
+/** 標記支票兌現／取消標記（稽核留痕）。 */
+export function setCheckCleared(db, paymentId, cleared) {
+  return tx(db, () => {
+    const payment = db.prepare('select * from payments where id = ?').get(paymentId);
+    if (!payment) throw new AppError(`找不到付款紀錄（id：${paymentId}）`, 'NOT_FOUND', { id: paymentId });
+    if (payment.method !== 'check') {
+      throw new AppError('此收付款紀錄不是支票，無兌現狀態可標記。', 'BAD_REQUEST', { id: paymentId, method: payment.method });
+    }
+    const value = cleared === 1 || cleared === true ? 1 : 0;
+    db.prepare('update payments set check_cleared = ? where id = ?').run(value, paymentId);
+    const after = db.prepare('select * from payments where id = ?').get(paymentId);
+    writeAudit(db, {
+      action: 'update', table: 'payments', recordId: paymentId,
+      before: payment, after,
+      note: `支票 ${payment.check_no} ${value ? '標記已兌現' : '取消兌現標記'}`,
+    });
+    return { ...after, method_label: paymentMethodLabel(after.method) };
+  });
 }

@@ -46,17 +46,35 @@ export function paymentSection({ docType, docId, kind }) {
       const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
       const amountInput = el('input', { type: 'text', placeholder: '金額 (TWD)', style: { width: '140px' } });
       const dateInput = el('input', { type: 'date', value: todayStr, style: { width: '160px' } });
-      const methodInput = el('input', { type: 'text', placeholder: '方式（匯款／現金…）', style: { width: '160px' } });
+      const methodSelect = el('select', { style: { width: '130px' }, 'aria-label': '收付款方式' },
+        el('option', { value: '' }, '方式（未填）'),
+        el('option', { value: 'transfer' }, '匯款'),
+        el('option', { value: 'cash' }, '現金'),
+        el('option', { value: 'check' }, '支票'),
+        el('option', { value: 'other' }, '其他'));
+      const checkNoInput = el('input', { type: 'text', placeholder: '票號（支票必填）', style: { width: '150px', display: 'none' } });
+      const checkDueInput = el('input', { type: 'date', 'aria-label': '支票到期日', style: { width: '160px', display: 'none' } });
+      methodSelect.addEventListener('change', () => {
+        const isCheck = methodSelect.value === 'check';
+        checkNoInput.style.display = isCheck ? '' : 'none';
+        checkDueInput.style.display = isCheck ? '' : 'none';
+      });
       const msg = el('div', { class: 'field-error', style: { display: 'none' } });
       const addBtn = el('button', {
         type: 'button', class: 'btn btn-primary btn-sm', disabled: balance <= 0,
         onclick: async () => {
           msg.style.display = 'none';
           try {
+            if (methodSelect.value === 'check'
+              && (!checkNoInput.value.trim() || !checkDueInput.value)) {
+              throw new Error('付款方式為支票時，票號與支票到期日必填。');
+            }
             await api.post(`/api/${endpoint}/${docId}/payments`, {
               amount_twd: parseAmountOrThrow(amountInput.value, '付款金額'),
               paid_date: dateInput.value,
-              method: methodInput.value.trim() || null,
+              method: methodSelect.value || null,
+              check_no: methodSelect.value === 'check' ? checkNoInput.value.trim() : null,
+              check_due_date: methodSelect.value === 'check' ? checkDueInput.value : null,
             });
             await load();
           } catch (err) {
@@ -70,14 +88,29 @@ export function paymentSection({ docType, docId, kind }) {
           `含稅總額 ${twdMoney(total)}　已${kind === 'purchase' ? '付' : '收'} ${twdMoney(paidAmount)}　未付餘額 ${twdMoney(balance)}`),
         payments.length
           ? el('div', { class: 'table-wrap' }, el('table', { class: 'table' },
-            el('thead', {}, el('tr', {}, el('th', {}, '日期'), el('th', {}, '金額'), el('th', {}, '方式'), el('th', {}, '備註'))),
+            el('thead', {}, el('tr', {}, el('th', {}, '日期'), el('th', {}, '金額'), el('th', {}, '方式'), el('th', {}, '票號／到期日'), el('th', {}, '備註'), el('th', {}, ''))),
             el('tbody', {}, ...payments.map((p) => el('tr', {},
               el('td', {}, p.paid_date),
               el('td', {}, twdMoney(p.amount_twd)),
-              el('td', {}, p.method || '—'),
-              el('td', {}, p.note || '—'))))))
+              el('td', {}, p.method_label || p.method || '—'),
+              el('td', {}, p.method === 'check'
+                ? `${p.check_no || '—'}／${p.check_due_date || '—'}${p.check_cleared ? '（已兌現）' : '（未兌現）'}`
+                : '—'),
+              el('td', {}, p.note || '—'),
+              el('td', {}, ...(canWrite() && p.method === 'check' ? [el('button', {
+                type: 'button', class: 'btn btn-ghost btn-sm',
+                onclick: async () => {
+                  try {
+                    await api.post(`/api/payments/${p.id}/check-cleared`, { cleared: p.check_cleared ? 0 : 1 });
+                    await load();
+                  } catch (err) {
+                    msg.textContent = err.message || '標記兌現失敗';
+                    msg.style.display = 'block';
+                  }
+                },
+              }, p.check_cleared ? '取消兌現' : '標記兌現')] : [])))))))
           : el('div', { style: { color: 'var(--muted)', fontSize: '13px', marginBottom: '12px' } }, '尚無付款紀錄'),
-        ...(canWrite() ? [el('div', { class: 'form-row', style: { marginTop: '12px' } }, amountInput, dateInput, methodInput, addBtn)] : []),
+        ...(canWrite() ? [el('div', { class: 'form-row', style: { marginTop: '12px' } }, amountInput, dateInput, methodSelect, checkNoInput, checkDueInput, addBtn)] : []),
         msg,
       );
     } catch (err) {

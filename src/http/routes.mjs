@@ -17,7 +17,8 @@ import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { decimalPlaces } from '../../shared/domain.mjs';
 import {
-  assertAnomaliesConfirmed, closePeriod, defaultCloseThrough, getPeriodClose, reopenPeriod,
+  assertAnomaliesConfirmed, assertSaleConfirmed, closePeriod, defaultCloseThrough,
+  getPeriodClose, reopenPeriod,
 } from '../repo/controls.mjs';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
@@ -317,6 +318,7 @@ const STATUS_BY_CODE = {
   PAYLOAD_TOO_LARGE: 413,
   IDEMPOTENCY_CONFLICT: 409,
   ANOMALY_CONFIRM_REQUIRED: 409,
+  CREDIT_CONFIRM_REQUIRED: 409,
   PERIOD_CLOSED: 409,
 };
 
@@ -515,6 +517,27 @@ function maskForReader(req, data) {
   return req.user?.role === 'reader' ? maskCosts(data) : data;
 }
 
+/** M3：reader 遮蔽信用額度欄位（額度／使用率／超額），逾期金額比照客戶帳齡可見。 */
+function maskCreditForReader(req, data) {
+  if (req.user?.role !== 'reader') return data;
+  const maskOne = (row) => (row && typeof row === 'object' ? {
+    ...row, credit_limit_twd: null, credit_usage_ratio: null, credit_over_twd: null,
+  } : row);
+  return Array.isArray(data) ? data.map(maskOne) : maskOne(data);
+}
+
+/** F4：reader 遮蔽客戶別價格與價格歷史金額（比照成本遮蔽原則）。 */
+function maskCustomerPricesForReader(req, data) {
+  if (req.user?.role !== 'reader') return data;
+  const maskOne = (row) => (row && typeof row === 'object' ? {
+    ...row,
+    ...('price_twd' in row ? { price_twd: null } : {}),
+    ...('old_price_twd' in row ? { old_price_twd: null } : {}),
+    ...('new_price_twd' in row ? { new_price_twd: null } : {}),
+  } : row);
+  return Array.isArray(data) ? data.map(maskOne) : maskOne(data);
+}
+
 /** 進貨單頭金額欄（與銷貨同名，僅進貨遮蔽）：唯讀角色設 null。 */
 const PURCHASE_AMOUNT_FIELDS = ['subtotal_twd', 'tax_twd', 'total_twd', 'paid_amount_twd', 'total_cost_twd'];
 function maskPurchaseForReader(req, data) {
@@ -572,6 +595,14 @@ export function createRoutes({ router, repo, db }) {
   // 偵測結果寫回 payload.anomalies，repo 建立/編輯時與單據同交易寫入稽核。
   const confirmAnomalies = (kind, payload) => {
     payload.anomalies = assertAnomaliesConfirmed(db, kind, payload);
+    return payload;
+  };
+
+  // L1+M3：銷貨異常＋信用/逾期合併確認（409 附兩份清單，備註必填不硬擋）。
+  const confirmSale = (payload, opts = {}) => {
+    const { anomalies, credit_warnings: creditWarnings } = assertSaleConfirmed(db, payload, opts);
+    payload.anomalies = anomalies;
+    payload.credit_warnings = creditWarnings;
     return payload;
   };
 
@@ -706,6 +737,11 @@ export function createRoutes({ router, repo, db }) {
       address: body.address,
       tax_id: body.tax_id,
       payment_type: body.payment_type,
+      payment_term_type: body.payment_term_type,
+      payment_cutoff_day: body.payment_cutoff_day,
+      payment_due_rule: body.payment_due_rule,
+      payment_due_day: body.payment_due_day,
+      payment_custom_days: body.payment_custom_days,
       note: body.note,
     });
     const duplicates = r.findPartyDuplicates(db, 'supplier', { name: body.name, tax_id: body.tax_id, excludeId: id });
@@ -739,7 +775,7 @@ export function createRoutes({ router, repo, db }) {
       sort: q.sort ?? '',
       dir: q.dir ?? '',
     });
-    sendJson(res, 200, { data: customers });
+    sendJson(res, 200, { data: maskCreditForReader(req, customers) });
   });
 
   router.add('POST', '/api/customers', async (req, res) => {
@@ -752,6 +788,12 @@ export function createRoutes({ router, repo, db }) {
       fax: body.fax,
       address: body.address,
       tax_id: body.tax_id,
+      payment_term_type: body.payment_term_type,
+      payment_cutoff_day: body.payment_cutoff_day,
+      payment_due_rule: body.payment_due_rule,
+      payment_due_day: body.payment_due_day,
+      payment_custom_days: body.payment_custom_days,
+      credit_limit_twd: body.credit_limit_twd,
       note: body.note,
     });
     const duplicates = r.findPartyDuplicates(db, 'customer', { name: body.name, tax_id: body.tax_id, excludeId: id });
@@ -760,7 +802,7 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/customers/:id', async (req, res, params) => {
     const party = r.getParty(db, 'customer', Number(params.id));
-    sendJson(res, 200, { data: party });
+    sendJson(res, 200, { data: maskCreditForReader(req, party) });
   });
 
   router.add('PUT', '/api/customers/:id', async (req, res, params) => {
@@ -778,10 +820,10 @@ export function createRoutes({ router, repo, db }) {
   router.add('GET', '/api/customer-prices', async (req, res) => {
     const q = parseQuery(req.url.split('?')[1] || '');
     sendJson(res, 200, {
-      data: r.listCustomerPrices(db, {
+      data: maskCustomerPricesForReader(req, r.listCustomerPrices(db, {
         customer_id: q.customer_id ? Number(q.customer_id) : null,
         product_id: q.product_id ? Number(q.product_id) : null,
-      }),
+      })),
     });
   });
 
@@ -790,7 +832,21 @@ export function createRoutes({ router, repo, db }) {
     if (!q.customer_id || !q.product_id) {
       throw new AppError('請提供 customer_id 與 product_id。', 'BAD_REQUEST');
     }
-    sendJson(res, 200, { data: r.resolveCustomerPrice(db, Number(q.customer_id), Number(q.product_id)) });
+    sendJson(res, 200, {
+      data: maskCustomerPricesForReader(
+        req, r.resolveCustomerPrice(db, Number(q.customer_id), Number(q.product_id), q.date || null),
+      ),
+    });
+  });
+
+  router.add('GET', '/api/customer-prices/history', async (req, res) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    sendJson(res, 200, {
+      data: maskCustomerPricesForReader(req, r.listCustomerPriceHistory(db, {
+        customer_id: q.customer_id ? Number(q.customer_id) : null,
+        product_id: q.product_id ? Number(q.product_id) : null,
+      })),
+    });
   });
 
   router.add('POST', '/api/customer-prices', async (req, res) => {
@@ -857,7 +913,10 @@ export function createRoutes({ router, repo, db }) {
       supplier_invoice_date: body.supplier_invoice_date,
       note: body.note,
       items: body.items,
+      due_date: body.due_date,
       payment_method: body.payment_method ?? body.method,
+      check_no: body.check_no,
+      check_due_date: body.check_due_date,
       anomaly_note: body.anomaly_note,
       anomalies: body.anomalies,
     }));
@@ -919,11 +978,20 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/payments/:id', async (req, res, params) => {
     sendJson(res, 200, { data: r.deletePayment(db, Number(params.id)) });
   }, { roles: ['admin'] });
+  router.add('POST', '/api/payments/:id/check-cleared', async (req, res, params) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, { data: r.setCheckCleared(db, Number(params.id), body.cleared) });
+  });
   router.add('GET', '/api/aging', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    const result = r.aging(db, q.type ?? 'customer', q.today);
+    const result = r.aging(db, q.type ?? 'customer', q.today, { basis: q.basis ?? 'due' });
     if (req.user?.role === 'reader' && result.type === 'supplier') {
-      const mask = (o) => ({ ...o, d0_30: null, d31_60: null, d61_90: null, d91_plus: null, total: null, pending_returns: null });
+      const mask = (o) => ({
+        ...o, d0_30: null, d31_60: null, d61_90: null, d91_plus: null,
+        not_due: null, overdue_1_30: null, overdue_31_60: null,
+        overdue_61_90: null, overdue_90_plus: null,
+        total: null, pending_returns: null,
+      });
       sendJson(res, 200, {
         data: {
           ...result,
@@ -961,7 +1029,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/sales', async (req, res) => {
-    const body = confirmAnomalies('sale', await readJsonBody(req));
+    const body = confirmSale(await readJsonBody(req));
     const outcome = idempotentCreate(db, req, 'POST /api/sales', body, () => r.createSale(db, {
       customer_id: body.customer_id,
       date: body.date,
@@ -972,9 +1040,14 @@ export function createRoutes({ router, repo, db }) {
       invoice_status: body.invoice_status,
       note: body.note,
       items: body.items,
+      due_date: body.due_date,
       payment_method: body.payment_method ?? body.method,
+      check_no: body.check_no,
+      check_due_date: body.check_due_date,
       anomaly_note: body.anomaly_note,
+      credit_note: body.credit_note,
       anomalies: body.anomalies,
+      credit_warnings: body.credit_warnings,
     }));
     if (!outcome.replay) {
       outcome.payload = { data: withDraftWarnings(outcome.payload.data, 'customer', body.customer_id, body.date) };
@@ -991,14 +1064,18 @@ export function createRoutes({ router, repo, db }) {
   router.add('PUT', '/api/sales/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
     const currentSale = r.getSale(db, Number(params.id));
-    body.anomalies = assertAnomaliesConfirmed(db, 'sale', {
+    const confirmed = assertSaleConfirmed(db, {
       date: body.date ?? currentSale.header.date,
       customer_id: body.customer_id ?? currentSale.header.customer_id,
       items: body.items ?? currentSale.items,
+      tax_rate: body.tax_rate ?? currentSale.header.tax_rate,
       paid: body.paid,
       payment_method: body.payment_method ?? body.method,
       anomaly_note: body.anomaly_note,
-    });
+      credit_note: body.credit_note,
+    }, { excludeSaleId: Number(params.id) });
+    body.anomalies = confirmed.anomalies;
+    body.credit_warnings = confirmed.credit_warnings;
     r.updateSale(db, Number(params.id), body);
     const header = r.getSale(db, Number(params.id)).header;
     sendJson(res, 200, { data: withDraftWarnings({ ok: true }, 'customer', header.customer_id, header.date) });
@@ -1075,7 +1152,11 @@ export function createRoutes({ router, repo, db }) {
       }));
       return;
     }
-    const summary = r.paymentsSummary(db, { from: q.from ?? '', to: q.to ?? '' });
+    const summary = r.paymentsSummary(db, {
+      from: q.from ?? '', to: q.to ?? '',
+      uncleared_checks: q.uncleared_checks === 'true' || q.uncleared_checks === '1',
+      today: q.today || null,
+    });
     if (req.user?.role === 'reader') {
       // F2：reader 供應商付款金額遮蔽（比照應付帳齡），收款可見。
       const maskGroup = (g) => ({
@@ -1088,6 +1169,16 @@ export function createRoutes({ router, repo, db }) {
       summary.entries = summary.entries.map((row) => (
         row.kind === 'payment' ? { ...row, amount_twd: null } : row
       ));
+      if (summary.uncleared_checks) {
+        summary.uncleared_checks = {
+          ...summary.uncleared_checks,
+          entries: summary.uncleared_checks.entries.map((row) => (
+            row.kind === 'payment' ? { ...row, amount_twd: null } : row
+          )),
+          payments_twd: null,
+          total_twd: null,
+        };
+      }
     }
     sendJson(res, 200, { data: summary });
   });
@@ -1190,6 +1281,15 @@ export function createRoutes({ router, repo, db }) {
       dashboard.gross_profit = null;
       dashboard.margin = null;
       if (dashboard.returns) dashboard.returns = { ...dashboard.returns, purchase_return_total: null };
+      if (dashboard.credit) {
+        dashboard.credit = {
+          ...dashboard.credit,
+          overdue_total_twd: null,
+          customers: dashboard.credit.customers.map((c) => ({
+            ...c, credit_limit_twd: null, usage_ratio: null, over_twd: null,
+          })),
+        };
+      }
     }
     sendJson(res, 200, { data: dashboard });
   });

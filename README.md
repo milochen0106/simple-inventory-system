@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.15.0**
+**目前版本：v1.16.0**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -21,6 +21,7 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Monthly close**: 25th of each month (e.g. November = 10/26–11/25), auto-suggested, manually editable
 - **Internal controls (v1.15.0)**: anomaly alerts on create/edit (future date, backdated before current period, zero-amount sale, below-cost incl. set kit cost, local purchase with customs duty, payment without method) — API returns 409 `ANOMALY_CONFIRM_REQUIRED`, resubmit with required `anomaly_note`, recorded in audit; period close (admin, default previous period-end 25th) blocks create/edit/delete of purchases/sales/returns/adjustments/payments on or before the close date, unlock requires a reason, both audited
 - **Closing reports (v1.15.0)**: payments summary (by party/method + entries, reconciled to `payments`), inventory valuation (stock × average cost; set buildable qty/kit cost shown for reference, excluded from total), inventory flow summary (period purchase/sale/return/adjustment net amounts and quantities, per product) — all with CSV export and reader masking of supplier payments/costs
+- **Price history, due dates & credit alerts (v1.16.0, schema v12)**: customer prices carry `effective_from` (default today Asia/Taipei, future-dated changes allowed); sales price by document date with source label (customer/default/manual); full price-change history (create/update/delete, undeletable) on product and customer detail. Structured payment terms per customer/supplier (monthly with cutoff day, default 25, due next month-end by default / prepaid / custom days), `due_date` snapshot on each sale/purchase with audited per-document override, aging by due date (not-due/overdue 1–30/31–60/61–90/90+) with document-date toggle and reconciling totals, structured payment methods (transfer/cash/check/other + check number/due date/cleared marking) and uncleared-check filter in closing reports; legacy documents backfilled with estimated due dates. Customer credit limit (0/blank = unlimited): sale create/edit warns 409 with required note when unpaid + this document exceeds the limit or overdue unpaid exists — never hard-blocks, always audited; dashboard/customer list show usage and overdue; reader masking for limits and price history
 - **Suppliers**: prepaid (pay-on-order) or monthly; customers monthly
 - **Monthly statements**: own period summary, supplier payable statement, customer receivable statement, line-item detail with net/tax/gross totals
 - **Supplier/customer/product detail pages** with history, cumulative amounts, unpaid/receivable

@@ -95,8 +95,9 @@ test('SET-T2: selling 3 sets deducts components, cost 84000, amount 150000', () 
 
 test('SET-T3: customer price 45000 vs default 50000, pcs product too', () => {
   const { db, customerA, customerB, a, setId } = setup();
-  upsertCustomerPrice(db, { customer_id: customerA, product_id: setId, price_twd: 45000 });
-  upsertCustomerPrice(db, { customer_id: customerA, product_id: a, price_twd: 11000 });
+  // Sprint 10 F4：帶價依單據日取生效價，價格須於銷貨日（12-02）前生效。
+  upsertCustomerPrice(db, { customer_id: customerA, product_id: setId, price_twd: 45000, effective_from: '2026-12-01' });
+  upsertCustomerPrice(db, { customer_id: customerA, product_id: a, price_twd: 11000, effective_from: '2026-12-01' });
   assert.deepEqual(
     (({ price_twd, source }) => ({ price_twd, source }))(resolveCustomerPrice(db, customerA, setId)),
     { price_twd: 45000, source: 'customer' },
@@ -279,7 +280,7 @@ test('SET-T6: v11 migration deletes 100pcs docs with list, converts old set to p
     raw.close();
 
     const db = openDb(file);
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 11);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 12);
     // 100pcs 單據與連結退貨/付款刪除
     assert.deepEqual(db.prepare('select doc_no from purchases order by id').all().map((r) => r.doc_no),
       ['P20261201-002', 'P20261201-003']);
