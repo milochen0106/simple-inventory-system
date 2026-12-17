@@ -153,6 +153,7 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   // 降回 v4 結構：卸下 v5 欄位與索引
   legacy.exec('DROP INDEX IF EXISTS idx_products_sku');
   legacy.exec('DROP INDEX IF EXISTS idx_products_barcode');
+  legacy.exec('DROP INDEX IF EXISTS idx_products_norm_key_lookup');
   legacy.exec('ALTER TABLE products DROP COLUMN sku');
   legacy.exec('ALTER TABLE products DROP COLUMN barcode');
   legacy.exec('ALTER TABLE products DROP COLUMN norm_key');
@@ -166,7 +167,7 @@ test('INT-3: legacy upgrade — demo data + duplicate master in a v4 DB, migrate
   let db;
   try {
     db = openDb(dbFile);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 15);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 16);
     assert.ok(existsSync(resolveBackupDir('backups')), '遷移前應自動備份');
     // 示範警示出現
     const detected = detectSeedData(db);
@@ -240,7 +241,7 @@ test('INT-4: backup/restore drill — restore the INT-3 result elsewhere, re-run
   const target = openDb(targetFile);
   const result = restoreDb(target, backupPath, backupDir);
   assert.ok(existsSync(result.backupPath), '還原前應自動備份目標庫');
-  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 15);
+  assert.equal(target.prepare('PRAGMA user_version').get().user_version, 16);
   assert.equal(getProduct(target, productId).stock_qty, 80);
   assert.equal(getProduct(target, productId).sku, 'UN-27355');
   assert.equal(target.prepare('select count(*) c from sales').get().c, 1);

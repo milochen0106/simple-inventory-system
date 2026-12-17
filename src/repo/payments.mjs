@@ -4,6 +4,7 @@ import { nowIso, tx, writeAudit } from '../db.mjs';
 import { getAuthUserId } from '../auth-context.mjs';
 import { fmtMoney } from '../../shared/domain.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
+import { assertTextLength, MAX_CODE_LENGTH, MAX_NOTE_LENGTH } from './text-limits.mjs';
 import {
   normalizePaymentMethod, paymentMethodLabel, todayTaipei, validDateStr,
 } from './payment-terms.mjs';
@@ -43,8 +44,15 @@ function normalizePaidDate(value, docDate) {
 export function syncDocPayment(db, docType, docId) {
   const table = TABLES[docType];
   const doc = docRow(db, docType, docId);
+  // N-1：跳票付款失效，不計入已收（應收回沖）；未兌現支票仍結清單據
+  // 應收帳款，改列應收票據曝險（見 aging/dashboard 分列），不重開餘額
+  // 以免同一筆款被重複收取。
   const row = db.prepare(
-    'select coalesce(sum(amount_twd),0) as total, max(paid_date) as last_date from payments where doc_type = ? and doc_id = ?',
+    `select coalesce(sum(amount_twd),0) as total, max(paid_date) as last_date,
+            coalesce(sum(case when method = 'check' and check_cleared = 0
+                              then amount_twd else 0 end),0) as notes_total
+       from payments
+      where doc_type = ? and doc_id = ? and check_bounced = 0`,
   ).get(docType, docId);
   const paidAmount = Number(row.total);
   const paid = paidAmount >= Number(doc.total_twd) && Number(doc.total_twd) >= 0 && paidAmount > 0 ? 1
@@ -53,14 +61,67 @@ export function syncDocPayment(db, docType, docId) {
   const paidAt = paid ? (row.last_date ? `${row.last_date}T00:00:00.000Z` : doc.paid_at ?? nowIso()) : null;
   db.prepare(`update ${table} set paid_amount_twd = ?, paid = ?, paid_at = ?, updated_at = ? where id = ?`)
     .run(paidAmount, paid, paidAt, nowIso(), docId);
-  return { paid_amount_twd: paidAmount, balance_twd: Number(doc.total_twd) - paidAmount, payment_status: paymentStatus(Number(doc.total_twd), paidAmount) };
+  return {
+    paid_amount_twd: paidAmount,
+    balance_twd: Number(doc.total_twd) - paidAmount,
+    notes_twd: Number(row.notes_total ?? 0),
+    exposure_twd: Number(doc.total_twd) - paidAmount + Number(row.notes_total ?? 0),
+    payment_status: paymentStatus(Number(doc.total_twd), paidAmount),
+  };
+}
+
+export function checkStatus(row, today = todayTaipei()) {
+  if (row.method !== 'check') return null;
+  if (Number(row.check_bounced ?? 0) === 1) return 'bounced';
+  if (Number(row.check_cleared ?? 0) === 1) return 'cleared';
+  if (row.check_due_date && row.check_due_date < today) return 'overdue_uncleared';
+  return 'uncleared';
 }
 
 export function listPayments(db, docType, docId) {
   docRow(db, docType, docId);
   return db.prepare('select * from payments where doc_type = ? and doc_id = ? order by paid_date, id')
     .all(docType, docId)
-    .map((row) => ({ ...row, method_label: paymentMethodLabel(row.method) }));
+    .map((row) => ({
+      ...row, method_label: paymentMethodLabel(row.method), check_status: checkStatus(row),
+    }));
+}
+
+/**
+ * 未兌現票據彙總（N-1）：method=check、未兌現、未跳票。
+ * docType 'sale'=應收票據、'purchase'=應付票據；可依對象分組或限定單一對象。
+ * 舊資料缺到期日者仍計入票據曝險（overdue 僅到期日 < today 者）。
+ */
+export function notesSummary(db, docType, { today = todayTaipei(), partyId = null } = {}) {
+  const isSale = docType === 'sale';
+  const rows = db.prepare(`
+    select d.${isSale ? 'customer_id' : 'supplier_id'} as party_id,
+           coalesce(sum(p.amount_twd), 0) as notes_twd,
+           coalesce(sum(case when p.check_due_date is not null and p.check_due_date < ?
+                             then p.amount_twd else 0 end), 0) as notes_overdue_twd,
+           count(*) as notes_count,
+           coalesce(sum(case when p.check_due_date is not null and p.check_due_date < ?
+                             then 1 else 0 end), 0) as notes_overdue_count
+      from payments p
+      join ${isSale ? 'sales' : 'purchases'} d on d.id = p.doc_id
+     where p.doc_type = ? and p.method = 'check'
+       and p.check_cleared = 0 and p.check_bounced = 0
+       ${partyId == null ? '' : `and d.${isSale ? 'customer_id' : 'supplier_id'} = ?`}
+     group by party_id`).all(today, today, docType, ...(partyId == null ? [] : [partyId]));
+  const byParty = new Map(rows.map((row) => [row.party_id, {
+    party_id: row.party_id,
+    notes_twd: Number(row.notes_twd),
+    notes_overdue_twd: Number(row.notes_overdue_twd),
+    notes_count: Number(row.notes_count),
+    notes_overdue_count: Number(row.notes_overdue_count),
+  }]));
+  const totals = [...byParty.values()].reduce((acc, row) => ({
+    notes_twd: acc.notes_twd + row.notes_twd,
+    notes_overdue_twd: acc.notes_overdue_twd + row.notes_overdue_twd,
+    notes_count: acc.notes_count + row.notes_count,
+    notes_overdue_count: acc.notes_overdue_count + row.notes_overdue_count,
+  }), { notes_twd: 0, notes_overdue_twd: 0, notes_count: 0, notes_overdue_count: 0 });
+  return { by_party: byParty, ...totals };
 }
 
 /**
@@ -81,7 +142,25 @@ export function addPayment(db, docType, docId, data = {}, { statement_id = null 
     }
     const paidDate = normalizePaidDate(data.paid_date, doc.date);
     assertNotClosed(db, paidDate, docType === 'purchase' ? '付款' : '收款');
+    assertTextLength(data.note, '備註', MAX_NOTE_LENGTH);
+    assertTextLength(data.check_no, '支票號碼', MAX_CODE_LENGTH);
     const methodInfo = normalizePaymentMethod(data);
+    // N-7：支票必填票號與到期日，且到期日不得早於收票日（paid_date），
+    // 否則未兌現票據無法追蹤到期與跳票。
+    if (methodInfo.method === 'check') {
+      if (!methodInfo.check_no) {
+        throw new AppError('付款方式為支票時，票號必填。', 'BAD_REQUEST', { check_no: data.check_no ?? null });
+      }
+      if (!methodInfo.check_due_date) {
+        throw new AppError('付款方式為支票時，支票到期日必填。', 'BAD_REQUEST', { check_due_date: data.check_due_date ?? null });
+      }
+      if (methodInfo.check_due_date < paidDate) {
+        throw new AppError(
+          `支票到期日 ${methodInfo.check_due_date} 不得早於收票日 ${paidDate}。`,
+          'BAD_REQUEST', { check_due_date: methodInfo.check_due_date, paid_date: paidDate },
+        );
+      }
+    }
     const noteParts = [
       methodInfo.original_method ? `方式（原始）：${methodInfo.original_method}` : null,
       data.note ? String(data.note) : null,
@@ -118,6 +197,12 @@ export function deletePayment(db, paymentId, { allowLinked = false } = {}) {
   return tx(db, () => {
     const payment = db.prepare('select * from payments where id = ?').get(paymentId);
     if (!payment) throw new AppError(`找不到付款紀錄（id：${paymentId}）`, 'NOT_FOUND', { id: paymentId });
+    if (Number(payment.check_bounced ?? 0) === 1) {
+      throw new AppError(
+        `此筆為跳票紀錄（支票 ${payment.check_no ?? ''}），付款已失效回沖，紀錄須留痕不可刪除；如為誤標，請管理者先取消跳票標記。`,
+        'CONFLICT', { id: paymentId, check_no: payment.check_no },
+      );
+    }
     if (!allowLinked) {
       const offsetReturn = db.prepare(
         'select doc_no from returns where offset_payment_id = ? order by id limit 1',
@@ -218,9 +303,37 @@ export function aging(db, type, today, { basis = 'due' } = {}) {
     entry[bucket] += Number(row.balance);
     entry.total += Number(row.balance);
   }
-  const parties = [...byParty.values()];
+  // N-1 分列：帳齡桶與 total 為應收/應付帳款（單據未付餘額）；未兌現票據
+  // 另列 notes_twd（逾期未兌現 notes_overdue_twd），總曝險 exposure_twd
+  // = total + notes_twd。僅持有票據、帳款已結清的對象也須出現。
+  const notes = notesSummary(db, isCustomer ? 'sale' : 'purchase', { today: ref });
+  for (const [partyId, note] of notes.by_party) {
+    if (!byParty.has(partyId)) {
+      const party = db.prepare(
+        `select name from ${isCustomer ? 'customers' : 'suppliers'} where id = ?`,
+      ).get(partyId);
+      byParty.set(partyId, {
+        party_id: partyId, party_name: party?.name ?? `#${partyId}`, ...emptyBuckets(), total: 0,
+      });
+    }
+  }
+  const parties = [...byParty.values()].map((entry) => {
+    const note = notes.by_party.get(entry.party_id);
+    const notesTwd = note?.notes_twd ?? 0;
+    return {
+      ...entry,
+      notes_twd: notesTwd,
+      notes_overdue_twd: note?.notes_overdue_twd ?? 0,
+      notes_count: note?.notes_count ?? 0,
+      exposure_twd: entry.total + notesTwd,
+    };
+  }).sort((a, b) => String(a.party_name).localeCompare(String(b.party_name), 'zh-Hant'));
   const totals = { ...emptyBuckets(), total: 0 };
   for (const p of parties) for (const k of Object.keys(totals)) totals[k] += p[k];
+  totals.notes_twd = notes.notes_twd;
+  totals.notes_overdue_twd = notes.notes_overdue_twd;
+  totals.notes_count = notes.notes_count;
+  totals.exposure_twd = totals.total + notes.notes_twd;
   // D9-6：待處理退貨（沖抵超出餘額或待處理結算）另列提示，不併入帳齡桶。
   const pendingReturns = db.prepare(`
     select r.party_id, p.name as party_name, coalesce(sum(r.pending_amount_twd), 0) as amount
@@ -239,14 +352,16 @@ export function aging(db, type, today, { basis = 'due' } = {}) {
 }
 
 /**
- * 未兌現支票（M2）：method=check、未標記兌現、票到期日 >= today。
- * includeOverdue=true 時一併列出已到期未兌現者（overdue 標示）。
+ * 未兌現支票（M2/N-1）：method=check、未標記兌現、未跳票。
+ * 預設列票到期日 >= today 者（舊資料無到期日者一併列出並標示，
+ * 以免曝險漏計）；includeOverdue=true 時一併列出已到期未兌現者
+ * （overdue 標示，overdue_twd 合計）。
  */
 export function unclearedChecks(db, { today = todayTaipei(), includeOverdue = false } = {}) {
   const ref = validDateStr(today) ?? todayTaipei();
   const rows = db.prepare(`
     select p.id, p.doc_type, p.doc_id, p.amount_twd, p.paid_date, p.method,
-           p.check_no, p.check_due_date, p.check_cleared, p.note,
+           p.check_no, p.check_due_date, p.check_cleared, p.check_bounced, p.note,
            case when p.doc_type = 'sale' then s.doc_no else pu.doc_no end as doc_no,
            case when p.doc_type = 'sale' then c.name else su.name end as party_name
       from payments p
@@ -254,15 +369,15 @@ export function unclearedChecks(db, { today = todayTaipei(), includeOverdue = fa
       left join customers c on c.id = s.customer_id
       left join purchases pu on p.doc_type = 'purchase' and pu.id = p.doc_id
       left join suppliers su on su.id = pu.supplier_id
-     where p.method = 'check' and p.check_cleared = 0
-       and p.check_due_date is not null
-       ${includeOverdue ? '' : 'and p.check_due_date >= ?'}
-     order by p.check_due_date, p.id`).all(...(includeOverdue ? [] : [ref]));
+     where p.method = 'check' and p.check_cleared = 0 and p.check_bounced = 0
+       ${includeOverdue ? '' : 'and (p.check_due_date is null or p.check_due_date >= ?)'}
+     order by coalesce(p.check_due_date, '9999-12-31'), p.id`).all(...(includeOverdue ? [] : [ref]));
   const entries = rows.map((row) => ({
     ...row,
     amount_twd: Number(row.amount_twd),
     kind: row.doc_type === 'sale' ? 'receipt' : 'payment',
-    overdue: row.check_due_date < ref,
+    overdue: Boolean(row.check_due_date && row.check_due_date < ref),
+    check_status: checkStatus(row, ref),
   }));
   return {
     today: ref,
@@ -273,6 +388,9 @@ export function unclearedChecks(db, { today = todayTaipei(), includeOverdue = fa
       .reduce((sum, row) => sum + row.amount_twd, 0),
     payments_twd: entries.filter((r) => r.kind === 'payment')
       .reduce((sum, row) => sum + row.amount_twd, 0),
+    overdue_twd: entries.filter((r) => r.overdue)
+      .reduce((sum, row) => sum + row.amount_twd, 0),
+    overdue_count: entries.filter((r) => r.overdue).length,
   };
 }
 
@@ -284,6 +402,13 @@ export function setCheckCleared(db, paymentId, cleared) {
     if (payment.method !== 'check') {
       throw new AppError('此收付款紀錄不是支票，無兌現狀態可標記。', 'BAD_REQUEST', { id: paymentId, method: payment.method });
     }
+    if (Number(payment.check_bounced ?? 0) === 1) {
+      throw new AppError(
+        `支票 ${payment.check_no ?? ''} 已跳票（付款失效），不可標記兌現；如誤標請管理者先取消跳票標記。`,
+        'CONFLICT', { id: paymentId, check_no: payment.check_no },
+      );
+    }
+    assertNotClosed(db, payment.paid_date, '支票兌現標記（收付款）');
     const value = cleared === 1 || cleared === true ? 1 : 0;
     db.prepare('update payments set check_cleared = ? where id = ?').run(value, paymentId);
     const after = db.prepare('select * from payments where id = ?').get(paymentId);
@@ -293,5 +418,84 @@ export function setCheckCleared(db, paymentId, cleared) {
       note: `支票 ${payment.check_no} ${value ? '標記已兌現' : '取消兌現標記'}`,
     });
     return { ...after, method_label: paymentMethodLabel(after.method) };
+  });
+}
+
+/**
+ * 標記支票跳票／退票或取消標記（N-1，管理者操作由路由把關）。
+ * 跳票：付款失效——syncDocPayment 不再計入已收，單據餘額（應收/應付
+ * 帳款）回沖，可再收/付款；原紀錄保留標示跳票日期與原因，稽核留痕，
+ * 不可刪除。已兌現者不可直接跳票（先取消兌現標記確認銀行狀態）。
+ * 取消跳票：恢復付款效力；若期間已再收款，恢復會使已收超過單據總額，
+ * 擋下避免超付。跳票日期預設今天，受關帳保護（以跳票日為準，
+ * 收票日在關帳期間者仍可於關帳日後登錄跳票回沖）。
+ */
+export function setCheckBounced(db, paymentId, { bounced = true, note = null, date = null } = {}) {
+  return tx(db, () => {
+    const payment = db.prepare('select * from payments where id = ?').get(paymentId);
+    if (!payment) throw new AppError(`找不到付款紀錄（id：${paymentId}）`, 'NOT_FOUND', { id: paymentId });
+    if (payment.method !== 'check') {
+      throw new AppError('此收付款紀錄不是支票，無跳票狀態可標記。', 'BAD_REQUEST', { id: paymentId, method: payment.method });
+    }
+    assertTextLength(note, '跳票備註', MAX_NOTE_LENGTH);
+    const value = bounced === 1 || bounced === true ? 1 : 0;
+    if (value === 1) {
+      if (Number(payment.check_bounced ?? 0) === 1) {
+        throw new AppError(`支票 ${payment.check_no ?? ''} 已標記跳票，不可重複標記。`, 'CONFLICT', { id: paymentId });
+      }
+      if (Number(payment.check_cleared ?? 0) === 1) {
+        throw new AppError(
+          `支票 ${payment.check_no ?? ''} 已標記兌現，不可直接標記跳票；請先確認銀行狀態並取消兌現標記。`,
+          'CONFLICT', { id: paymentId, check_no: payment.check_no },
+        );
+      }
+      const bounceDate = date == null || date === '' ? todayTaipei() : validDateStr(date);
+      if (!bounceDate) {
+        throw new AppError(`跳票日期「${date}」格式不正確，應為 YYYY-MM-DD。`, 'BAD_REQUEST', { date });
+      }
+      if (bounceDate < payment.paid_date) {
+        throw new AppError(
+          `跳票日期 ${bounceDate} 不可早於收票日 ${payment.paid_date}。`,
+          'BAD_REQUEST', { date: bounceDate, paid_date: payment.paid_date },
+        );
+      }
+      assertNotClosed(db, bounceDate, '支票跳票標記（收付款）');
+      db.prepare(
+        'update payments set check_bounced = 1, check_bounced_at = ?, check_bounce_note = ? where id = ?',
+      ).run(bounceDate, note ? String(note).trim() : null, paymentId);
+    } else {
+      if (Number(payment.check_bounced ?? 0) !== 1) {
+        throw new AppError(`支票 ${payment.check_no ?? ''} 未標記跳票，無需取消。`, 'CONFLICT', { id: paymentId });
+      }
+      assertNotClosed(db, todayTaipei(), '取消跳票標記（收付款）');
+      const doc = docRow(db, payment.doc_type, payment.doc_id);
+      const effective = Number(doc.paid_amount_twd ?? 0);
+      if (effective + Number(payment.amount_twd) > Number(doc.total_twd)) {
+        throw new AppError(
+          `取消跳票將使已${payment.doc_type === 'purchase' ? '付' : '收'}金額超過單據總額`
+          + `（現已${payment.doc_type === 'purchase' ? '付' : '收'} NT$${fmtMoney(effective)}`
+          + `＋本票 NT$${fmtMoney(payment.amount_twd)} > 總額 NT$${fmtMoney(doc.total_twd)}），`
+          + '可能已再收款；請先處理重複收款再取消跳票。',
+          'CONFLICT', { id: paymentId, paid_amount_twd: effective, total_twd: Number(doc.total_twd) },
+        );
+      }
+      db.prepare(
+        'update payments set check_bounced = 0, check_bounced_at = null, check_bounce_note = null where id = ?',
+      ).run(paymentId);
+    }
+    const summary = syncDocPayment(db, payment.doc_type, payment.doc_id);
+    const after = db.prepare('select * from payments where id = ?').get(paymentId);
+    writeAudit(db, {
+      action: 'update', table: 'payments', recordId: paymentId,
+      before: payment, after,
+      note: value
+        ? `支票 ${payment.check_no ?? ''} 跳票/退票，付款失效回沖${payment.doc_type === 'purchase' ? '應付' : '應收'}帳款`
+          + `${note ? `：${String(note).trim()}` : ''}`
+        : `支票 ${payment.check_no ?? ''} 取消跳票標記，恢復付款效力`,
+    });
+    return {
+      ...after, method_label: paymentMethodLabel(after.method),
+      check_status: checkStatus(after), ...summary,
+    };
   });
 }

@@ -25,7 +25,10 @@ function representativeDayForPeriodMonth(ym) {
 
 /** 將 dashboard 資料轉成四張卡片（純函式，可測）。 */
 export function buildDashboardCards(d) {
-  const { period, purchases, sales, gross_profit, margin, receivable, receivable_all } = d;
+  const {
+    period, purchases, sales, gross_profit, margin, receivable, receivable_all,
+    notes_receivable, exposure, notes_receivable_all, exposure_all, notes_overdue_all,
+  } = d;
   const range = `${period.start.slice(5).replace('-', '/')} – ${period.end.slice(5).replace('-', '/')}`;
   const label = period.label || `${period.end.slice(0, 7)} 月結`;
 
@@ -37,7 +40,15 @@ export function buildDashboardCards(d) {
     { label: '進貨總額', periodLabel: label, range, value: purchaseNetTwd == null ? '—' : twdMoney(purchaseNetTwd), subtitle: `${purchases.count} 筆進貨（未稅，台幣總成本，扣進貨退貨）`, tone: '' },
     { label: '銷貨總額', periodLabel: label, range, value: twdMoney(sales.net), subtitle: `${sales.count} 筆銷貨（未稅，扣銷貨退貨）`, tone: 'is-accent' },
     { label: '毛利', periodLabel: label, range, value: gross_profit == null ? '—' : twdMoney(gross_profit), subtitle: margin == null ? '毛利率 —' : `毛利率 ${margin}%`, tone: gross_profit != null && gross_profit < 0 ? 'is-danger' : '' },
-    { label: '本期銷貨未收', periodLabel: label, range, value: twdMoney(receivable), subtitle: `本期銷貨未收（含稅）；全部未收 ${twdMoney(receivable_all ?? receivable)}`, tone: Number(receivable) > 0 ? 'is-warn' : '' },
+    {
+      label: '本期總曝險', periodLabel: label, range,
+      value: twdMoney(exposure ?? receivable),
+      subtitle: `應收帳款 ${twdMoney(receivable)}＋應收票據（未兌現）${twdMoney(notes_receivable ?? 0)}`
+        + `；全部曝險 ${twdMoney(exposure_all ?? receivable_all ?? receivable)}`
+        + `（帳款 ${twdMoney(receivable_all ?? receivable)}＋票據 ${twdMoney(notes_receivable_all ?? 0)}）`
+        + (Number(notes_overdue_all ?? 0) > 0 ? `；逾期未兌現 ${twdMoney(notes_overdue_all)}` : ''),
+      tone: Number(exposure ?? receivable) > 0 ? 'is-warn' : '',
+    },
   ];
 }
 
@@ -310,7 +321,7 @@ export async function renderDashboard(element, params) {
   // M3：信用額度總覽（超額／逾期客戶；reader 額度欄位由後端遮蔽）。
   function renderCredit() {
     const credit = dashboard?.credit;
-    if (!credit || (!credit.customers?.length && !credit.overdue_total_twd)) {
+    if (!credit || (!credit.customers?.length && !credit.overdue_total_twd && !credit.overdue_notes_total_twd)) {
       creditWrap.replaceChildren();
       return;
     }
@@ -319,22 +330,29 @@ export async function renderDashboard(element, params) {
       el('div', { class: 'section-header' },
         el('h2', { class: 'section-title' }, '信用額度與逾期未收')),
       el('p', { style: { fontSize: '14px' } },
-        `逾期未收合計 ${fmt(credit.overdue_total_twd)}；超額客戶 ${credit.over_limit_count} 家`),
+        `逾期未收合計 ${fmt(credit.overdue_total_twd)}；逾期未兌現支票 ${fmt(credit.overdue_notes_total_twd ?? 0)}`
+        + `；應收票據（未兌現）合計 ${fmt(credit.notes_receivable_total_twd ?? 0)}；超額客戶 ${credit.over_limit_count} 家`),
       credit.customers.length
         ? el('div', { class: 'table-wrap' }, el('table', {},
           el('thead', {}, el('tr', {},
-            el('th', {}, '客戶'), el('th', { class: 'numeric' }, '未收'),
+            el('th', {}, '客戶'), el('th', { class: 'numeric' }, '應收帳款'),
+            el('th', { class: 'numeric' }, '應收票據（未兌現）'), el('th', { class: 'numeric' }, '總曝險'),
             el('th', { class: 'numeric' }, '信用額度'), el('th', { class: 'numeric' }, '使用率'),
-            el('th', { class: 'numeric' }, '超額'), el('th', { class: 'numeric' }, '逾期未收'))),
+            el('th', { class: 'numeric' }, '超額'), el('th', { class: 'numeric' }, '逾期未收'),
+            el('th', { class: 'numeric' }, '逾期未兌現'))),
           el('tbody', {}, ...credit.customers.map((c) => el('tr', {},
             el('td', {}, c.customer_name),
             el('td', { class: 'numeric' }, fmt(c.unpaid_twd)),
+            el('td', { class: 'numeric' }, fmt(c.notes_receivable_twd ?? 0)),
+            el('td', { class: 'numeric', style: { fontWeight: '600' } }, fmt(c.exposure_twd ?? c.unpaid_twd)),
             el('td', { class: 'numeric' }, c.credit_limit_twd == null ? '不設限' : fmt(c.credit_limit_twd)),
             el('td', { class: 'numeric' }, c.usage_ratio == null ? '—' : `${Math.round(c.usage_ratio * 100)}%`),
             el('td', { class: 'numeric', style: c.over_twd > 0 ? { color: 'var(--danger)', fontWeight: '600' } : {} },
               c.over_twd > 0 ? fmt(c.over_twd) : '—'),
             el('td', { class: 'numeric', style: c.overdue_twd > 0 ? { color: 'var(--danger)', fontWeight: '600' } : {} },
-              c.overdue_twd > 0 ? fmt(c.overdue_twd) : '—'))))))
+              c.overdue_twd > 0 ? fmt(c.overdue_twd) : '—'),
+            el('td', { class: 'numeric', style: c.overdue_notes_twd > 0 ? { color: 'var(--danger)', fontWeight: '600' } : {} },
+              c.overdue_notes_twd > 0 ? fmt(c.overdue_notes_twd) : '—'))))))
         : el('div', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無超額或逾期客戶'),
     );
   }
@@ -353,21 +371,31 @@ export async function renderDashboard(element, params) {
           ['overdue_90_plus', '逾期 90 天以上']]
         : [['d0_30', '0–30 天'], ['d31_60', '31–60 天'],
           ['d61_90', '61–90 天'], ['d91_plus', '91 天以上']];
-      const table = (title, data) => el('div', {},
+      const table = (title, data, notesLabel) => el('div', {},
         el('h3', { style: { fontSize: '14px', margin: '12px 0 8px' } }, title),
         data.parties.length
           ? el('div', { class: 'table-wrap' }, el('table', {},
             el('thead', {}, el('tr', {}, el('th', {}, '往來對象'),
               ...buckets.map(([, label]) => el('th', { class: 'numeric' }, label)),
-              el('th', { class: 'numeric' }, '總計'))),
+              el('th', { class: 'numeric' }, '帳款合計'),
+              el('th', { class: 'numeric' }, notesLabel),
+              el('th', { class: 'numeric' }, '逾期未兌現'),
+              el('th', { class: 'numeric' }, '總曝險'))),
             el('tbody', {}, ...data.parties.map((r) => el('tr', {},
               el('td', {}, r.party_name),
               ...buckets.map(([key]) => el('td', { class: 'numeric' }, fmt(r[key]))),
-              el('td', { class: 'numeric' }, fmt(r.total))))),
+              el('td', { class: 'numeric' }, fmt(r.total)),
+              el('td', { class: 'numeric' }, fmt(r.notes_twd ?? 0)),
+              el('td', { class: 'numeric', style: r.notes_overdue_twd > 0 ? { color: 'var(--danger)', fontWeight: '600' } : {} },
+                r.notes_overdue_twd > 0 ? fmt(r.notes_overdue_twd) : '—'),
+              el('td', { class: 'numeric', style: { fontWeight: '600' } }, fmt(r.exposure_twd ?? r.total))))),
             el('tfoot', {}, el('tr', { class: 'total-row' },
               el('td', {}, '合計'),
               ...buckets.map(([key]) => el('td', { class: 'numeric' }, fmt(data.totals[key]))),
-              el('td', { class: 'numeric' }, fmt(data.totals.total))))))
+              el('td', { class: 'numeric' }, fmt(data.totals.total)),
+              el('td', { class: 'numeric' }, fmt(data.totals.notes_twd ?? 0)),
+              el('td', { class: 'numeric' }, fmt(data.totals.notes_overdue_twd ?? 0)),
+              el('td', { class: 'numeric' }, fmt(data.totals.exposure_twd ?? data.totals.total))))))
           : el('div', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無未付餘額'));
       const pendingLine = (title, data) => {
         const rows = data.pending_returns ?? [];
@@ -393,9 +421,9 @@ export async function renderDashboard(element, params) {
           ? el('div', { style: { fontSize: '12px', color: 'var(--muted)' } },
             `含 ${estimated} 張遷移推算到期日單據（due_date_estimated），可逐單修改到期日。`)
           : null,
-        table('應收帳款（客戶）', cust),
+        table('應收帳款／應收票據（客戶）', cust, '應收票據（未兌現）'),
         pendingLine('應收', cust),
-        table('應付帳款（供應商）', supp),
+        table('應付帳款／應付票據（供應商）', supp, '應付票據（未兌現）'),
         pendingLine('應付', supp),
       ].filter(Boolean));
     } catch { agingWrap.replaceChildren(); }

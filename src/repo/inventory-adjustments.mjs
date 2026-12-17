@@ -6,6 +6,7 @@ import { getProduct } from './products.mjs';
 import { rebuildInventory } from './inventory.mjs';
 import { assertAdjustmentPeriodUnlocked } from './statements.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
+import { assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 
 const REASONS = new Set(['opening', 'count', 'correction', 'damage', 'loss', 'other']);
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -34,6 +35,7 @@ function normalize(data) {
   if (decimalPlaces(data.qty_delta) > 3) {
     throw new AppError('第 1 列調整數量最多只能有 3 位小數', 'BAD_REQUEST', { qty_delta: data.qty_delta });
   }
+  assertTextLength(data.note, '備註', MAX_NOTE_LENGTH);
   if (!REASONS.has(data.reason)) {
     throw new AppError('請選擇有效的調整原因。', 'BAD_REQUEST', { reason: data.reason });
   }

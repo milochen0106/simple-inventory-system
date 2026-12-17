@@ -15,6 +15,7 @@ import {
   fmtUnitCost, lineAmount, mulDivHalfUp, periodFor, qtyToMilli, taxOf,
 } from '../../shared/domain.mjs';
 import { todayTaipei, validDateStr } from './payment-terms.mjs';
+import { assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 
 export { todayTaipei };
 
@@ -70,6 +71,7 @@ export function defaultCloseThrough(today = todayTaipei()) {
  * 往前縮（等同部分解鎖）必須先解鎖並註明原因。稽核留痕。
  */
 export function closePeriod(db, { through, note } = {}) {
+  assertTextLength(note, '關帳備註', MAX_NOTE_LENGTH);
   const date = requireDate(through, '關帳日期');
   return tx(db, () => {
     const current = getPeriodClose(db).closed_through;
@@ -97,6 +99,7 @@ export function closePeriod(db, { through, note } = {}) {
 /** 解鎖（限 admin 由路由把關），原因必填，稽核留痕。 */
 export function reopenPeriod(db, { reason } = {}) {
   const text = typeof reason === 'string' ? reason.trim() : '';
+  assertTextLength(text, '解鎖原因', MAX_NOTE_LENGTH);
   if (!text) {
     throw new AppError('解鎖必須填寫原因。', 'BAD_REQUEST', { reason });
   }
@@ -278,36 +281,66 @@ export function detectCreditWarnings(db, payload = {}, { today = todayTaipei(), 
   const unpaid = rows.reduce((sum, row) => sum + Number(row.balance), 0);
   const overdueRows = rows.filter((row) => row.due_date && row.due_date < today);
   const overdue = overdueRows.reduce((sum, row) => sum + Number(row.balance), 0);
+  // N-1：未兌現支票為應收票據曝險，信用檢查以應收帳款＋應收票據合計
+  // （總曝險）計；逾期未兌現另行警示。編輯本單時排除本單票據避免重複計。
+  const notesRow = db.prepare(`
+    select coalesce(sum(p.amount_twd), 0) as notes_twd,
+           coalesce(sum(case when p.check_due_date is not null and p.check_due_date < ?
+                             then p.amount_twd else 0 end), 0) as notes_overdue_twd,
+           coalesce(sum(case when p.check_due_date is not null and p.check_due_date < ?
+                             then 1 else 0 end), 0) as notes_overdue_count
+      from payments p
+      join sales d on d.id = p.doc_id
+     where p.doc_type = 'sale' and d.customer_id = ?
+       and p.method = 'check' and p.check_cleared = 0 and p.check_bounced = 0
+       ${excludeSaleId == null ? '' : 'and p.doc_id != ?'}`).get(
+    today, today, customerId, ...(excludeSaleId == null ? [] : [excludeSaleId]),
+  );
+  const notesReceivable = Number(notesRow.notes_twd ?? 0);
+  const overdueNotes = Number(notesRow.notes_overdue_twd ?? 0);
+  const overdueNotesCount = Number(notesRow.notes_overdue_count ?? 0);
+  const exposure = unpaid + notesReceivable;
   const out = [];
   const limit = customer.credit_limit_twd == null ? 0 : Number(customer.credit_limit_twd);
   const thisTotal = estimateSaleTotal(db, payload);
   const paidImmediately = payload.paid === 1 || payload.paid === true;
-  if (limit > 0 && thisTotal != null && !paidImmediately && unpaid + thisTotal > limit) {
+  if (limit > 0 && thisTotal != null && !paidImmediately && exposure + thisTotal > limit) {
     out.push({
       code: 'CREDIT_LIMIT_EXCEEDED',
       label: '超過信用額度',
-      message: `客戶「${customer.name}」信用額度 ${limit} 分，目前未收 ${unpaid} 分，`
-        + `本單含稅 ${thisTotal} 分，合計 ${unpaid + thisTotal} 分，超出 ${unpaid + thisTotal - limit} 分`,
+      message: `客戶「${customer.name}」信用額度 ${limit} 分，目前應收帳款 ${unpaid} 分`
+        + `＋應收票據（未兌現）${notesReceivable} 分，總曝險 ${exposure} 分，`
+        + `本單含稅 ${thisTotal} 分，合計 ${exposure + thisTotal} 分，超出 ${exposure + thisTotal - limit} 分`,
       customer_id: customer.id,
       credit_limit_twd: limit,
       unpaid_twd: unpaid,
+      notes_receivable_twd: notesReceivable,
+      exposure_twd: exposure,
       this_total_twd: thisTotal,
-      projected_twd: unpaid + thisTotal,
-      excess_twd: unpaid + thisTotal - limit,
+      projected_twd: exposure + thisTotal,
+      excess_twd: exposure + thisTotal - limit,
       overdue_twd: overdue,
+      overdue_notes_twd: overdueNotes,
     });
   }
-  if (overdue > 0) {
+  if (overdue > 0 || overdueNotes > 0) {
+    const parts = [];
+    if (overdue > 0) parts.push(`逾期未收 ${overdue} 分（${overdueRows.length} 張單據到期未收清）`);
+    if (overdueNotes > 0) parts.push(`逾期未兌現支票 ${overdueNotes} 分（${overdueNotesCount} 張）`);
     out.push({
       code: 'OVERDUE_UNPAID',
       label: '已有逾期未收',
-      message: `客戶「${customer.name}」已有逾期未收 ${overdue} 分（${overdueRows.length} 張單據到期未收清）`,
+      message: `客戶「${customer.name}」已有${parts.join('、')}`,
       customer_id: customer.id,
       credit_limit_twd: limit > 0 ? limit : null,
       unpaid_twd: unpaid,
+      notes_receivable_twd: notesReceivable,
+      exposure_twd: exposure,
       this_total_twd: thisTotal,
       overdue_twd: overdue,
       overdue_count: overdueRows.length,
+      overdue_notes_twd: overdueNotes,
+      overdue_notes_count: overdueNotesCount,
     });
   }
   return out;
@@ -316,6 +349,8 @@ export function detectCreditWarnings(db, payload = {}, { today = todayTaipei(), 
 function confirmationNote(payload) {
   const anomaly = typeof payload?.anomaly_note === 'string' ? payload.anomaly_note.trim() : '';
   const credit = typeof payload?.credit_note === 'string' ? payload.credit_note.trim() : '';
+  assertTextLength(anomaly, '異常確認備註', MAX_NOTE_LENGTH);
+  assertTextLength(credit, '信用警示確認備註', MAX_NOTE_LENGTH);
   return anomaly || credit;
 }
 

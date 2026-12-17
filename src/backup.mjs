@@ -13,6 +13,15 @@
 //   所有備份建立後以還原同等標準驗證，不過即刪除並大聲失敗。
 // - 自動備份失敗/partial 約 1 小時後重試（成功才等 24 小時），
 //   last_auto_backup_at 只記成功、attempt 另記。
+//
+// Batch2 C組（part3 M2、part4 M-5/M-6/N8）：
+// - 備份先快照再打包（見 backup-bundle）；手動/下載/遷移前/自動/還原前
+//   所有路徑建立後驗證，失敗刪除壞檔並明示（異地副本驗證失敗亦刪除）。
+// - 還原/驗證串流化：逐檔解壓至 staging、逐檔 SHA，不全量載入記憶體；
+//   還原檔上限 MAX_RESTORE_BYTES 與 zip 解壓總量上限一致、單一來源，
+//   路由與 restoreDb 共用同一上限與錯誤訊息。
+// - 啟動孤兒掃描 sweepOrphanAttachmentsOnStartup：只清系統命名且無 DB
+//   紀錄的附件檔與過期 staging/trash 目錄，留 log。
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -28,12 +37,22 @@ import {
 import { AppError } from './errors.mjs';
 import {
   assertAttachmentRowsMatchManifest, backupTimestamp, createBackupBundleWithReport,
-  listAttachmentRows, readBackupBundle,
+  listAttachmentRows, readBackupBundleFile,
 } from './backup-bundle.mjs';
-import { isZipBuffer } from './zip.mjs';
+import { MAX_ZIP_TOTAL_BYTES, isZipFile } from './zip.mjs';
 import {
-  attachmentsDir as defaultAttachmentsDir, resolveAttachmentPath,
+  attachmentsDir as defaultAttachmentsDir, fsyncDir, fsyncFile,
+  sweepOrphanAttachmentFiles,
 } from './attachment-store.mjs';
+
+/**
+ * 還原檔大小上限：與 zip 解壓總量上限一致（串流還原後記憶體不再是瓶頸，
+ * 上限防的是磁碟/時間與 zip bomb）。路由上傳與 restoreDb 共用此常數與
+ * 訊息；備份建立若超過此上限會明示警示（restore_limit_warning），
+ * 避免產生「備份成功、還原被拒」的檔案（M1 同型陷阱）。
+ */
+export const MAX_RESTORE_BYTES = MAX_ZIP_TOTAL_BYTES;
+export const RESTORE_LIMIT_MESSAGE = `備份檔不可超過 ${MAX_RESTORE_BYTES / (1024 * 1024 * 1024)} GiB。`;
 
 /**
  * 相對備份目錄的統一解析基準：程式根目錄（server.mjs 所在目錄）。
@@ -287,8 +306,10 @@ export function reconcileAttachmentsOnStartup(db, { attachmentsDir = defaultAtta
  * 附件遺失/損壞改降級備份明示缺檔（不擋備份）；建立後以還原同等標準驗證
  * （verifyBackupFile），不過即刪除並丟錯，絕不留下不可還原的「成功」備份。
  */
-export function backupDbWithReport(db, dir, { prefix = '進銷存-', attachmentsDir = defaultAttachmentsDir() } = {}) {
-  reconcileAttachmentsOnStartup(db, { attachmentsDir });
+export function backupDbWithReport(db, dir, {
+  prefix = '進銷存-', attachmentsDir = defaultAttachmentsDir(), reconcile = true,
+} = {}) {
+  if (reconcile) reconcileAttachmentsOnStartup(db, { attachmentsDir });
   const report = createBackupBundleWithReport(db, dir, {
     prefix, attachmentsDir, schemaVersion: SCHEMA_VERSION,
   });
@@ -298,6 +319,11 @@ export function backupDbWithReport(db, dir, { prefix = '進銷存-', attachments
       '備份建立後驗證失敗（與還原檢查不一致），已刪除不可還原的備份檔；請檢查資料完整性後重試。',
       'CONFLICT',
     );
+  }
+  if (report.file_bytes > MAX_RESTORE_BYTES) {
+    report.restore_limit_warning = `備份檔大小 ${(report.file_bytes / (1024 * 1024)).toFixed(0)} MiB `
+      + `超過還原上傳上限 ${MAX_RESTORE_BYTES / (1024 * 1024 * 1024)} GiB，`
+      + '無法經介面上傳還原；請先刪除不需要的附件，或保留此檔供管理者以本機路徑處理。';
   }
   return report;
 }
@@ -314,7 +340,8 @@ export function backupDb(db, dir, options = {}) {
  */
 function backupBeforeDestructive(db, dir, attachmentsDir) {
   try {
-    const report = backupDbWithReport(db, dir, { attachmentsDir });
+    // 呼叫端（還原/重設）已先對帳，且還原 staging 可能已存在，不再重跑對帳。
+    const report = backupDbWithReport(db, dir, { attachmentsDir, reconcile: false });
     return {
       path: report.path,
       warning: report.warning ? `回復點為${report.warning}` : null,
@@ -324,6 +351,25 @@ function backupBeforeDestructive(db, dir, attachmentsDir) {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, `進銷存-${backupTimestamp()}.db`);
     db.prepare('VACUUM INTO ?').run(path);
+    // 降級回復點同樣建立後驗證：integrity 不過即刪除並中止破壞性操作，
+    // 不可拿壞檔冒充回復點繼續還原/重設（M2）。
+    let integrityOk = false;
+    try {
+      const check = new DatabaseSync(path, { readOnly: true });
+      try {
+        const rows = check.prepare('PRAGMA integrity_check').all();
+        integrityOk = rows.length === 1 && rows[0].integrity_check === 'ok';
+      } finally { check.close(); }
+    } catch { integrityOk = false; }
+    if (!integrityOk) {
+      rmSync(path, { force: true });
+      throw new AppError(
+        `回復點備份建立後驗證失敗，已刪除壞檔並中止操作（原資料完整保留）：${err.message}`,
+        'CONFLICT',
+      );
+    }
+    fsyncFile(path);
+    fsyncDir(dir);
     return {
       path,
       warning: `回復點僅備份資料庫、未含附件（${err.message}）`,
@@ -332,9 +378,15 @@ function backupBeforeDestructive(db, dir, attachmentsDir) {
   }
 }
 
-export function pruneBackups(dir, keep = 7, { prefix = '進銷存-', excludeAuto = true } = {}) {
+export function pruneBackups(dir, keep = 7, {
+  prefix = '進銷存-', excludeAuto = true, excludePaths = [],
+} = {}) {
   // 清理為 best-effort：檔案被外部刪除/鎖定、目錄不可讀等一律不拋錯，
   // 不可讓已成功的備份因 prune 失敗回 500 或打掛程序（B-05/中-8）。
+  // excludePaths（本次剛建立的備份）永不刪除：時鐘偏移下 mtime 排序
+  // 可能把新備份排最後（part3 M6），下載串流前被刪即失敗。排除者計入
+  // 保留份數（總數仍為 keep），其餘依 mtime 新到舊保留。
+  const excluded = new Set(excludePaths.map((p) => resolve(p)));
   try {
     if (!existsSync(dir)) return;
     const files = [];
@@ -342,11 +394,18 @@ export function pruneBackups(dir, keep = 7, { prefix = '進銷存-', excludeAuto
       if (!name.startsWith(prefix) || !(name.endsWith('.zip') || name.endsWith('.db'))) continue;
       if (excludeAuto && prefix === '進銷存-' && name.startsWith('進銷存-auto-')) continue;
       try {
-        files.push({ path: join(dir, name), mtime: statSync(join(dir, name)).mtimeMs });
+        files.push({
+          path: join(dir, name),
+          mtime: statSync(join(dir, name)).mtimeMs,
+          excluded: excluded.has(resolve(join(dir, name))),
+        });
       } catch { /* 檔案已消失或不可讀，跳過 */ }
     }
     files.sort((a, b) => b.mtime - a.mtime);
-    for (const file of files.slice(keep)) {
+    let slots = Math.max(0, keep - files.filter((f) => f.excluded).length);
+    for (const file of files) {
+      if (file.excluded) continue;
+      if (slots > 0) { slots -= 1; continue; }
       try { unlinkSync(file.path); } catch { /* 清理失敗不影響備份 */ }
     }
   } catch (err) {
@@ -375,14 +434,18 @@ export function restoreDb(db, sourcePath, backupDir = 'backups', {
   if (reconciled.status === 'skipped-active-restore') {
     throw new AppError('另一個還原正在進行中，請稍後再試。', 'CONFLICT');
   }
-  let raw;
+  // 上限先以 stat 檢查（不讀檔），與路由上傳上限/訊息一致（N8）。
+  let sourceSize;
   try {
-    raw = readFileSync(sourcePath);
+    sourceSize = statSync(sourcePath).size;
   } catch (err) {
     throw new AppError(`無法讀取備份檔：${err.message}`, 'BAD_REQUEST');
   }
-  if (!raw.length) throw new AppError('請選擇備份檔。', 'BAD_REQUEST');
-  const bundle = isZipBuffer(raw) ? readBackupBundle(raw) : null;
+  if (!sourceSize) throw new AppError('請選擇備份檔。', 'BAD_REQUEST');
+  if (sourceSize > MAX_RESTORE_BYTES) {
+    throw new AppError(RESTORE_LIMIT_MESSAGE, 'PAYLOAD_TOO_LARGE');
+  }
+  const isBundle = isZipFile(sourcePath);
 
   const workDir = mkdtempSync(join(tmpdir(), 'inventory-restore-'));
   let stagingDir = null;
@@ -390,10 +453,22 @@ export function restoreDb(db, sourcePath, backupDir = 'backups', {
   let crashed = false;
   let markerRetained = false;
   try {
-    // 來源 DB 落地到工作副本（zip 解出或舊 .db 複製），遷移只動副本、不動上傳原檔。
+    // 來源 DB 落地到工作副本（zip 串流解出或舊 .db 複製），遷移只動副本、
+    // 不動上傳原檔。zip 附件逐檔串流解壓至同層 staging（同檔案系統，
+    // 之後 rename 切換），逐檔 SHA 驗證，不全量載入記憶體（M-5）。
     const sourceDbPath = join(workDir, 'source.db');
-    if (bundle) writeFileSync(sourceDbPath, bundle.dbData);
-    else copyFileSync(sourcePath, sourceDbPath);
+    let bundle = null;
+    if (isBundle) {
+      const tag = attachmentsTag(targetAttachmentsDir);
+      stagingDir = join(dirname(targetAttachmentsDir), `.attachments-restore-${tag}-${randomUUID()}`);
+      mkdirSync(stagingDir, { recursive: true });
+      bundle = readBackupBundleFile(sourcePath, {
+        extractAttachmentsTo: stagingDir,
+        dbOutPath: sourceDbPath,
+      });
+    } else {
+      copyFileSync(sourcePath, sourceDbPath);
+    }
 
     let tables = [];
     let attachmentRows = [];
@@ -456,17 +531,14 @@ export function restoreDb(db, sourcePath, backupDir = 'backups', {
       db, backupDir, targetAttachmentsDir,
     );
 
-    // 附件先備妥於同層暫存目錄（同檔案系統，rename 切換），並寫 pending
+    // 附件已串流解壓於同層 staging（舊版 .db 則為空目錄），寫 pending
     // marker 銜接 DB 交易與目錄切換：任一點中斷，啟動對帳都能收尾（N1）。
     const tag = attachmentsTag(targetAttachmentsDir);
-    stagingDir = join(dirname(targetAttachmentsDir), `.attachments-restore-${tag}-${randomUUID()}`);
-    const trashDir = join(dirname(targetAttachmentsDir), `.attachments-old-${tag}-${randomUUID()}`);
-    mkdirSync(stagingDir, { recursive: true });
-    if (bundle) {
-      for (const [storedName, data] of bundle.attachments) {
-        writeFileSync(resolveAttachmentPath(stagingDir, storedName), data);
-      }
+    if (!stagingDir) {
+      stagingDir = join(dirname(targetAttachmentsDir), `.attachments-restore-${tag}-${randomUUID()}`);
+      mkdirSync(stagingDir, { recursive: true });
     }
+    const trashDir = join(dirname(targetAttachmentsDir), `.attachments-old-${tag}-${randomUUID()}`);
     writeRestoreMarker(targetAttachmentsDir, {
       version: 1,
       kind: 'restore',
@@ -475,7 +547,7 @@ export function restoreDb(db, sourcePath, backupDir = 'backups', {
       target: targetAttachmentsDir,
       staging: basename(stagingDir),
       trash: basename(trashDir),
-      expected_stored_names: bundle ? [...bundle.attachments.keys()] : [],
+      expected_stored_names: bundle ? bundle.attachmentNames : [],
       pre_stored_names: listAttachmentRows(db).map((row) => row.stored_name),
       pre_restore_backup: backupPath,
     });
@@ -556,7 +628,7 @@ export function restoreDb(db, sourcePath, backupDir = 'backups', {
       }
     }
 
-    const restored = bundle ? bundle.attachments.size : 0;
+    const restored = bundle ? bundle.attachmentNames.length : 0;
     const missingWarning = missingAttachments.length
       ? `此備份為降級備份，${missingAttachments.length} 份附件檔案在備份當下已遺失或損壞、未還原`
         + `（${missingAttachments.slice(0, 10).map((m) => m.original_name ?? m.stored_name).join('、')}`
@@ -712,14 +784,14 @@ function setSetting(db, key, value) {
 export function verifyBackupFile(file) {
   let workDir = null;
   try {
-    const raw = readFileSync(file);
+    // 串流驗證（M-5）：只讀檔頭判斷格式，zip 逐檔解壓驗 SHA，
+    // 附件不落地、DB 解壓至暫存檔檢查，不全量載入記憶體。
     let dbPath = file;
     let bundle = null;
-    if (isZipBuffer(raw)) {
-      bundle = readBackupBundle(raw);
+    if (isZipFile(file)) {
       workDir = mkdtempSync(join(tmpdir(), 'inventory-verify-backup-'));
       dbPath = join(workDir, 'inventory.db');
-      writeFileSync(dbPath, bundle.dbData);
+      bundle = readBackupBundleFile(file, { dbOutPath: dbPath });
     }
     const check = new DatabaseSync(dbPath, { readOnly: true });
     try {
@@ -769,15 +841,22 @@ export function runAutoBackup(db, {
         mkdirSync(cfg.backup_secondary_dir, { recursive: true });
         secondaryPath = join(cfg.backup_secondary_dir, path.split(/[\\/]/).pop());
         copyFileSync(path, secondaryPath);
+        fsyncFile(secondaryPath);
+        fsyncDir(cfg.backup_secondary_dir);
         if (!verifyBackupFile(secondaryPath)) throw new Error('次要目錄備份完整性檢查失敗');
-      } catch (err) { problems.push(err.message); secondaryPath = null; }
+      } catch (err) {
+        // 異地副本驗證/複製失敗即刪除壞檔，不留冒充成功的備份（M2）。
+        if (secondaryPath) rmSync(secondaryPath, { force: true });
+        problems.push(err.message);
+        secondaryPath = null;
+      }
     }
     // partial（降級/異地失敗）不 prune：約 1 小時重試會產生多份 partial，
     // 若照常保留份數清理，會把事故前最後一份完整備份擠掉。完整成功才清理。
     if (!problems.length) {
-      pruneBackups(cfg.backup_dir, cfg.backup_keep, { prefix: '進銷存-auto-', excludeAuto: false });
+      pruneBackups(cfg.backup_dir, cfg.backup_keep, { prefix: '進銷存-auto-', excludeAuto: false, excludePaths: [path] });
       if (cfg.backup_secondary_dir) {
-        pruneBackups(cfg.backup_secondary_dir, cfg.backup_keep, { prefix: '進銷存-auto-', excludeAuto: false });
+        pruneBackups(cfg.backup_secondary_dir, cfg.backup_keep, { prefix: '進銷存-auto-', excludeAuto: false, excludePaths: secondaryPath ? [secondaryPath] : [] });
       }
     }
     const error = problems.length ? problems.join('；') : null;
@@ -793,6 +872,8 @@ export function runAutoBackup(db, {
       status,
       degraded: report.degraded,
       missing_attachments: report.missing_attachments,
+      ...(report.restore_limit_warning
+        ? { restore_limit_warning: report.restore_limit_warning } : {}),
     };
   } catch (err) {
     try {
@@ -842,4 +923,48 @@ export function startAutoBackupScheduler(db, { intervalMs = 60 * 60 * 1000, log 
   const timer = setInterval(tick, intervalMs);
   timer.unref?.();
   return timer;
+}
+
+/**
+ * 啟動孤兒掃描（M-6）：清除附件目錄中系統命名且無 DB 紀錄的孤兒檔
+ * （上傳崩潰、刪檔失敗殘留）與過期還原 staging/trash 目錄，逐項留 log。
+ * 安全邊界：非系統命名檔案不動；mtime 過新者保留（另一程序上傳/還原中）；
+ * 有 pending marker 的 staging/trash 不動（交啟動對帳處理）。
+ * 失敗不拋錯、不擋啟動。回傳 { removed, failed, kept_recent, removed_dirs }。
+ */
+export function sweepOrphanAttachmentsOnStartup(db, {
+  attachmentsDir = defaultAttachmentsDir(),
+  log = console,
+  minAgeMs,
+  staleDirMinAgeMs = 60 * 60 * 1000,
+} = {}) {
+  const targetDir = resolve(attachmentsDir);
+  let known = [];
+  try {
+    known = listAttachmentRows(db).map((row) => row.stored_name);
+  } catch { /* attachments 表不存在（舊版 DB）視為無附件 */ }
+  const result = sweepOrphanAttachmentFiles(targetDir, known, { log, minAgeMs });
+  const removedDirs = [];
+  try {
+    const parentDir = dirname(targetDir);
+    for (const name of readdirSync(parentDir)) {
+      const match = name.match(/^\.attachments-(?:restore|old)-([0-9a-f]{16})-/);
+      if (!match) continue;
+      // 對應附件目錄仍有 pending marker：還原進行中或待對帳，不動。
+      const marker = join(parentDir, `.attachments-restore-pending-${match[1]}.json`);
+      if (existsSync(marker)) continue;
+      const path = join(parentDir, name);
+      try {
+        const stat = statSync(path);
+        if (!stat.isDirectory()) continue;
+        if (Date.now() - stat.mtimeMs < staleDirMinAgeMs) continue;
+        rmSync(path, { recursive: true, force: true });
+        removedDirs.push(name);
+        log.warn(`[附件孤兒清理] 已刪除過期還原暫存目錄：${name}`);
+      } catch (err) {
+        log.warn(`[附件孤兒清理] 暫存目錄刪除失敗（下次啟動再試）：${name}（${err.message}）`);
+      }
+    }
+  } catch { /* 父目錄不可讀不擋啟動 */ }
+  return { ...result, removed_dirs: removedDirs };
 }

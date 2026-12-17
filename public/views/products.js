@@ -2,7 +2,7 @@
 // 純函式 buildProductRows 可被 Node 測試直接匯入；render* 需瀏覽器環境（document/fetch）。
 import { api } from '../lib/api.mjs';
 import { el, twdMoney, unitCost, alertDialog, confirmDialog, partyOptionLabel } from '../lib/dom.mjs';
-import { canWrite } from '../lib/role.mjs';
+import { canWrite, isAdmin } from '../lib/role.mjs';
 import { parseAmountOrThrow } from '../../shared/domain.mjs';
 import { createSetComponentsEditor } from '../lib/set-components-editor.mjs';
 import { createPager } from '../lib/pager.mjs';
@@ -607,7 +607,7 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
       el('td', { class: 'numeric' }, twdMoney(row.price_twd)),
       el('td', {}, row.effective_from ?? '—'),
       el('td', {}, row.note ?? '—'),
-      el('td', {}, el('button', {
+      el('td', {}, ...(isAdmin() ? [el('button', {
         class: 'btn btn-danger btn-sm',
         onclick: async () => {
           const ok = await confirmDialog({
@@ -621,7 +621,7 @@ function maintenanceSection(product, customers, customerPrices, { onDefaultPrice
             await reloadPrices();
           }, '刪除失敗', '已刪除客戶別價格');
         },
-      }, '刪除'))));
+      }, '刪除')] : [])))); // 客價刪除限管理者
     pricesWrap.replaceChildren(
       el('div', { class: 'table-wrap' }, el('table', {},
         el('thead', {}, el('tr', {},

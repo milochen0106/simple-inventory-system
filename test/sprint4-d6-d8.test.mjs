@@ -87,7 +87,7 @@ test('D6: v8 indexes exist and v7 database migrates to current', () => {
   `);
   downgradeUnitCostColumns(db); // v14 前單位成本為分（*_twd）
   migrate(db);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 15);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 16);
   assert.ok(db.prepare(
     "select name from sqlite_master where type = 'table' and name = 'idempotency_keys'",
   ).get());

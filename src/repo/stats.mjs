@@ -7,6 +7,7 @@ import { detectSeedData } from '../seed.mjs';
 import { periodFor, roundHalfUp } from '../../shared/domain.mjs';
 import { partyEntries } from './ledger-entries.mjs';
 import { getPeriodClose } from './controls.mjs';
+import { notesSummary } from './payments.mjs';
 
 function optionalText(value) {
   if (value == null || value === '') return null;
@@ -91,6 +92,20 @@ export function dashboard(db, today) {
   `).get();
   const receivableAll = Number(receivableAllRow.receivable);
 
+  // N-1 分列：應收帳款（上列 receivable）與應收票據（未兌現支票）分開，
+  // 總曝險 = 兩者合計；逾期未兌現另列警示。本期票據以銷貨單日期歸屬期間。
+  const notesPeriodRow = db.prepare(`
+    select coalesce(sum(p.amount_twd), 0) as notes_twd,
+           coalesce(sum(case when p.check_due_date is not null and p.check_due_date < ?
+                             then p.amount_twd else 0 end), 0) as notes_overdue_twd
+      from payments p
+      join sales d on d.id = p.doc_id
+     where p.doc_type = 'sale' and p.method = 'check'
+       and p.check_cleared = 0 and p.check_bounced = 0
+       and d.date >= ? and d.date <= ?`).get(today, start, end);
+  const notesReceivable = Number(notesPeriodRow.notes_twd ?? 0);
+  const notesAll = notesSummary(db, 'sale', { today });
+
   // D9-6：期間退貨金額與待處理（待退款）總額。
   const returnsRow = db.prepare(`
     select
@@ -109,7 +124,14 @@ export function dashboard(db, today) {
     gross_profit: grossProfit,
     margin,
     receivable,
+    notes_receivable: notesReceivable,
+    notes_overdue: Number(notesPeriodRow.notes_overdue_twd ?? 0),
+    exposure: receivable + notesReceivable,
     receivable_all: receivableAll,
+    notes_receivable_all: notesAll.notes_twd,
+    notes_overdue_all: notesAll.notes_overdue_twd,
+    notes_overdue_count_all: notesAll.notes_overdue_count,
+    exposure_all: receivableAll + notesAll.notes_twd,
     returns: {
       sales_return_total: Number(returnsRow.sales_return_total),
       purchase_return_total: Number(returnsRow.purchase_return_total),
@@ -239,6 +261,8 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
 
     // L3：逐筆流水（含期初餘額）；rows/totals.balance 維持既有單據列語意。
     const flow = partyEntries(db, 'customer', id, { start: start || null, end: end || null });
+    // N-1：應收票據（未兌現）分列，總曝險 = 應收帳款餘額 + 票據。
+    const notes = notesSummary(db, 'sale', { partyId: id }).by_party.get(id);
     return {
       rows: rows.map((row) => ({
         doc_no: row.doc_no,
@@ -257,6 +281,9 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
         payments_total: flow.totals.payments_total,
         returns_gross: flow.totals.returns_gross,
         refunds_total: flow.totals.refunds_total,
+        notes_twd: notes?.notes_twd ?? 0,
+        notes_overdue_twd: notes?.notes_overdue_twd ?? 0,
+        exposure_twd: totals.balance + (notes?.notes_twd ?? 0),
       },
     };
   }
@@ -301,6 +328,7 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     totals.balance = totals.gross - totals.paid;
 
     const flow = partyEntries(db, 'supplier', id, { start: start || null, end: end || null });
+    const notes = notesSummary(db, 'purchase', { partyId: id }).by_party.get(id);
     return {
       rows,
       entries: flow.entries,
@@ -311,6 +339,9 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
         payments_total: flow.totals.payments_total,
         returns_gross: flow.totals.returns_gross,
         refunds_total: flow.totals.refunds_total,
+        notes_twd: notes?.notes_twd ?? 0,
+        notes_overdue_twd: notes?.notes_overdue_twd ?? 0,
+        exposure_twd: totals.balance + (notes?.notes_twd ?? 0),
       },
     };
   }
@@ -339,23 +370,41 @@ export function creditOverview(db, today) {
      group by c.id
     having unpaid_twd > 0 or c.credit_limit_twd is not null
      order by overdue_twd desc, unpaid_twd desc`).all(today);
+  // N-1：信用使用以總曝險（應收帳款＋應收票據未兌現）計，逾期未兌現另列。
+  const notes = notesSummary(db, 'sale', { today });
+  const seen = new Set(rows.map((row) => row.id));
+  for (const partyId of notes.by_party.keys()) {
+    if (seen.has(partyId)) continue;
+    const party = db.prepare('select id, name, credit_limit_twd from customers where id = ?').get(partyId);
+    if (party) rows.push({ ...party, unpaid_twd: 0, overdue_twd: 0 });
+  }
   const customers = rows.map((row) => {
     const limit = row.credit_limit_twd == null ? null : Number(row.credit_limit_twd);
     const unpaid = Number(row.unpaid_twd);
+    const note = notes.by_party.get(row.id);
+    const notesReceivable = note?.notes_twd ?? 0;
+    const exposure = unpaid + notesReceivable;
     return {
       customer_id: row.id,
       customer_name: row.name,
       credit_limit_twd: limit,
       unpaid_twd: unpaid,
+      notes_receivable_twd: notesReceivable,
+      exposure_twd: exposure,
       overdue_twd: Number(row.overdue_twd),
-      usage_ratio: limit && limit > 0 ? Math.round((unpaid / limit) * 10000) / 10000 : null,
-      over_twd: limit && limit > 0 ? Math.max(0, unpaid - limit) : 0,
+      overdue_notes_twd: note?.notes_overdue_twd ?? 0,
+      usage_ratio: limit && limit > 0 ? Math.round((exposure / limit) * 10000) / 10000 : null,
+      over_twd: limit && limit > 0 ? Math.max(0, exposure - limit) : 0,
     };
   });
   return {
     today,
     overdue_total_twd: customers.reduce((sum, c) => sum + c.overdue_twd, 0),
+    overdue_notes_total_twd: customers.reduce((sum, c) => sum + c.overdue_notes_twd, 0),
+    notes_receivable_total_twd: notes.notes_twd,
     over_limit_count: customers.filter((c) => c.over_twd > 0).length,
-    customers: customers.filter((c) => c.over_twd > 0 || c.overdue_twd > 0),
+    customers: customers.filter(
+      (c) => c.over_twd > 0 || c.overdue_twd > 0 || c.overdue_notes_twd > 0,
+    ),
   };
 }

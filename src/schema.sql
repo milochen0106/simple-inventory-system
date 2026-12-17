@@ -303,6 +303,9 @@ CREATE TABLE IF NOT EXISTS payments (
   check_no    TEXT,  -- 支票票號（method=check 必填）
   check_due_date TEXT,  -- 支票到期日
   check_cleared INTEGER NOT NULL DEFAULT 0 CHECK (check_cleared IN (0, 1)),  -- 支票已兌現標記
+  check_bounced INTEGER NOT NULL DEFAULT 0 CHECK (check_bounced IN (0, 1)),  -- SCHEMA v16：支票跳票/退票標記（付款失效回沖應收，紀錄留痕）
+  check_bounced_at TEXT,  -- 跳票日期 YYYY-MM-DD
+  check_bounce_note TEXT,  -- 跳票原因備註
   note        TEXT,
   statement_id INTEGER,  -- SCHEMA v15：對帳單結清自動付款的來源對帳單 id（手動付款為 NULL，作廢只刪此欄位指向者，不以備註文字比對）
   created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

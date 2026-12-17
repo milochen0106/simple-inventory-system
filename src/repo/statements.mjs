@@ -13,13 +13,16 @@ import { apportion, periodFor } from '../../shared/domain.mjs';
 import { getParty } from './parties.mjs';
 import { addPayment, syncDocPayment } from './payments.mjs';
 import { partyEntries } from './ledger-entries.mjs';
-import { assertNotClosed } from './controls.mjs';
+import { assertNotClosed, getPeriodClose } from './controls.mjs';
+import { todayTaipei, validDateStr } from './payment-terms.mjs';
+import { assertTextLength, MAX_LABEL_LENGTH, MAX_NOTE_LENGTH } from './text-limits.mjs';
 
 const DOC_TYPES = new Set(['customer', 'supplier']);
 const DOC_STATUSES = new Set(['draft', 'issued', 'paid', 'void']);
 
-function optionalText(value) {
+function optionalText(value, label = '備註', max = MAX_NOTE_LENGTH) {
   if (value == null || value === '') return null;
+  assertTextLength(value, label, max);
   return String(value);
 }
 
@@ -383,6 +386,7 @@ export function createStatement(db, { type, party_id, period_start, period_end, 
       );
     }
     const docNo = docNumber(db, type, endDate);
+    assertTextLength(label, '對帳單標籤', MAX_LABEL_LENGTH);
     const finalLabel = label || periodFor(endDate).label;
     const at = nowIso();
     const result = db.prepare(`
@@ -399,8 +403,12 @@ export function createStatement(db, { type, party_id, period_start, period_end, 
  * 變更帳單狀態（D11）：draft→issued、issued→paid、draft/issued/paid→void；void 為終態。
  * → paid 時對期間內未付清單據建立付款紀錄（D10-5，note 標記對帳單號）；
  * → void 時刪除本對帳單自動建立的付款紀錄，手動付款保留。
+ * N-4：結清可指定收款日期與方式（opts.paid_date／method／check_no／
+ * check_due_date），預設今天／原方式「對帳單結清」。指定日期落入關帳
+ * 期間時擋下並提示改指定關帳日後日期，不必解鎖；整批同一交易，
+ * 任一單據失敗（支票檢核等）全數回滾、狀態維持 issued。
  */
-export function setStatementStatus(db, id, status) {
+export function setStatementStatus(db, id, status, opts = {}) {
   if (!DOC_STATUSES.has(status)) {
     throw new AppError(`帳單狀態「${status}」不正確。`, 'BAD_REQUEST', { status });
   }
@@ -445,12 +453,41 @@ export function setStatementStatus(db, id, status) {
         `select id, date, total_twd, paid_amount_twd from ${table}
           where ${partyCol} = ? and date >= ? and date <= ? and total_twd - paid_amount_twd > 0`,
       ).all(stmt.party_id, stmt.period_start, stmt.period_end);
-      const today = now.slice(0, 10);
+      const specifiedDate = opts.paid_date == null || opts.paid_date === ''
+        ? null : validDateStr(opts.paid_date);
+      if (opts.paid_date != null && opts.paid_date !== '' && !specifiedDate) {
+        throw new AppError(
+          `結清收款日期「${opts.paid_date}」格式不正確，應為 YYYY-MM-DD。`,
+          'BAD_REQUEST', { paid_date: opts.paid_date },
+        );
+      }
+      const paidDate = specifiedDate ?? todayTaipei();
+      const { closed_through: closedThrough } = getPeriodClose(db);
+      if (closedThrough && paidDate <= closedThrough) {
+        throw new AppError(
+          `結清收款日期 ${paidDate} 落入關帳期間（關帳至 ${closedThrough}，含當日），`
+          + `請改指定 ${closedThrough} 之後的收款日期再結清，不必解鎖。`,
+          'PERIOD_CLOSED',
+          { code: 'PERIOD_CLOSED', closed_through: closedThrough, paid_date: paidDate },
+        );
+      }
+      const latestDocDate = docs.reduce((max, doc) => (doc.date > max ? doc.date : max), '');
+      if (specifiedDate && latestDocDate && specifiedDate < latestDocDate) {
+        throw new AppError(
+          `結清收款日期 ${specifiedDate} 早於期間內單據日期 ${latestDocDate}，請改指定 ${latestDocDate} 之後的日期。`,
+          'BAD_REQUEST', { paid_date: specifiedDate, doc_date: latestDocDate },
+        );
+      }
+      const method = opts.method == null || String(opts.method).trim() === ''
+        ? '對帳單結清' : opts.method;
       for (const doc of docs) {
         addPayment(db, docType, doc.id, {
           amount_twd: Number(doc.total_twd) - Number(doc.paid_amount_twd),
-          paid_date: today >= doc.date ? today : doc.date,
-          method: '對帳單結清',
+          // 未指定日期且今天早於單據日（未來單據）時沿用舊行為以單據日入帳。
+          paid_date: specifiedDate ?? (paidDate >= doc.date ? paidDate : doc.date),
+          method,
+          check_no: opts.check_no ?? null,
+          check_due_date: opts.check_due_date ?? null,
           note: `對帳單結清 ${stmt.doc_no}`,
         }, { statement_id: stmt.id });
       }
@@ -458,7 +495,12 @@ export function setStatementStatus(db, id, status) {
     if (status === 'void') {
       removeStatementPayments(db, stmt);
     }
-    writeAudit(db, { action: 'update', table: 'statements', recordId: id, before, after: getStatement(db, id) });
+    writeAudit(db, {
+      action: 'update', table: 'statements', recordId: id, before, after: getStatement(db, id),
+      note: status === 'paid'
+        ? `對帳單結清：收款日期 ${opts.paid_date || todayTaipei()}、方式 ${opts.method || '對帳單結清（未指定）'}`
+        : null,
+    });
   });
 }
 
@@ -469,12 +511,25 @@ export function setStatementStatus(db, id, status) {
  */
 function removeStatementPayments(db, stmt) {
   const rows = db.prepare(
-    'select id, doc_type, doc_id, paid_date from payments where statement_id = ?',
+    'select id, doc_type, doc_id, paid_date, check_bounced from payments where statement_id = ?',
   ).all(stmt.id);
-  // F1：關帳期間內的結清付款不可因作廢/刪除對帳單被移除。
-  for (const row of rows) assertNotClosed(db, row.paid_date, '收付款');
+  // F1：關帳期間內的結清付款不可因作廢/刪除對帳單被移除（跳票留痕列除外，
+  // 其付款已失效，作廢僅解除來源連結、不動金額）。
+  for (const row of rows) {
+    if (Number(row.check_bounced ?? 0) !== 1) assertNotClosed(db, row.paid_date, '收付款');
+  }
   const affected = new Map();
   for (const row of rows) {
+    if (Number(row.check_bounced ?? 0) === 1) {
+      // N-1：跳票紀錄留痕不可刪；解除 statement_id 連結避免日後誤刪。
+      db.prepare('update payments set statement_id = null where id = ?').run(row.id);
+      writeAudit(db, {
+        action: 'update', table: 'payments', recordId: row.id, before: row,
+        after: { ...row, statement_id: null },
+        note: `對帳單 ${stmt.doc_no} 作廢：跳票紀錄保留留痕，解除結清來源連結`,
+      });
+      continue;
+    }
     db.prepare('delete from payments where id = ?').run(row.id);
     affected.set(`${row.doc_type}:${row.doc_id}`, row);
     writeAudit(db, { action: 'delete', table: 'payments', recordId: row.id, before: row, after: null, note: `對帳單 ${stmt.doc_no} 作廢撤銷` });

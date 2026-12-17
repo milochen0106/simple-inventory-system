@@ -2,7 +2,7 @@ import { api } from '../lib/api.mjs';
 import { el, unitCost, confirmDialog, alertDialog } from '../lib/dom.mjs';
 import { mulHalfUp } from '../../shared/domain.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
-import { canWrite } from '../lib/role.mjs';
+import { canWrite, isAdmin } from '../lib/role.mjs';
 
 const LABELS = { opening: '期初入庫', count: '盤點差異', correction: '更正', damage: '損壞', loss: '遺失', other: '其他' };
 const todayLocal = () => {
@@ -29,8 +29,8 @@ export async function render(element) {
         el('td', {}, LABELS[a.reason] || a.reason), el('td', { class: 'numeric' }, `${a.qty_delta > 0 ? '+' : ''}${a.qty_delta}`),
         el('td', { class: 'numeric' }, a.unit_cost_milli == null ? '沿用當時平均成本' : unitCost(a.unit_cost_milli)), el('td', {}, a.note || '—'),
         el('td', {}, el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
-          ...(canWrite() ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => openEditor(a, element) }, '編輯')] : []),
-          ...(canWrite() ? [el('button', { class: 'btn btn-danger btn-sm', onclick: async () => {
+          ...(isAdmin() ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => openEditor(a, element) }, '編輯')] : []), // 編輯/刪除調整限管理者
+          ...(isAdmin() ? [el('button', { class: 'btn btn-danger btn-sm', onclick: async () => {
             const ok = await confirmDialog({
               title: '刪除庫存調整',
               message: `確定要刪除 ${a.doc_no} 嗎？系統會重算該商品後續庫存與成本。`,

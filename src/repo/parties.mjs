@@ -4,6 +4,11 @@ import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
 import { normalizeTaxId } from './tax-id.mjs';
 import { normalizePaymentTerms, todayTaipei } from './payment-terms.mjs';
+import { notesSummary } from './payments.mjs';
+import {
+  assertTextLength, MAX_ADDRESS_LENGTH, MAX_CONTACT_LENGTH, MAX_NAME_LENGTH,
+  MAX_NOTE_LENGTH, MAX_PHONE_LENGTH,
+} from './text-limits.mjs';
 
 const PARTY_TABLES = Object.freeze({
   supplier: 'suppliers',
@@ -178,6 +183,7 @@ function requireName(value) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new AppError('名稱不可空白', 'BAD_REQUEST');
   }
+  assertTextLength(value.trim(), '名稱', MAX_NAME_LENGTH);
   return value.trim();
 }
 
@@ -220,21 +226,37 @@ function normalizeCreditLimit(value) {
   return n === 0 ? null : n;
 }
 
-/** M3 額度使用率：未收／額度（未設限回 null）；逾期金額一併附上。 */
+/**
+ * N-1 分列：未兌現票據（客戶=應收票據、供應商=應付票據）與總曝險。
+ * unpaid_cents 維持應收/應付帳款（單據未付餘額）語意。
+ */
+function withNotes(row, note) {
+  const notesCents = note?.notes_twd ?? 0;
+  return {
+    ...row,
+    notes_cents: notesCents,
+    notes_overdue_cents: note?.notes_overdue_twd ?? 0,
+    exposure_cents: Number(row.unpaid_cents ?? 0) + notesCents,
+  };
+}
+
+/** M3 額度使用率：總曝險（應收帳款＋應收票據）／額度（未設限回 null）。 */
 function withCreditUsage(row) {
   const limit = row.credit_limit_twd == null ? null : Number(row.credit_limit_twd);
+  const exposure = Number(row.exposure_cents ?? row.unpaid_cents ?? 0);
   return {
     ...row,
     credit_limit_twd: limit,
     credit_usage_ratio: limit && limit > 0
-      ? Math.round((Number(row.unpaid_cents ?? 0) / limit) * 10000) / 10000 : null,
+      ? Math.round((exposure / limit) * 10000) / 10000 : null,
     credit_over_twd: limit && limit > 0
-      ? Math.max(0, Number(row.unpaid_cents ?? 0) - limit) : 0,
+      ? Math.max(0, exposure - limit) : 0,
   };
 }
 
-function optionalText(value) {
+function optionalText(value, label = '備註', max = MAX_NOTE_LENGTH) {
   if (value == null || value === '') return null;
+  assertTextLength(value, label, max);
   return String(value);
 }
 
@@ -255,7 +277,7 @@ const PARTY_SORT = Object.freeze({
  * @param {'supplier'|'customer'} kind
  * @param {{ q?: string, includeInactive?: boolean, payment_type?: string, status?: string, sort?: string, dir?: string }} [opts]
  */
-export function listParties(db, kind, { q = '', includeInactive = false, payment_type, status, sort = '', dir = '' } = {}) {
+export function listParties(db, kind, { q = '', includeInactive = false, payment_type, status, sort = '', dir = '', excludePiiSearch = false } = {}) {
   const table = partyTable(kind);
   const docs = PARTY_DOCS[kind];
   const where = [];
@@ -277,8 +299,15 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
     const like = `%${keyword}%`;
-    where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.mobile like ? or p.fax like ? or p.address like ? or p.tax_id like ? or p.note like ?)');
-    params.push(like, like, like, like, like, like, like, like);
+    if (excludePiiSearch) {
+      // reader 個資遮蔽：遮蔽欄位（聯絡人/電話/手機/傳真/地址/統編）不參與
+      // 搜尋比對，否則可用片段探測是否存在（oracle）。僅比對名稱與備註。
+      where.push('(p.name like ? or p.note like ?)');
+      params.push(like, like);
+    } else {
+      where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.mobile like ? or p.fax like ? or p.address like ? or p.tax_id like ? or p.note like ?)');
+      params.push(like, like, like, like, like, like, like, like);
+    }
   }
 
   const sortKey = typeof sort === 'string' ? sort.trim() : '';
@@ -302,9 +331,10 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
       parties.map((party) => party.id),
       { curStart, curEnd, lastStart, lastEnd },
     );
+    const notes = notesSummary(db, 'purchase');
     const rows = parties.map((party) => {
       const agg = stats.get(party.id) ?? emptySupplierStats();
-      return {
+      return withNotes({
         ...party,
         total_cents: agg.total_cents,
         unpaid_cents: agg.unpaid_cents,
@@ -315,7 +345,7 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
         this_month_received: agg.this_month_received,
         overdue_cents: agg.overdue_cents,
         overdue_count: agg.overdue_count,
-      };
+      }, notes.by_party.get(party.id));
     });
 
     if (sortCol) {
@@ -355,6 +385,7 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
     group by p.id
     order by ${orderBy}
   `;
+  const saleNotes = notesSummary(db, 'sale');
   const rows = db.prepare(sql)
     .all(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, todayTaipei(), todayTaipei(), ...params)
     .map((row) => ({
@@ -367,7 +398,7 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
     this_month_received: Number(row.this_month_received ?? 0),
     overdue_cents: Number(row.overdue_cents ?? 0),
     overdue_count: Number(row.overdue_count ?? 0),
-  })).map(withCreditUsage);
+  })).map((row) => withCreditUsage(withNotes(row, saleNotes.by_party.get(row.id))));
   return rows;
 }
 
@@ -397,7 +428,7 @@ export function getParty(db, kind, id) {
       [id],
       { curStart, curEnd, lastStart, lastEnd },
     ).get(id) ?? emptySupplierStats();
-    return {
+    return withNotes({
       ...party,
       total_cents: agg.total_cents,
       unpaid_cents: agg.unpaid_cents,
@@ -407,7 +438,7 @@ export function getParty(db, kind, id) {
       this_month_received: agg.this_month_received,
       overdue_cents: agg.overdue_cents,
       overdue_count: agg.overdue_count,
-    };
+    }, notesSummary(db, 'purchase', { partyId: id }).by_party.get(id));
   }
 
   const totals = db.prepare(
@@ -428,7 +459,7 @@ export function getParty(db, kind, id) {
     `,
   ).get(curStart, curEnd, lastStart, lastEnd, curStart, curEnd, todayTaipei(), todayTaipei(), id);
 
-  return withCreditUsage({
+  return withCreditUsage(withNotes({
     ...party,
     total_cents: Number(totals.total_cents),
     unpaid_cents: Number(totals.unpaid_cents),
@@ -438,7 +469,7 @@ export function getParty(db, kind, id) {
     this_month_received: Number(totals.this_month_received ?? 0),
     overdue_cents: Number(totals.overdue_cents ?? 0),
     overdue_count: Number(totals.overdue_count ?? 0),
-  });
+  }, notesSummary(db, 'sale', { partyId: id }).by_party.get(id)));
 }
 
 /**
@@ -472,11 +503,11 @@ export function createParty(db, kind, data = {}) {
             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${kind === 'customer' ? '?, ' : ''}?, 1)`,
     ).run(
       name,
-      optionalText(data.contact),
-      optionalText(data.phone),
-      optionalText(data.mobile),
-      optionalText(data.fax),
-      optionalText(data.address),
+      optionalText(data.contact, '聯絡人', MAX_CONTACT_LENGTH),
+      optionalText(data.phone, '電話', MAX_PHONE_LENGTH),
+      optionalText(data.mobile, '手機', MAX_PHONE_LENGTH),
+      optionalText(data.fax, '傳真', MAX_PHONE_LENGTH),
+      optionalText(data.address, '地址', MAX_ADDRESS_LENGTH),
       taxId,
       paymentType,
       terms.payment_term_type,
@@ -515,23 +546,23 @@ export function updateParty(db, kind, id, data = {}) {
   }
   if (Object.hasOwn(data, 'contact')) {
     sets.push('contact = ?');
-    params.push(optionalText(data.contact));
+    params.push(optionalText(data.contact, '聯絡人', MAX_CONTACT_LENGTH));
   }
   if (Object.hasOwn(data, 'phone')) {
     sets.push('phone = ?');
-    params.push(optionalText(data.phone));
+    params.push(optionalText(data.phone, '電話', MAX_PHONE_LENGTH));
   }
   if (Object.hasOwn(data, 'mobile')) {
     sets.push('mobile = ?');
-    params.push(optionalText(data.mobile));
+    params.push(optionalText(data.mobile, '手機', MAX_PHONE_LENGTH));
   }
   if (Object.hasOwn(data, 'fax')) {
     sets.push('fax = ?');
-    params.push(optionalText(data.fax));
+    params.push(optionalText(data.fax, '傳真', MAX_PHONE_LENGTH));
   }
   if (Object.hasOwn(data, 'address')) {
     sets.push('address = ?');
-    params.push(optionalText(data.address));
+    params.push(optionalText(data.address, '地址', MAX_ADDRESS_LENGTH));
   }
   if (Object.hasOwn(data, 'tax_id')) {
     sets.push('tax_id = ?');

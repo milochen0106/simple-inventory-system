@@ -45,7 +45,7 @@ function normalizeBound(value, label) {
  *   includePurchases=false（唯讀角色）時不輸出進貨段與進貨退貨列。
  * @returns {string} CSV 文字（不含 BOM，由路由層加）
  */
-export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = true } = {}) {
+export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = true, maskTaxId = false } = {}) {
   const start = normalizeBound(from, 'from');
   const end = normalizeBound(to, 'to');
   if (start && end && end < start) {
@@ -82,7 +82,7 @@ export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = t
     salesTax += Number(row.tax_twd);
     salesTotal += Number(row.total_twd);
     lines.push(csvLine([
-      row.date, row.doc_no, row.party_name, row.tax_id ?? '',
+      row.date, row.doc_no, row.party_name, maskTaxId ? '' : (row.tax_id ?? ''),
       yuan(row.subtotal_twd), yuan(row.tax_twd), yuan(row.total_twd),
       row.invoice_no ?? '', row.invoice_date ?? '',
       INVOICE_STATUS_LABELS[row.invoice_status] ?? row.invoice_status,
@@ -120,7 +120,7 @@ export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = t
       tax += Number(row.tax_twd);
       total += Number(row.total_twd);
       lines.push(csvLine([
-        row.date, row.doc_no, row.party_name, row.tax_id ?? '',
+        row.date, row.doc_no, row.party_name, maskTaxId ? '' : (row.tax_id ?? ''),
         yuan(row.subtotal_twd), yuan(row.tax_twd), yuan(row.total_twd),
         row.supplier_invoice_no ?? '', row.supplier_invoice_date ?? '',
       ]));
@@ -225,12 +225,16 @@ function groupSum(rows, keyOf, labelOf) {
 /**
  * F2 收付款彙總：期間內 payments 逐筆＋依對象/方式彙總，合計與 payments 表勾稽。
  * 收款 = sale 付款（客戶），付款 = purchase 付款（供應商）；含退貨沖抵與對帳單結清。
+ * N-3 分列：total_twd = cash_total（現金/匯款/票據等實際流入）+ offset_total
+ * （退貨沖抵等非現金沖抵）；breakdown 再分現金類／票據（未兌現子項）／
+ * 對帳單結清未指定方式／沖抵。跳票付款失效，不計入合計，另列
+ * bounced_total_twd，逐筆明細仍留痕標示。
  */
-export function paymentsSummary(db, { from = '', to = '', uncleared_checks = false, today = null } = {}) {
+export function paymentsSummary(db, { from = '', to = '', uncleared_checks = false, include_overdue_checks = false, today = null } = {}) {
   const period = normalizePeriod(from, to);
   const rows = db.prepare(`
     select p.id, p.doc_type, p.doc_id, p.amount_twd, p.paid_date, p.method,
-           p.check_no, p.check_due_date, p.check_cleared, p.note,
+           p.check_no, p.check_due_date, p.check_cleared, p.check_bounced, p.note,
            case when p.doc_type = 'sale' then s.doc_no else pu.doc_no end as doc_no,
            case when p.doc_type = 'sale' then s.customer_id else pu.supplier_id end as party_id,
            case when p.doc_type = 'sale' then c.name else su.name end as party_name
@@ -255,19 +259,41 @@ export function paymentsSummary(db, { from = '', to = '', uncleared_checks = fal
     check_no: row.check_no ?? null,
     check_due_date: row.check_due_date ?? null,
     check_cleared: Number(row.check_cleared ?? 0),
+    check_bounced: Number(row.check_bounced ?? 0),
+    category: row.method === '退貨沖抵' ? 'offset'
+      : row.method === 'check' ? 'check'
+        : row.method === '對帳單結清' ? 'statement' : 'cash',
     amount_twd: Number(row.amount_twd),
     note: row.note ?? null,
   }));
-  const summarize = (entries) => ({
-    by_party: groupSum(entries, (r) => `party:${r.party_id}`, (r) => ({
-      party_id: r.party_id, party_name: r.party_name,
-    })),
-    by_method: groupSum(entries, (r) => `method:${r.method_label}`, (r) => ({
-      method: r.method, method_label: r.method_label,
-    })),
-    count: entries.length,
-    total_twd: entries.reduce((sum, r) => sum + r.amount_twd, 0),
-  });
+  const summarize = (allEntries) => {
+    const entries = allEntries.filter((r) => r.check_bounced !== 1);
+    const bounced = allEntries.filter((r) => r.check_bounced === 1);
+    const sumBy = (pred) => entries.filter(pred).reduce((sum, r) => sum + r.amount_twd, 0);
+    const offsetTotal = sumBy((r) => r.category === 'offset');
+    const total = entries.reduce((sum, r) => sum + r.amount_twd, 0);
+    return {
+      by_party: groupSum(entries, (r) => `party:${r.party_id}`, (r) => ({
+        party_id: r.party_id, party_name: r.party_name,
+      })),
+      by_method: groupSum(entries, (r) => `method:${r.method_label}`, (r) => ({
+        method: r.method, method_label: r.method_label,
+      })),
+      count: entries.length,
+      total_twd: total,
+      cash_total: total - offsetTotal,
+      offset_total: offsetTotal,
+      breakdown: {
+        cash_twd: sumBy((r) => r.category === 'cash'),
+        check_twd: sumBy((r) => r.category === 'check'),
+        check_uncleared_twd: sumBy((r) => r.category === 'check' && r.check_cleared !== 1),
+        statement_twd: sumBy((r) => r.category === 'statement'),
+        offset_twd: offsetTotal,
+      },
+      bounced_count: bounced.length,
+      bounced_total_twd: bounced.reduce((sum, r) => sum + r.amount_twd, 0),
+    };
+  };
   const result = {
     period,
     receipts: summarize(rows.filter((r) => r.kind === 'receipt')),
@@ -276,7 +302,7 @@ export function paymentsSummary(db, { from = '', to = '', uncleared_checks = fal
   };
   // M2：結帳報表可篩未兌現支票（票到期日 >= 今天且未標記兌現，不限報表期間）。
   if (uncleared_checks) {
-    result.uncleared_checks = unclearedChecks(db, { today: today ?? todayTaipei() });
+    result.uncleared_checks = unclearedChecks(db, { today: today ?? todayTaipei(), includeOverdue: include_overdue_checks });
   }
   return result;
 }
@@ -292,6 +318,14 @@ export function paymentsSummaryCsv(db, { from = '', to = '', maskSupplierPayment
     csvLine(['客戶', '筆數', '金額']),
     ...summary.receipts.by_party.map((r) => csvLine([r.party_name ?? '', r.count, yuan(r.amount_twd)])),
     csvLine(['收款合計', summary.receipts.count, yuan(summary.receipts.total_twd)]),
+    csvLine(['其中：現金/匯款', '', yuan(summary.receipts.breakdown.cash_twd)]),
+    csvLine(['其中：票據（未兌現）', '', `${yuan(summary.receipts.breakdown.check_twd)}（${yuan(summary.receipts.breakdown.check_uncleared_twd)}）`]),
+    csvLine(['其中：對帳單結清（未指定方式）', '', yuan(summary.receipts.breakdown.statement_twd)]),
+    csvLine(['現金/票據流入合計（cash_total）', '', yuan(summary.receipts.cash_total)]),
+    csvLine(['非現金沖抵合計（offset_total）', '', yuan(summary.receipts.offset_total)]),
+    ...(summary.receipts.bounced_count
+      ? [csvLine(['跳票失效（不計入合計）', summary.receipts.bounced_count, yuan(summary.receipts.bounced_total_twd)])]
+      : []),
     '[收款彙總（依方式）]',
     csvLine(['方式', '筆數', '金額']),
     ...summary.receipts.by_method.map((r) => csvLine([r.method_label, r.count, yuan(r.amount_twd)])),
@@ -299,15 +333,25 @@ export function paymentsSummaryCsv(db, { from = '', to = '', maskSupplierPayment
     csvLine(['供應商', '筆數', '金額']),
     ...summary.payments_out.by_party.map((r) => csvLine([r.party_name ?? '', r.count, amount('payment', r.amount_twd)])),
     csvLine(['付款合計', summary.payments_out.count, amount('payment', summary.payments_out.total_twd)]),
+    csvLine(['其中：現金/匯款', '', amount('payment', summary.payments_out.breakdown.cash_twd)]),
+    csvLine(['其中：票據（未兌現）', '', summary.payments_out.breakdown.check_twd == null || maskSupplierPayments
+      ? '' : `${yuan(summary.payments_out.breakdown.check_twd)}（${yuan(summary.payments_out.breakdown.check_uncleared_twd)}）`]),
+    csvLine(['其中：對帳單結清（未指定方式）', '', amount('payment', summary.payments_out.breakdown.statement_twd)]),
+    csvLine(['現金/票據流出合計（cash_total）', '', amount('payment', summary.payments_out.cash_total)]),
+    csvLine(['非現金沖抵合計（offset_total）', '', amount('payment', summary.payments_out.offset_total)]),
+    ...(summary.payments_out.bounced_count
+      ? [csvLine(['跳票失效（不計入合計）', summary.payments_out.bounced_count, amount('payment', summary.payments_out.bounced_total_twd)])]
+      : []),
     '[付款彙總（依方式）]',
     csvLine(['方式', '筆數', '金額']),
     ...summary.payments_out.by_method.map((r) => csvLine([r.method_label, r.count, amount('payment', r.amount_twd)])),
     '[逐筆明細]',
-    csvLine(['日期', '收/付', '對象', '單號', '方式', '票號', '支票到期日', '已兌現', '金額', '備註']),
+    csvLine(['日期', '收/付', '對象', '單號', '方式', '票號', '支票到期日', '已兌現', '跳票', '金額', '備註']),
     ...summary.entries.map((r) => csvLine([
       r.paid_date, r.kind === 'receipt' ? '收款' : '付款', r.party_name ?? '',
       r.doc_no ?? '', r.method_label, r.check_no ?? '', r.check_due_date ?? '',
       r.method === 'check' ? (r.check_cleared ? '是' : '否') : '',
+      r.check_bounced ? '是（失效）' : '',
       amount(r.kind, r.amount_twd), r.note ?? '',
     ])),
   ];

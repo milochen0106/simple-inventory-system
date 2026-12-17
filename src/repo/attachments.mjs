@@ -2,23 +2,30 @@
 // 權限在 API 層：admin/operator 上傳下載、刪除限 admin、reader 完全不可見。
 // 本層負責：單據存在驗證、寫檔+建紀錄原子性、刪除留稽核、單據刪除時連帶清除。
 
-import { renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { renameSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { nowIso, tx, writeAudit } from '../db.mjs';
 import { AppError } from '../errors.mjs';
+import { assertNotClosed } from './controls.mjs';
 import {
   ATTACHMENT_DOC_TYPES,
   attachmentsDir as defaultAttachmentsDir,
   ensureAttachmentsDir,
+  fsyncDir,
   newStoredName,
   readAttachmentFile,
   resolveAttachmentPath,
   sha256Hex,
   unlinkAttachmentFiles,
   validateAttachmentUpload,
+  writeFileFsync,
 } from '../attachment-store.mjs';
 
 const DOC_LABELS = { purchase: '進貨單', sale: '銷貨單', return: '退貨單' };
+
+// B-11：每張單據附件份數與總量上限（單檔上限見 attachment-store）。
+export const MAX_ATTACHMENTS_PER_DOC = 50;
+export const MAX_ATTACHMENT_TOTAL_BYTES_PER_DOC = 100 * 1024 * 1024; // 100 MiB/單
 
 export function assertAttachmentDocType(docType) {
   if (!ATTACHMENT_DOC_TYPES[docType]) {
@@ -29,7 +36,7 @@ export function assertAttachmentDocType(docType) {
 
 function assertDocExists(db, docType, docId) {
   const table = ATTACHMENT_DOC_TYPES[assertAttachmentDocType(docType)];
-  const row = db.prepare(`select id, doc_no from ${table} where id = ?`).get(docId);
+  const row = db.prepare(`select id, doc_no, date from ${table} where id = ?`).get(docId);
   if (!row) {
     throw new AppError(`找不到${DOC_LABELS[docType]}（id：${docId}）`, 'NOT_FOUND', { id: docId });
   }
@@ -67,14 +74,34 @@ export function createAttachment(db, {
   attachmentsDir = defaultAttachmentsDir(),
 }) {
   const doc = assertDocExists(db, docType, docId);
+  // B-08：關帳期間單據附件不可新增（證據文件增刪比照單據鎖定）。
+  assertNotClosed(db, doc.date, `${DOC_LABELS[docType]}附件`);
+  const usage = db.prepare(
+    'select count(*) as c, coalesce(sum(size_bytes), 0) as bytes from attachments where doc_type = ? and doc_id = ?',
+  ).get(docType, docId);
+  if (Number(usage.c) >= MAX_ATTACHMENTS_PER_DOC) {
+    throw new AppError(
+      `此單據附件已達上限 ${MAX_ATTACHMENTS_PER_DOC} 份，不可再上傳；請管理者先刪除不必要的附件。`,
+      'CONFLICT', { doc_type: docType, doc_id: docId, count: Number(usage.c) },
+    );
+  }
+  if (Number(usage.bytes) + data.length > MAX_ATTACHMENT_TOTAL_BYTES_PER_DOC) {
+    throw new AppError(
+      `此單據附件總量將超過上限 ${MAX_ATTACHMENT_TOTAL_BYTES_PER_DOC / (1024 * 1024)} MiB，不可再上傳；請管理者先刪除不必要的附件。`,
+      'CONFLICT', { doc_type: docType, doc_id: docId, bytes: Number(usage.bytes) },
+    );
+  }
   const { originalName, ext, mime } = validateAttachmentUpload({ filename, contentType, data });
   const storedName = newStoredName(docType, docId, ext);
   const dir = ensureAttachmentsDir(attachmentsDir);
   const target = resolveAttachmentPath(dir, storedName);
   const staging = join(dir, `.upload-${storedName}.tmp`);
-  writeFileSync(staging, data);
+  // M-6：暫存檔寫入後 fsync、rename 後 fsync 目錄，DB 紀錄提交後斷電
+  // 不會指向遺失的檔案（避免備份永遠因缺檔降級）。
+  writeFileFsync(staging, data);
   try {
     renameSync(staging, target);
+    fsyncDir(dir);
   } catch (err) {
     try { unlinkSync(staging); } catch { /* 清理失敗不掩蓋原錯誤 */ }
     throw err;
@@ -101,7 +128,7 @@ export function createAttachment(db, {
       return publicRow(row);
     });
   } catch (err) {
-    try { unlinkSync(target); } catch { /* 清理失敗不掩蓋原錯誤 */ }
+    try { unlinkSync(target); fsyncDir(dir); } catch { /* 清理失敗不掩蓋原錯誤 */ }
     throw err;
   }
 }
@@ -118,9 +145,19 @@ export function downloadAttachment(db, id, { attachmentsDir = defaultAttachments
   return { row: publicRow(row), data: readAttachmentFile(attachmentsDir, row) };
 }
 
-/** 刪除附件（API 層限 admin）：交易內刪紀錄+稽核，提交後刪實體檔。 */
+/**
+ * 刪除附件（API 層限 admin）：交易內刪紀錄+稽核，提交後刪實體檔。
+ * 實體檔刪除失敗（被鎖定等）不推翻已提交結果（M-6）：回成功附警示與
+ * 待清理清單，待清理清單另留稽核，啟動孤兒掃描會再清理。
+ */
 export function deleteAttachment(db, id, { attachmentsDir = defaultAttachmentsDir() } = {}) {
   const row = getAttachment(db, id);
+  // B-08：關帳期間單據附件不可刪除。單據已不存在時（孤兒紀錄）不擋清理。
+  const docTable = ATTACHMENT_DOC_TYPES[row.doc_type];
+  const doc = docTable
+    ? db.prepare(`select date from ${docTable} where id = ?`).get(row.doc_id)
+    : null;
+  if (doc) assertNotClosed(db, doc.date, `${DOC_LABELS[row.doc_type]}附件`);
   tx(db, () => {
     db.prepare('delete from attachments where id = ?').run(id);
     writeAudit(db, {
@@ -131,8 +168,14 @@ export function deleteAttachment(db, id, { attachmentsDir = defaultAttachmentsDi
       note: `刪除附件「${row.original_name}」（${DOC_LABELS[row.doc_type]} id ${row.doc_id}）`,
     });
   });
-  unlinkAttachmentFiles(attachmentsDir, [row.stored_name]);
-  return { ok: true, id };
+  const report = removeAttachmentFiles([row.stored_name], { attachmentsDir, db });
+  return {
+    ok: true,
+    id,
+    ...(report.warning
+      ? { warning: report.warning, pending_cleanup: report.pending_cleanup }
+      : {}),
+  };
 }
 
 /**
@@ -154,7 +197,36 @@ export function deleteAttachmentRowsForDoc(db, docType, docId) {
   return rows.map((row) => row.stored_name);
 }
 
-export function removeAttachmentFiles(storedNames, { attachmentsDir = defaultAttachmentsDir() } = {}) {
-  if (!storedNames?.length) return 0;
-  return unlinkAttachmentFiles(attachmentsDir, storedNames);
+/**
+ * 交易提交後刪附件實體檔（M-6）：逐檔 best-effort，失敗不拋錯、不推翻
+ * 已提交的刪除結果。回傳 { removed, failed, pending_cleanup, warning }；
+ * 有失敗且提供 db 時，待清理清單寫入稽核，啟動孤兒掃描會再清理。
+ */
+export function removeAttachmentFiles(storedNames, {
+  attachmentsDir = defaultAttachmentsDir(), db = null,
+} = {}) {
+  if (!storedNames?.length) {
+    return { removed: [], failed: [], pending_cleanup: [], warning: null };
+  }
+  const { removed, failed } = unlinkAttachmentFiles(attachmentsDir, storedNames);
+  const pendingCleanup = failed.map((f) => f.stored_name);
+  const warning = failed.length
+    ? `附件實體檔刪除失敗（可能被開啟或防毒鎖定），紀錄已刪除；`
+      + `${failed.length} 份檔案列入待清理清單，重新啟動程式時將自動掃描清理`
+      + `（${pendingCleanup.join('、')}）`
+    : null;
+  if (warning) {
+    console.warn(`[附件清理] ${warning}`);
+    if (db) {
+      try {
+        writeAudit(db, {
+          action: 'delete',
+          table: 'attachments',
+          before: { pending_cleanup: failed },
+          note: `附件實體檔刪除失敗，待清理清單：${pendingCleanup.join('、')}（啟動孤兒掃描清理）`,
+        });
+      } catch { /* 稽核失敗不推翻已提交結果 */ }
+    }
+  }
+  return { removed, failed, pending_cleanup: pendingCleanup, warning };
 }

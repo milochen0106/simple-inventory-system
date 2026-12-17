@@ -373,7 +373,7 @@ function seedFlowScenario(db) {
   addPayment(db, 'sale', sale1.id, { amount_twd: 30000, paid_date: '2026-11-20', method: '匯款' });
   addPayment(db, 'sale', sale2.id, { amount_twd: 15000, paid_date: '2026-11-21', method: '現金' });
   addPayment(db, 'purchase', purchase1.id, { amount_twd: 100000, paid_date: '2026-11-22', method: '匯款' });
-  addPayment(db, 'purchase', purchase2.id, { amount_twd: 68250, paid_date: '2026-11-23', method: '支票' });
+  addPayment(db, 'purchase', purchase2.id, { amount_twd: 68250, paid_date: '2026-11-23', method: '支票', check_no: 'S9001', check_due_date: '2026-12-23' });
   return { supplierId, customerId, aId, bId, setId };
 }
 

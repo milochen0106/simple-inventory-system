@@ -29,7 +29,9 @@ import * as reportsRepo from './src/repo/reports.mjs';
 import * as customerPricesRepo from './src/repo/customer-prices.mjs';
 import * as attachmentsRepo from './src/repo/attachments.mjs';
 import * as printRepo from './src/repo/print.mjs';
-import { reconcileAttachmentsOnStartup, startAutoBackupScheduler } from './src/backup.mjs';
+import {
+  reconcileAttachmentsOnStartup, startAutoBackupScheduler, sweepOrphanAttachmentsOnStartup,
+} from './src/backup.mjs';
 import { detectSeedData } from './src/seed.mjs';
 
 // 檢查 node:sqlite 是否可用（需要 Node.js v22+）
@@ -348,6 +350,10 @@ export async function startServer({
   // 依 pending marker/孤兒目錄補完成或回滾切換（警示由對帳函式輸出）。
   reconcileAttachmentsOnStartup(db);
 
+  // M-6 啟動孤兒掃描：清除系統命名且無 DB 紀錄的附件孤兒檔（上傳崩潰、
+  // 刪檔失敗殘留）與過期還原暫存目錄，逐項留 log，不擋啟動。
+  sweepOrphanAttachmentsOnStartup(db);
+
   // D8：冪等鍵保留至少 7 天，啟動時清除 30 天前紀錄。
   db.prepare("delete from idempotency_keys where created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')").run();
 
@@ -375,7 +381,7 @@ export async function startServer({
   const app = createApp({ db });
   const server = createServer(app);
   // DoS 基本防護：慢速標頭/慢速請求不可無限佔用連線（本機使用，門檻寬鬆；
-  // requestTimeout 須容納 1 GiB 還原上傳，故設 10 分鐘）。
+  // requestTimeout 須容納 2 GiB 還原上傳，故設 10 分鐘）。
   server.headersTimeout = 15_000;
   server.requestTimeout = 600_000;
   server.keepAliveTimeout = 5_000;

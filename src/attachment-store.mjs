@@ -3,7 +3,10 @@
 // 附件實體檔存 data/attachments/，DB 只存中繼資料（原檔名/大小/SHA256/上傳者/時間）。
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
+import {
+  closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readdirSync, readFileSync, readSync, rmSync, unlinkSync, writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,6 +51,55 @@ export function attachmentsDir() {
 
 export function sha256Hex(data) {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/** 串流計算檔案大小與 SHA256（1 MiB 分段，不全量載入；M-5）。 */
+export function hashFileSha256(path) {
+  const hash = createHash('sha256');
+  const fd = openSync(path, 'r');
+  let size = 0;
+  try {
+    const chunk = Buffer.alloc(1024 * 1024);
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, size);
+      if (n === 0) break;
+      hash.update(chunk.subarray(0, n));
+      size += n;
+    }
+  } finally { closeSync(fd); }
+  return { size, sha256: hash.digest('hex') };
+}
+
+/** fsync 單一檔案（寫入後呼叫，確保斷電不遺失已提交紀錄指向的檔案；M-6）。 */
+export function fsyncFile(path) {
+  const fd = openSync(path, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+/**
+ * fsync 目錄（rename/unlink 後呼叫，確保目錄項目落盤；M-6）。
+ * Windows 不支援開啟目錄 fsync，失敗時靜默略過（檔案本身已 fsync）。
+ */
+export function fsyncDir(dir) {
+  let fd;
+  try {
+    fd = openSync(dir, 'r');
+    fsyncSync(fd);
+  } catch { /* 平台不支援目錄 fsync，略過 */ } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** 寫入檔案並 fsync 後關閉（上傳暫存檔/還原 staging 用）。 */
+export function writeFileFsync(path, data) {
+  const fd = openSync(path, 'w');
+  try {
+    let written = 0;
+    while (written < data.length) {
+      written += writeSync(fd, data, written, data.length - written);
+    }
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
 }
 
 /**
@@ -132,8 +184,11 @@ export function ensureAttachmentsDir(dir) {
   return dir;
 }
 
-/** 讀取附件實體檔並驗 SHA256；遺失或不一致時丟 CONFLICT（完整性警示，不靜默）。 */
-export function readAttachmentFile(dir, row) {
+/**
+ * 驗證附件實體檔存在且大小/SHA256 與紀錄一致（串流逐段算 SHA，不載入
+ * 全檔；M-5）。遺失或不一致丟 CONFLICT。回傳實體路徑。
+ */
+export function verifyAttachmentFile(dir, row) {
   const path = resolveAttachmentPath(dir, row.stored_name);
   if (!existsSync(path)) {
     throw new AppError(
@@ -141,28 +196,96 @@ export function readAttachmentFile(dir, row) {
       'CONFLICT', { attachment_id: row.id },
     );
   }
-  const data = readFileSync(path);
-  if (data.length !== Number(row.size_bytes) || sha256Hex(data) !== row.sha256) {
+  const { size, sha256 } = hashFileSha256(path);
+  if (size !== Number(row.size_bytes) || sha256 !== row.sha256) {
     throw new AppError(
       `附件「${row.original_name}」完整性檢核失敗（大小或 SHA256 不一致），已拒絕提供。`,
       'CONFLICT', { attachment_id: row.id },
     );
   }
-  return data;
+  return path;
 }
 
-/** 刪除附件實體檔（不存在視為已刪）；回傳實際刪除數。 */
+/** 讀取附件實體檔並驗 SHA256；遺失或不一致時丟 CONFLICT（完整性警示，不靜默）。 */
+export function readAttachmentFile(dir, row) {
+  // 下載用：單檔上限 10 MiB，整檔讀入有界；驗證走串流 SHA。
+  return readFileSync(verifyAttachmentFile(dir, row));
+}
+
+/**
+ * 刪除附件實體檔（不存在視為已刪）。逐檔 best-effort：單檔失敗（如
+ * Windows 被開啟/防毒鎖定）不拋錯、不推翻已提交的 DB 刪除結果（M-6），
+ * 回傳 { removed: [stored_name], failed: [{ stored_name, error }] }，
+ * 呼叫端負責警示/稽核待清理清單，啟動孤兒掃描會再清理。
+ */
 export function unlinkAttachmentFiles(dir, storedNames) {
-  let removed = 0;
+  const removed = [];
+  const failed = [];
   for (const name of storedNames) {
     try {
       unlinkSync(resolveAttachmentPath(dir, name));
-      removed += 1;
+      removed.push(name);
     } catch (err) {
-      if (err?.code !== 'ENOENT') throw err;
+      if (err?.code === 'ENOENT') removed.push(name);
+      else failed.push({ stored_name: name, error: err.message });
     }
   }
-  return removed;
+  if (removed.length) fsyncDir(dir);
+  return { removed, failed };
+}
+
+/** 上傳暫存檔命名（.upload-<stored_name>.tmp）；孤兒掃描一併清理。 */
+export function isUploadStagingName(name) {
+  return typeof name === 'string'
+    && name.startsWith('.upload-') && name.endsWith('.tmp')
+    && isStoredName(name.slice('.upload-'.length, -'.tmp'.length));
+}
+
+/** 孤兒掃描最小檔案年齡：避免刪掉另一程序上傳中（rename 後 DB 未提交）的檔案。 */
+export const ORPHAN_SWEEP_MIN_AGE_MS = 60 * 1000;
+
+/**
+ * 掃描附件目錄孤兒檔並清理（M-6）：只刪「系統命名（stored_name 或上傳
+ * 暫存）且無 DB 紀錄」的一般檔案，非系統命名檔案一律保留；mtime 在
+ * minAgeMs 內者保留（可能是另一程序上傳中），下次啟動再清。
+ * 逐檔記錄 log；刪除失敗不拋錯、列入 failed。回傳 { removed, failed, kept_recent }。
+ */
+export function sweepOrphanAttachmentFiles(dir, knownStoredNames, {
+  minAgeMs = ORPHAN_SWEEP_MIN_AGE_MS,
+  now = Date.now(),
+  log = console,
+} = {}) {
+  const known = new Set(knownStoredNames);
+  const removed = [];
+  const failed = [];
+  let keptRecent = 0;
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return { removed, failed, kept_recent: 0 };
+  }
+  for (const name of names) {
+    const isSystem = isStoredName(name) || isUploadStagingName(name);
+    if (!isSystem || known.has(name)) continue;
+    const path = join(dir, name);
+    let stat;
+    try {
+      stat = lstatSync(path);
+    } catch { continue; }
+    if (!stat.isFile()) continue; // 目錄/symlink 等不動（刪除失敗殘留目錄人工處理）
+    if (now - stat.mtimeMs < minAgeMs) { keptRecent += 1; continue; }
+    try {
+      unlinkSync(path);
+      removed.push(name);
+      log.warn(`[附件孤兒清理] 已刪除無資料庫紀錄的附件檔：${name}`);
+    } catch (err) {
+      failed.push({ stored_name: name, error: err.message });
+      log.warn(`[附件孤兒清理] 刪除失敗（下次啟動再試）：${name}（${err.message}）`);
+    }
+  }
+  if (removed.length) fsyncDir(dir);
+  return { removed, failed, kept_recent: keptRecent };
 }
 
 /** 清空附件目錄內容（還原舊版 DB 備份/重設時：紀錄已不存在，檔案一併清除避免孤兒）。 */

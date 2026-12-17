@@ -2,6 +2,7 @@
 // 結算 offset 時在原單建立「退貨沖抵」付款紀錄，超出餘額轉待處理。
 // 折讓證明單由會計開立，ERP 只回填 allowance_no / allowance_date 勾稽。
 import { AppError } from '../errors.mjs';
+import { assertItemCount, assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { costCentsFromMilli, decimalPlaces, divHalfUp, lineAmount, mulDivHalfUp, qtyToMilli, taxOf, unitCostMilliFromTotal } from '../../shared/domain.mjs';
@@ -26,6 +27,7 @@ const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 function optionalText(value) {
   if (value == null || String(value).trim() === '') return null;
+  assertTextLength(String(value).trim(), '備註', MAX_NOTE_LENGTH);
   return String(value).trim();
 }
 
@@ -95,6 +97,7 @@ function normalizeItems(db, cfg, items, original) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new AppError('至少需要一個退貨品項', 'BAD_REQUEST', { items });
   }
+  assertItemCount(items);
   return items.map((raw, index) => {
     const item = raw ?? {};
     const qty = item.qty;
@@ -696,9 +699,9 @@ export function updateReturn(db, id, payload = {}) {
   });
 }
 
-export function deleteReturn(db, id) {
+export function deleteReturn(db, id, { attachmentsDir } = {}) {
   let removedAttachmentFiles = [];
-  const result = tx(db, () => {
+  tx(db, () => {
     const before = getReturn(db, id);
     const { header } = before;
     assertNotClosed(db, header.date, '退貨單');
@@ -723,8 +726,13 @@ export function deleteReturn(db, id) {
     db.prepare('delete from returns where id = ?').run(id);
     rebuildInventory(db, productIds);
   });
-  removeAttachmentFiles(removedAttachmentFiles);
-  return result;
+  const cleanup = removeAttachmentFiles(removedAttachmentFiles, { attachmentsDir, db });
+  return {
+    ok: true,
+    ...(cleanup.warning
+      ? { warning: cleanup.warning, pending_cleanup: cleanup.pending_cleanup }
+      : {}),
+  };
 }
 
 /** 原單刪除／改往來對象前的守衛：已有連結退貨單時擋下。 */

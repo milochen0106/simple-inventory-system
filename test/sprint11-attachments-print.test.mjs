@@ -205,7 +205,7 @@ test('F5-T3: backup zip contains attachments; restore drill SHA256 identical', (
   assert.equal(verifyBackupFile(file), true);
   const bundle = readBackupBundle(readFileSync(file));
   assert.equal(bundle.manifest.attachments.length, 3);
-  assert.equal(bundle.manifest.schema_version, 15);
+  assert.equal(bundle.manifest.schema_version, 16);
   for (const item of bundle.manifest.attachments) {
     assert.equal(sha256Hex(bundle.attachments.get(item.stored_name)), item.sha256);
   }
@@ -442,7 +442,7 @@ test('F5-T8: schema v12 -> v13 migration adds attachments, pre-migration zip bac
   seed.close();
 
   const db = openDb(file);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
   assert.ok(db.prepare("select name from sqlite_master where name = 'attachments'").get());
   assert.deepEqual(db.prepare('select name from products').all().map((r) => r.name), ['既有商品']);
   const audit = db.prepare(

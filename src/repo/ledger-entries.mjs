@@ -47,7 +47,8 @@ export function partyEntries(db, kind, partyId, { start = null, end = null } = {
      order by date, id
   `).all(cfg.returnType, partyId);
   const payments = db.prepare(`
-    select p.id, p.doc_id, p.amount_twd, p.paid_date, p.method, p.note, d.doc_no
+    select p.id, p.doc_id, p.amount_twd, p.paid_date, p.method, p.note, d.doc_no,
+           p.check_no, p.check_bounced, p.check_bounced_at
       from payments p
       join ${cfg.docTable} d on d.id = p.doc_id
      where p.doc_type = ? and d.${cfg.partyColumn} = ?
@@ -88,7 +89,18 @@ export function partyEntries(db, kind, partyId, { start = null, end = null } = {
       label: cfg.paymentLabel, doc_no: pay.doc_no,
       net: null, tax: null, amount: -Number(pay.amount_twd),
       method: pay.method ?? null, note: pay.note ?? null,
+      check_bounced: Number(pay.check_bounced ?? 0),
     });
+    // N-1：跳票回沖列（跳票日加回餘額），與原收款列淨額為零、留痕可追。
+    if (Number(pay.check_bounced ?? 0) === 1) {
+      raw.push({
+        date: pay.check_bounced_at ?? pay.paid_date, order: 4, id: pay.id,
+        type: 'check_bounced', label: '支票跳票回沖', doc_no: pay.doc_no,
+        net: null, tax: null, amount: Number(pay.amount_twd),
+        method: pay.method ?? null,
+        note: pay.check_no ? `支票 ${pay.check_no} 跳票` : '支票跳票',
+      });
+    }
   }
   raw.sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.id - b.id);
 
@@ -113,6 +125,7 @@ export function partyEntries(db, kind, partyId, { start = null, end = null } = {
     if (entry.type === cfg.docType) totals.docs_gross += entry.amount;
     else if (entry.type === 'return') totals.returns_gross += -entry.amount;
     else if (entry.type === 'payment') totals.payments_total += -entry.amount;
+    else if (entry.type === 'check_bounced') totals.payments_total -= entry.amount;
     else if (entry.type === 'refund') totals.refunds_total += entry.amount;
     const { order, ...rest } = entry;
     entries.push({ ...rest, balance });
