@@ -82,8 +82,16 @@ test('D3-T4: set without components cannot sell; type locked after transactions'
     supplier_id: supplierId, date: '2026-12-01',
     items: [{ product_id: partId, qty: 100, price_unit: 'pcs', unit_price_twd: 10 }],
   });
-  // set 未定義組成可建檔，但銷貨擋下
-  const emptySetId = createProduct(db, { name: '空套件', product_type: 'set' });
+  // 空組成 set 不可建檔（v1.13.2 起 API 與 UI 一致擋下）
+  assert.throws(
+    () => createProduct(db, { name: '空套件', product_type: 'set' }),
+    (err) => err.code === 'BAD_REQUEST' && /至少設定一個組成零件/.test(err.message),
+  );
+  // 舊資料若已有空組成 set（直接寫入模擬），銷貨仍擋下
+  const emptySetId = Number(db.prepare(`
+    insert into products (name, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    values ('空套件', 'set', 'set', 0, 0, 0, 1, 'EMPTY-SET', '空套件')
+  `).run().lastInsertRowid);
   assert.throws(
     () => createSale(db, {
       customer_id: customerId, date: '2026-12-02',
