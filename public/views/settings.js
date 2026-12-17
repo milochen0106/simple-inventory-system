@@ -1,6 +1,7 @@
 // 設定頁（spec §8：公司資料、備份、重建）。
 import { api } from '../lib/api.mjs';
-import { el, confirmDialog, alertDialog } from '../lib/dom.mjs';
+import { el, confirmDialog, alertDialog, fmtTaipeiTime } from '../lib/dom.mjs';
+import { canWrite } from '../lib/role.mjs';
 import { taxRateSelect } from './_payments.js';
 
 export async function render(element, params) {
@@ -105,9 +106,8 @@ export async function render(element, params) {
         field('預設稅率', defaultTaxRateInput),
       ),
       el('div', { style: { marginTop: '20px', display: 'flex', gap: '10px', alignItems: 'center' } },
-        el('button', {
+        ...(me?.role === 'admin' ? [el('button', {
           class: 'btn btn-primary',
-          disabled: me?.role !== 'admin',
           onclick: async () => {
             saveMsg.style.display = 'none';
             try {
@@ -133,7 +133,7 @@ export async function render(element, params) {
               await alertDialog({ title: '儲存失敗', message: err.message || '儲存失敗', tone: 'error' });
             }
           },
-        }, '儲存設定'),
+        }, '儲存設定')] : []),
         saveMsg,
       ),
     ),
@@ -217,7 +217,7 @@ export async function render(element, params) {
       sessionsWrap,
     ),
 
-    el('div', { class: 'form-section' },
+    ...(me?.role === 'admin' ? [el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料庫備份'),
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
         '每日自動備份（伺服器啟動與運行中檢查），保留份數與目錄可於下方設定；建議次要目錄指向外接硬碟或雲端同步資料夾達成異地保存。手動備份保留最近 7 份。'
@@ -272,7 +272,10 @@ export async function render(element, params) {
               const url = URL.createObjectURL(blob);
               const a = document.createElement('a');
               a.href = url;
-              a.download = '進銷存備份.db';
+              // E3：伺服器即時產生備份，檔名含時間；以 Content-Disposition 為準。
+              const disposition = res.headers.get('content-disposition') || '';
+              const match = /filename="([^"]+)"/.exec(disposition);
+              a.download = match ? decodeURIComponent(match[1]) : '進銷存備份.db';
               document.body.appendChild(a);
               a.click();
               document.body.removeChild(a);
@@ -341,12 +344,16 @@ export async function render(element, params) {
       ),
     ),
 
-    el('div', { class: 'form-section' },
+    ] : []),
+
+    ...(me?.role === 'admin' ? [el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '稽核紀錄'),
-      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0' } }, '最近 50 筆操作紀錄，可展開查看修改前後值。'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0' } }, '最近 50 筆操作紀錄（時間為 Asia/Taipei），可展開查看修改前後值。'),
       auditControls,
       auditWrap,
     ),
+
+    ] : []),
 
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料匯入 / 匯出（CSV）'),
@@ -363,13 +370,13 @@ export async function render(element, params) {
         )),
         el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
           el('input', { type: 'file', id: 'csv-file', accept: '.csv', style: { display: 'none' } }),
-          el('button', {
+          ...(canWrite() ? [el('button', {
             type: 'button',
             class: 'btn btn-primary',
             onclick: async () => {
               document.getElementById('csv-file').click();
             },
-          }, '選擇 CSV 檔案'),
+          }, '選擇 CSV 檔案')] : []),
           el('span', { id: 'csv-file-name', style: { fontSize: '13px', color: 'var(--muted)' } }, ''),
         ),
       ),
@@ -395,7 +402,7 @@ export async function render(element, params) {
             }
           },
         }, '匯出 CSV'),
-        el('button', {
+        ...(canWrite() ? [el('button', {
           class: 'btn btn-ghost',
           onclick: async () => {
             const fileInput = document.getElementById('csv-file');
@@ -425,8 +432,8 @@ export async function render(element, params) {
               await alertDialog({ title: '預覽失敗', message: err.message || '匯入失敗', tone: 'error' });
             }
           },
-        }, '預覽匯入'),
-        csvConfirmBtn,
+        }, '預覽匯入')] : []),
+        ...(canWrite() ? [csvConfirmBtn] : []),
       ),
       csvPreviewWrap,
       el('div', { style: { marginTop: '20px', borderTop: '1px solid var(--border)', paddingTop: '16px' } },
@@ -515,7 +522,7 @@ export async function render(element, params) {
             ),
             el('tbody', {},
               ...rows.map((row) => el('tr', {},
-                el('td', { style: { fontSize: '13px', whiteSpace: 'nowrap' } }, row.at),
+                el('td', { style: { fontSize: '13px', whiteSpace: 'nowrap' } }, fmtTaipeiTime(row.at)),
                 el('td', {}, el('span', { class: 'badge badge-muted' }, row.action)),
                 el('td', { class: 'mono', style: { fontSize: '13px' } }, row.table_name),
                 el('td', { class: 'numeric' }, row.record_id ?? '—'),
@@ -609,7 +616,7 @@ export async function render(element, params) {
   }
   loadUsers();
   loadSessions();
-  loadAudit();
+  if (me?.role === 'admin') loadAudit();
   auditSearch.addEventListener('keydown', (event) => { if (event.key === 'Enter') loadAudit(); });
 
   // CSV 檔案名稱顯示

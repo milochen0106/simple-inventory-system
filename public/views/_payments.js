@@ -2,6 +2,7 @@
 import { api } from '../lib/api.mjs';
 import { el, twdMoney } from '../lib/dom.mjs';
 import { parseAmountOrThrow } from '../../shared/domain.mjs';
+import { canWrite } from '../lib/role.mjs';
 
 export function paymentBadge(row, kind) {
   const total = Number(row.total_twd ?? 0);
@@ -76,7 +77,7 @@ export function paymentSection({ docType, docId, kind }) {
               el('td', {}, p.method || '—'),
               el('td', {}, p.note || '—'))))))
           : el('div', { style: { color: 'var(--muted)', fontSize: '13px', marginBottom: '12px' } }, '尚無付款紀錄'),
-        el('div', { class: 'form-row', style: { marginTop: '12px' } }, amountInput, dateInput, methodInput, addBtn),
+        ...(canWrite() ? [el('div', { class: 'form-row', style: { marginTop: '12px' } }, amountInput, dateInput, methodInput, addBtn)] : []),
         msg,
       );
     } catch (err) {

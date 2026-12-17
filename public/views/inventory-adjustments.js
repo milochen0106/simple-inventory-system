@@ -1,6 +1,7 @@
 import { api } from '../lib/api.mjs';
 import { el, money, twdMoney, confirmDialog, alertDialog } from '../lib/dom.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
+import { canWrite } from '../lib/role.mjs';
 
 const LABELS = { opening: '期初入庫', count: '盤點差異', correction: '更正', damage: '損壞', loss: '遺失', other: '其他' };
 const todayLocal = () => {
@@ -27,8 +28,8 @@ export async function render(element) {
         el('td', {}, LABELS[a.reason] || a.reason), el('td', { class: 'numeric' }, `${a.qty_delta > 0 ? '+' : ''}${a.qty_delta}`),
         el('td', { class: 'numeric' }, a.unit_cost_twd == null ? '沿用當時平均成本' : `NT$${money(a.unit_cost_twd)}`), el('td', {}, a.note || '—'),
         el('td', {}, el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
-          el('button', { class: 'btn btn-ghost btn-sm', onclick: () => openEditor(a, element) }, '編輯'),
-          el('button', { class: 'btn btn-danger btn-sm', onclick: async () => {
+          ...(canWrite() ? [el('button', { class: 'btn btn-ghost btn-sm', onclick: () => openEditor(a, element) }, '編輯')] : []),
+          ...(canWrite() ? [el('button', { class: 'btn btn-danger btn-sm', onclick: async () => {
             const ok = await confirmDialog({
               title: '刪除庫存調整',
               message: `確定要刪除 ${a.doc_no} 嗎？系統會重算該商品後續庫存與成本。`,
@@ -38,7 +39,7 @@ export async function render(element) {
             if (!ok) return;
             try { await api.del(`/api/inventory-adjustments/${a.id}`); render(element); }
             catch (err) { await alertDialog({ title: '刪除失敗', message: err.message || '刪除失敗', tone: 'error' }); }
-          } }, '刪除'),
+          } }, '刪除')] : []),
         )),
       ))),
     ));
@@ -57,7 +58,7 @@ export async function render(element) {
       el('div', { class: 'form-grid' }, field('商品', picker.container), field('日期', date), field('數量變化', qty), field('增加庫存成本（分）', cost), field('原因', reason), field('備註', note)),
       error, save,
     );
-    element.replaceChildren(form, el('section', { class: 'section' }, el('h2', { class: 'section-title' }, '調整紀錄'), adjustments.length ? list : el('div', { class: 'empty-state' }, '尚無庫存調整紀錄。')));
+    element.replaceChildren(...(canWrite() ? [form] : []), el('section', { class: 'section' }, el('h2', { class: 'section-title' }, '調整紀錄'), adjustments.length ? list : el('div', { class: 'empty-state' }, '尚無庫存調整紀錄。')));
   } catch (err) {
     element.replaceChildren(el('div', { class: 'empty-state' }, el('h2', {}, '載入失敗'), el('p', {}, err.message)));
   }

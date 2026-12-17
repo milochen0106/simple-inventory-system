@@ -25,7 +25,7 @@ function representativeDayForPeriodMonth(ym) {
 
 /** 將 dashboard 資料轉成四張卡片（純函式，可測）。 */
 export function buildDashboardCards(d) {
-  const { period, purchases, sales, gross_profit, margin, receivable } = d;
+  const { period, purchases, sales, gross_profit, margin, receivable, receivable_all } = d;
   const range = `${period.start.slice(5).replace('-', '/')} – ${period.end.slice(5).replace('-', '/')}`;
   const label = period.label || `${period.end.slice(0, 7)} 月結`;
 
@@ -37,7 +37,7 @@ export function buildDashboardCards(d) {
     { label: '進貨總額', periodLabel: label, range, value: purchaseNetTwd == null ? '—' : twdMoney(purchaseNetTwd), subtitle: `${purchases.count} 筆進貨（未稅，台幣總成本）`, tone: '' },
     { label: '銷貨總額', periodLabel: label, range, value: twdMoney(sales.net), subtitle: `${sales.count} 筆銷貨（未稅）`, tone: 'is-accent' },
     { label: '毛利', periodLabel: label, range, value: gross_profit == null ? '—' : twdMoney(gross_profit), subtitle: margin == null ? '毛利率 —' : `毛利率 ${margin}%`, tone: gross_profit != null && gross_profit < 0 ? 'is-danger' : '' },
-    { label: '待收款', periodLabel: label, range, value: twdMoney(receivable), subtitle: '本期未收款金額（含稅）', tone: Number(receivable) > 0 ? 'is-warn' : '' },
+    { label: '本期銷貨未收', periodLabel: label, range, value: twdMoney(receivable), subtitle: `本期銷貨未收（含稅）；全部未收 ${twdMoney(receivable_all ?? receivable)}`, tone: Number(receivable) > 0 ? 'is-warn' : '' },
   ];
 }
 
@@ -315,13 +315,15 @@ export async function renderDashboard(element, params) {
         return el('div', { style: { fontSize: '13px', color: 'var(--danger)', marginTop: '6px' } },
           `${title}待處理退貨：${rows.map((row) => `${row.party_name} ${fmt(row.amount)}`).join('；')}`);
       };
-      agingWrap.replaceChildren(
+      // E2：pendingLine 無資料時回 null，replaceChildren 傳入 null 會顯示字面
+      // 「null」文字，須先過濾。
+      agingWrap.replaceChildren(...[
         el('div', { class: 'section-header' }, el('h2', { class: 'section-title' }, '帳齡（未付餘額）')),
         table('應收帳款（客戶）', cust),
         pendingLine('應收', cust),
         table('應付帳款（供應商）', supp),
         pendingLine('應付', supp),
-      );
+      ].filter(Boolean));
     } catch { agingWrap.replaceChildren(); }
   }
 

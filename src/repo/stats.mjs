@@ -5,6 +5,7 @@
 import { AppError } from '../errors.mjs';
 import { detectSeedData } from '../seed.mjs';
 import { periodFor, roundHalfUp } from '../../shared/domain.mjs';
+import { partyEntries } from './ledger-entries.mjs';
 
 function optionalText(value) {
   if (value == null || value === '') return null;
@@ -59,6 +60,14 @@ export function dashboard(db, today) {
   `).get(start, end);
   const receivable = Number(receivableRow.receivable);
 
+  // L6：全部未收（不限期間），供總覽卡片與本期數字並列，避免誤讀。
+  const receivableAllRow = db.prepare(`
+    select coalesce(sum(total_twd - paid_amount_twd), 0) as receivable
+      from sales
+     where total_twd - paid_amount_twd > 0
+  `).get();
+  const receivableAll = Number(receivableAllRow.receivable);
+
   // D9-6：期間退貨金額與待處理（待退款）總額。
   const returnsRow = db.prepare(`
     select
@@ -77,6 +86,7 @@ export function dashboard(db, today) {
     gross_profit: grossProfit,
     margin,
     receivable,
+    receivable_all: receivableAll,
     returns: {
       sales_return_total: Number(returnsRow.sales_return_total),
       purchase_return_total: Number(returnsRow.purchase_return_total),
@@ -200,6 +210,8 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     );
     totals.balance = totals.gross - totals.paid;
 
+    // L3：逐筆流水（含期初餘額）；rows/totals.balance 維持既有單據列語意。
+    const flow = partyEntries(db, 'customer', id, { start: start || null, end: end || null });
     return {
       rows: rows.map((row) => ({
         doc_no: row.doc_no,
@@ -210,7 +222,15 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
         paid: Number(row.paid),
         currency: 'TWD',
       })),
-      totals: { ...totals, currency: 'TWD' },
+      entries: flow.entries,
+      totals: {
+        ...totals, currency: 'TWD',
+        opening_balance: flow.opening_balance,
+        closing_balance: flow.closing_balance,
+        payments_total: flow.totals.payments_total,
+        returns_gross: flow.totals.returns_gross,
+        refunds_total: flow.totals.refunds_total,
+      },
     };
   }
 
@@ -253,7 +273,19 @@ export function partyLedger(db, kind, id, { from = '', to = '' } = {}) {
     );
     totals.balance = totals.gross - totals.paid;
 
-    return { rows, totals: { ...totals, currency: 'TWD' } };
+    const flow = partyEntries(db, 'supplier', id, { start: start || null, end: end || null });
+    return {
+      rows,
+      entries: flow.entries,
+      totals: {
+        ...totals, currency: 'TWD',
+        opening_balance: flow.opening_balance,
+        closing_balance: flow.closing_balance,
+        payments_total: flow.totals.payments_total,
+        returns_gross: flow.totals.returns_gross,
+        refunds_total: flow.totals.refunds_total,
+      },
+    };
   }
 
   throw new AppError(

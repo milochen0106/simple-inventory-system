@@ -49,7 +49,7 @@ export function money(cents) {
   return fmtMoney(cents);
 }
 
-/** 新臺幣金額格式化：分 → 'NT$1,200'（無小數）。 */
+/** 新臺幣金額格式化：分 → 'NT$1,200.00'（固定兩位小數）。 */
 export function twdMoney(cents) {
   return `NT$${fmtTwdMoney(cents)}`;
 }
@@ -405,4 +405,25 @@ export function alertDialog({
     document.body.appendChild(overlay);
     okBtn.focus();
   });
+}
+
+/** L5：往來對象選單標籤，同名時以統編末 4 碼分辨。 */
+export function partyOptionLabel(party) {
+  const taxId = String(party?.tax_id ?? '').trim();
+  return taxId ? `${party.name}（統編末4碼 ${taxId.slice(-4)}）` : String(party?.name ?? '');
+}
+
+/** U6：UTC ISO 時間 → Asia/Taipei 顯示（YYYY-MM-DD HH:mm:ss）。 */
+export function fmtTaipeiTime(iso) {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return String(iso);
+  const parts = new Intl.DateTimeFormat('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type) => parts.find((part) => part.type === type)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`;
 }
