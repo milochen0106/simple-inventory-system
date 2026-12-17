@@ -27,7 +27,14 @@ import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 import { assertInvoiceNoUnique, normalizePurchaseInvoice } from './invoice.mjs';
 import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
-import { computeDueDate, requireDateStr, termsFromParty } from './payment-terms.mjs';
+import {
+  assertDateInRange, computeDueDate, requireDateStr, termsFromParty,
+} from './payment-terms.mjs';
+import { assertExpectedVersion, nextUpdatedAt } from './version.mjs';
+import {
+  assertMoneyBound, assertPartyActive, assertProductActive, assertQtyBound,
+  likePattern, MAX_UNIT_PRICE_CENTS, sumMoney,
+} from './guards.mjs';
 
 const PRICE_UNITS = new Set(['pcs']);
 
@@ -43,6 +50,7 @@ function optionalText(value) {
 /** 驗證日期為真實存在的 YYYY-MM-DD，回傳正規化字串。 */
 function normalizeDate(value) {
   const m = typeof value === 'string' ? DATE_PATTERN.exec(value) : null;
+  if (m) assertDateInRange(value, '進貨單日期');
   if (!m) {
     throw new AppError(
       `日期「${value}」格式不正確，應為 YYYY-MM-DD（例：2026-12-03）。`,
@@ -65,10 +73,10 @@ function normalizeDate(value) {
     );
   }
 
-  return `${y}-${mo}-${d}`;
+  return assertDateInRange(`${y}-${mo}-${d}`, '進貨單日期');
 }
 
-function normalizeQty(value, index) {
+function normalizeQty(value, index, { allowFractional = false } = {}) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     throw new AppError(
       `第 ${index + 1} 列數量必須大於 0`,
@@ -76,9 +84,12 @@ function normalizeQty(value, index) {
       { index: index + 1, qty: value },
     );
   }
-  if (decimalPlaces(value) > 3) {
+  assertQtyBound(value, `第 ${index + 1} 列數量`); // 中-5：數量上限
+  // L-1：pcs 數量一律整數。allowFractional 僅供編輯沿用既有明細。
+  if (!Number.isInteger(value)) {
+    if (allowFractional && decimalPlaces(value) <= 3) return value;
     throw new AppError(
-      `第 ${index + 1} 列數量最多只能有 3 位小數`,
+      `第 ${index + 1} 列數量必須是整數（pcs 以個計，不可填小數）`,
       'BAD_REQUEST',
       { index: index + 1, qty: value },
     );
@@ -101,7 +112,9 @@ function normalizeUnitPrice(value, index) {
       { index: index + 1, unit_price_twd: value },
     );
   }
-  return value;
+  return assertMoneyBound(value, `第 ${index + 1} 列單價`, {
+    max: MAX_UNIT_PRICE_CENTS, field: 'unit_price_twd',
+  });
 }
 
 function normalizePriceUnit(value, index) {
@@ -120,7 +133,8 @@ function normalizePriceUnit(value, index) {
  * 驗證並正規化明細，同時算出每列 amount_twd。
  * 驗證順序：qty → unit_price_twd → price_unit → product_id 存在。
  */
-function normalizeItems(db, items) {
+function normalizeItems(db, items, opts = {}) {
+  const { enforceActive = false } = opts; // 中-1；opts.allowFractional 供 L-1 沿用明細
   if (!Array.isArray(items) || items.length === 0) {
     throw new AppError('至少需要一個品項', 'BAD_REQUEST', { items });
   }
@@ -128,10 +142,11 @@ function normalizeItems(db, items) {
 
   return items.map((raw, index) => {
     const item = raw ?? {};
-    const qty = normalizeQty(item.qty, index);
+    const qty = normalizeQty(item.qty, index, opts);
     const unitPrice = normalizeUnitPrice(item.unit_price_twd, index);
     const priceUnit = normalizePriceUnit(item.price_unit, index);
     const product = getProduct(db, item.product_id);
+    if (enforceActive) assertProductActive(product); // 中-1：停用商品禁新交易
     // SET-8：進貨只能進零件，set 套件回 400。
     if (product.product_type === 'set') {
       throw new AppError(
@@ -238,7 +253,7 @@ function normalizeFee(value, label, field) {
       { [field]: value },
     );
   }
-  return cents;
+  return assertMoneyBound(cents, label, { field });
 }
 
 /** 由明細與單頭條件算出所有金額（全台幣分），回傳含每列分攤額 shares。 */
@@ -248,15 +263,17 @@ function computeTotals(items, {
   customs_duty_twd: customsDuty,
   freight_twd: freight,
 }) {
-  const subtotalTwd = items.reduce((sum, item) => sum + item.amount_twd, 0);
+  const subtotalTwd = sumMoney(items.map((item) => item.amount_twd), '進貨未稅合計');
   const taxTwd = taxOf(subtotalTwd, taxRate);
-  const totalTwd = subtotalTwd + taxTwd;
-  const overheadTwd = customsDuty + freight + (taxInCost ? taxTwd : 0);
+  const totalTwd = sumMoney([subtotalTwd, taxTwd], '進貨含稅總額');
+  const overheadTwd = sumMoney(
+    [customsDuty, freight, taxInCost ? taxTwd : 0], '進貨附加成本合計',
+  );
   const shares = apportion(
     items.map((item) => ({ amountTwd: item.amount_twd })),
     overheadTwd,
   );
-  const totalCostTwd = subtotalTwd + overheadTwd;
+  const totalCostTwd = sumMoney([subtotalTwd, overheadTwd], '進貨總成本');
   return {
     subtotal_twd: subtotalTwd,
     tax_twd: taxTwd,
@@ -290,6 +307,22 @@ function insertItemsAndApplyStock(db, purchaseId, items, shares) {
   });
 }
 
+/** 中-6：來源單號重複回 409（取代唯一索引 raw SQLITE 錯誤）。 */
+export function assertSourceDocNoUnique(db, table, sourceDocNo, excludeId = null) {
+  const value = sourceDocNo == null ? '' : String(sourceDocNo).trim();
+  if (!value) return;
+  const existing = db.prepare(
+    `select id, doc_no from ${table} where source_doc_no = ? and id != ?`,
+  ).get(value, excludeId ?? -1);
+  if (existing) {
+    throw new AppError(
+      `來源單號「${value}」已存在於單據 ${existing.doc_no}，不可重複建立。`,
+      'CONFLICT',
+      { source_doc_no: value, existing_id: existing.id, existing_doc_no: existing.doc_no },
+    );
+  }
+}
+
 /**
  * 建立進貨單：單頭、明細、批次全部在同一個交易內完成。
  *
@@ -301,7 +334,7 @@ export function createPurchase(db, payload = {}) {
   const data = payload ?? {};
 
   return tx(db, () => {
-    const items = normalizeItems(db, data.items);
+    const items = normalizeItems(db, data.items, { enforceActive: true });
     const importMode = normalizeImportMode(data.import_mode);
     const { taxRate, taxInCost } = applyImportModeRules(
       importMode,
@@ -314,6 +347,8 @@ export function createPurchase(db, payload = {}) {
     const date = normalizeDate(data.date);
 
     const supplier = getParty(db, 'supplier', data.supplier_id);
+    assertPartyActive(supplier, '供應商'); // 中-1
+    assertSourceDocNoUnique(db, 'purchases', data.source_doc_no);
 
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
     assertPeriodUnlocked(db, 'supplier', supplier.id, date);
@@ -450,6 +485,7 @@ export function updatePurchase(db, id, payload = {}) {
     const current = getPurchase(db, id);
     const before = current;
     const header = current.header;
+    assertExpectedVersion(header, data, '進貨單');
 
     const merged = {
       supplier_id: pickValue(data, 'supplier_id', header.supplier_id),
@@ -479,7 +515,7 @@ export function updatePurchase(db, id, payload = {}) {
       ),
     };
 
-    const items = normalizeItems(db, merged.items);
+    const items = normalizeItems(db, merged.items, { allowFractional: data.items === undefined });
     const importMode = normalizeImportMode(merged.import_mode);
     const { taxRate, taxInCost } = applyImportModeRules(
       importMode,
@@ -565,7 +601,8 @@ export function updatePurchase(db, id, payload = {}) {
     if (data.due_date !== undefined) {
       dueDate = data.due_date == null || data.due_date === ''
         ? computeDueDate(termsFromParty(supplier), date)
-        : requireDateStr(data.due_date, '到期日');
+        : (data.due_date === header.due_date
+          ? header.due_date : requireDateStr(data.due_date, '到期日'));
       dueEstimated = 0;
     }
     const dueChanged = dueDate !== (header.due_date ?? null);
@@ -602,7 +639,7 @@ export function updatePurchase(db, id, payload = {}) {
       invoice.supplier_invoice_no,
       invoice.supplier_invoice_date,
       optionalText(merged.note),
-      nowIso(),
+      nextUpdatedAt(header.updated_at),
       id,
     );
 
@@ -781,8 +818,8 @@ export function listPurchases(db, {
 
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
-    const like = `%${keyword}%`;
-    where.push('(p.doc_no like ? or s.name like ? or p.note like ? or p.supplier_invoice_no like ?)');
+    const like = likePattern(keyword);
+    where.push("(p.doc_no like ? escape '\\' or s.name like ? escape '\\' or p.note like ? escape '\\' or p.supplier_invoice_no like ? escape '\\')");
     params.push(like, like, like, like);
   }
 

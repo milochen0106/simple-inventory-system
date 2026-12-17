@@ -5,9 +5,11 @@ import { getAuthUserId } from '../auth-context.mjs';
 import { fmtMoney } from '../../shared/domain.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 import { assertTextLength, MAX_CODE_LENGTH, MAX_NOTE_LENGTH } from './text-limits.mjs';
+import { assertMoneyBound } from './guards.mjs';
 import {
-  normalizePaymentMethod, paymentMethodLabel, todayTaipei, validDateStr,
+  assertDateInRange, normalizePaymentMethod, paymentMethodLabel, todayTaipei, validDateStr,
 } from './payment-terms.mjs';
+import { nextUpdatedAt } from './version.mjs';
 
 const TABLES = { purchase: 'purchases', sale: 'sales' };
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -29,11 +31,13 @@ function docRow(db, docType, docId) {
 function normalizePaidDate(value, docDate) {
   const date = value ?? docDate;
   const m = typeof date === 'string' ? DATE_PATTERN.exec(date) : null;
+  if (m) assertDateInRange(date, '付款日期');
   if (!m) throw new AppError(`付款日期「${date}」格式不正確，應為 YYYY-MM-DD。`, 'BAD_REQUEST', { paid_date: date });
   const probe = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   if (probe.getUTCFullYear() !== Number(m[1]) || probe.getUTCMonth() !== Number(m[2]) - 1 || probe.getUTCDate() !== Number(m[3])) {
     throw new AppError(`付款日期「${date}」不存在。`, 'BAD_REQUEST', { paid_date: date });
   }
+  assertDateInRange(date, '付款日期');
   if (date < docDate) {
     throw new AppError(`付款日期 ${date} 不可早於單據日期 ${docDate}。`, 'BAD_REQUEST', { paid_date: date, doc_date: docDate });
   }
@@ -60,7 +64,7 @@ export function syncDocPayment(db, docType, docId) {
   // 總額 0 的單據：維持既有 paid 旗標語意（無金額可付）。
   const paidAt = paid ? (row.last_date ? `${row.last_date}T00:00:00.000Z` : doc.paid_at ?? nowIso()) : null;
   db.prepare(`update ${table} set paid_amount_twd = ?, paid = ?, paid_at = ?, updated_at = ? where id = ?`)
-    .run(paidAmount, paid, paidAt, nowIso(), docId);
+    .run(paidAmount, paid, paidAt, nextUpdatedAt(doc.updated_at), docId);
   return {
     paid_amount_twd: paidAmount,
     balance_twd: Number(doc.total_twd) - paidAmount,
@@ -124,6 +128,15 @@ export function notesSummary(db, docType, { today = todayTaipei(), partyId = nul
   return { by_party: byParty, ...totals };
 }
 
+/** 低4：已收/已付以 payments 加總為準（跳票失效不計），不信任單頭快取。 */
+export function paidAmountSum(db, docType, docId) {
+  const row = db.prepare(
+    `select coalesce(sum(amount_twd), 0) as total from payments
+      where doc_type = ? and doc_id = ? and check_bounced = 0`,
+  ).get(docType, docId);
+  return Number(row.total);
+}
+
 /**
  * 建立收付款。statement_id（對帳單結清來源）僅供系統內部路徑以第三參數
  * opts 傳入，刻意不讀 data.statement_id，避免 API 呼叫端偽造來源標記
@@ -136,7 +149,9 @@ export function addPayment(db, docType, docId, data = {}, { statement_id = null 
     if (!Number.isInteger(amount) || amount <= 0) {
       throw new AppError('付款金額必須是大於 0 的整數（分）。', 'BAD_REQUEST', { amount_twd: amount });
     }
-    const balance = Number(doc.total_twd) - Number(doc.paid_amount_twd ?? 0);
+    assertMoneyBound(amount, '付款金額', { field: 'amount_twd' });
+    // 低4：餘額以 payments 加總判斷，快取漂移不致超付/誤擋。
+    const balance = Number(doc.total_twd) - paidAmountSum(db, docType, docId);
     if (amount > balance) {
       throw new AppError(`付款金額 NT$${fmtMoney(amount)} 超過未付餘額 NT$${fmtMoney(balance)}。`, 'BAD_REQUEST', { amount_twd: amount, balance_twd: balance });
     }
@@ -242,8 +257,8 @@ export function assertNoPayments(db, docType, docId) {
 }
 
 export function assertTotalCoversPaid(db, docType, docId, newTotal) {
-  const doc = docRow(db, docType, docId);
-  const paidAmount = Number(doc.paid_amount_twd ?? 0);
+  docRow(db, docType, docId);
+  const paidAmount = paidAmountSum(db, docType, docId); // 低4：加總為準
   if (newTotal < paidAmount) {
     throw new AppError(
       `修改後含稅總額 NT$${fmtMoney(newTotal)} 低於已付金額 NT$${fmtMoney(paidAmount)}，請先刪除付款紀錄。`,
@@ -408,6 +423,13 @@ export function setCheckCleared(db, paymentId, cleared) {
         'CONFLICT', { id: paymentId, check_no: payment.check_no },
       );
     }
+    // 低5：cleared 僅接受 1/true/0/false，傳錯值回 400，不靜默取消兌現。
+    if (![1, true, 0, false].includes(cleared)) {
+      throw new AppError(
+        '「cleared」必須是 1/true（已兌現）或 0/false（取消標記）。',
+        'BAD_REQUEST', { cleared: cleared ?? null },
+      );
+    }
     assertNotClosed(db, payment.paid_date, '支票兌現標記（收付款）');
     const value = cleared === 1 || cleared === true ? 1 : 0;
     db.prepare('update payments set check_cleared = ? where id = ?').run(value, paymentId);
@@ -453,6 +475,7 @@ export function setCheckBounced(db, paymentId, { bounced = true, note = null, da
       if (!bounceDate) {
         throw new AppError(`跳票日期「${date}」格式不正確，應為 YYYY-MM-DD。`, 'BAD_REQUEST', { date });
       }
+      assertDateInRange(bounceDate, '跳票日期');
       if (bounceDate < payment.paid_date) {
         throw new AppError(
           `跳票日期 ${bounceDate} 不可早於收票日 ${payment.paid_date}。`,
@@ -469,7 +492,7 @@ export function setCheckBounced(db, paymentId, { bounced = true, note = null, da
       }
       assertNotClosed(db, todayTaipei(), '取消跳票標記（收付款）');
       const doc = docRow(db, payment.doc_type, payment.doc_id);
-      const effective = Number(doc.paid_amount_twd ?? 0);
+      const effective = paidAmountSum(db, payment.doc_type, payment.doc_id); // 低4
       if (effective + Number(payment.amount_twd) > Number(doc.total_twd)) {
         throw new AppError(
           `取消跳票將使已${payment.doc_type === 'purchase' ? '付' : '收'}金額超過單據總額`

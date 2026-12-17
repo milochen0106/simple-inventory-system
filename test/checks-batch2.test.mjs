@@ -273,7 +273,7 @@ test('N-4: statement settle accepts specified date/method; closed period prompts
     period_start: '2026-11-26', period_end: '2026-12-25', label: '2026-12 月結',
   });
   setStatementStatus(db, stmtId, 'issued');
-  closePeriod(db, { through: '2026-12-25' });
+  closePeriod(db, { through: '2026-12-25', confirm_future: true }); // 未來日關帳須確認（batch3）
 
   // 指定日期落入關帳期間：擋下、提示改日期（不必解鎖），狀態維持 issued、無付款產生。
   assert.throws(

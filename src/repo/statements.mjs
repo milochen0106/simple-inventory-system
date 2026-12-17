@@ -14,8 +14,9 @@ import { getParty } from './parties.mjs';
 import { addPayment, syncDocPayment } from './payments.mjs';
 import { partyEntries } from './ledger-entries.mjs';
 import { assertNotClosed, getPeriodClose } from './controls.mjs';
-import { todayTaipei, validDateStr } from './payment-terms.mjs';
+import { assertDateInRange, todayTaipei, validDateStr } from './payment-terms.mjs';
 import { assertTextLength, MAX_LABEL_LENGTH, MAX_NOTE_LENGTH } from './text-limits.mjs';
+import { pagedQuery } from './pagination.mjs';
 
 const DOC_TYPES = new Set(['customer', 'supplier']);
 const DOC_STATUSES = new Set(['draft', 'issued', 'paid', 'void']);
@@ -28,6 +29,7 @@ function optionalText(value, label = '備註', max = MAX_NOTE_LENGTH) {
 
 function normalizeDate(value) {
   const m = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null;
+  if (m) assertDateInRange(value, '對帳單期間日期');
   if (!m) {
     throw new AppError(
       `日期「${value}」格式不正確，應為 YYYY-MM-DD（例：2026-12-03）。`,
@@ -48,7 +50,7 @@ function normalizeDate(value) {
       { date: value },
     );
   }
-  return `${y}-${mo}-${d}`;
+  return assertDateInRange(`${y}-${mo}-${d}`, '對帳單期間日期');
 }
 
 function productLabel(row) {
@@ -461,6 +463,7 @@ export function setStatementStatus(db, id, status, opts = {}) {
           'BAD_REQUEST', { paid_date: opts.paid_date },
         );
       }
+      if (specifiedDate) assertDateInRange(specifiedDate, '結清收款日期');
       const paidDate = specifiedDate ?? todayTaipei();
       const { closed_through: closedThrough } = getPeriodClose(db);
       if (closedThrough && paidDate <= closedThrough) {
@@ -538,17 +541,22 @@ function removeStatementPayments(db, stmt) {
 }
 
 /** 列出帳單，type 空字串表示全部。 */
-export function listStatements(db, { type = '' } = {}) {
+export function listStatements(db, { type = '', page, page_size } = {}) {
   const where = [];
   const params = [];
   if (type) {
     where.push('type = ?');
     params.push(type);
   }
-  const sql = `select id, type, party_id, period_start, period_end, label, doc_no, status,
+  const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
+  // 中-10：帶 page/page_size 時分頁；未帶維持陣列相容。
+  return pagedQuery(db, {
+    countSql: `select count(*) as c from statements${whereSql}`,
+    sql: `select id, type, party_id, period_start, period_end, label, doc_no, status,
                       issued_at, paid_at, note, created_at, updated_at
-                 from statements ${where.length ? 'where ' + where.join(' and ') : ''} order by created_at desc`;
-  return db.prepare(sql).all(...params);
+                 from statements${whereSql} order by created_at desc, id desc`,
+    params, page, pageSize: page_size,
+  });
 }
 
 /** 取得單張帳單的完整內容（單頭、明細、合計）。 */

@@ -6,8 +6,8 @@ export function normalizePagination(page, pageSize) {
   if (page == null && pageSize == null) return null;
   const p = page == null ? 1 : page;
   const size = pageSize == null ? 50 : pageSize;
-  if (!Number.isInteger(p) || p < 1) {
-    throw new AppError('「page」必須是正整數。', 'BAD_REQUEST', { page });
+  if (!Number.isInteger(p) || p < 1 || p > 1000000) {
+    throw new AppError('「page」必須是 1–1000000 的整數。', 'BAD_REQUEST', { page });
   }
   if (!Number.isInteger(size) || size < 1 || size > 200) {
     throw new AppError('「page_size」必須是 1–200 的整數。', 'BAD_REQUEST', { page_size: pageSize });

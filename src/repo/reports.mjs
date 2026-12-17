@@ -3,7 +3,7 @@
 import { AppError } from '../errors.mjs';
 import { costCentsFromMilli, fmtUnitCost, mulDivHalfUp, periodFor, qtyToMilli } from '../../shared/domain.mjs';
 import { todayTaipei } from './controls.mjs';
-import { paymentMethodLabel } from './payment-terms.mjs';
+import { assertDateInRange, paymentMethodLabel, validDateStr } from './payment-terms.mjs';
 import { unclearedChecks } from './payments.mjs';
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -33,10 +33,19 @@ function yuan(cents) {
 function normalizeBound(value, label) {
   if (value == null || String(value).trim() === '') return null;
   const date = String(value).trim();
-  if (!DATE_PATTERN.test(date)) {
+  if (!DATE_PATTERN.test(date) || !validDateStr(date)) {
     throw new AppError(`${label}「${value}」格式不正確，應為 YYYY-MM-DD。`, 'BAD_REQUEST', { [label]: value });
   }
-  return date;
+  // 低6：格式外亦驗真實日期（2026-02-31 拒絕，不靜默偏移報表範圍）。
+  const probe = new Date(Date.UTC(
+    Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10)),
+  ));
+  if (probe.getUTCFullYear() !== Number(date.slice(0, 4))
+    || probe.getUTCMonth() !== Number(date.slice(5, 7)) - 1
+    || probe.getUTCDate() !== Number(date.slice(8, 10))) {
+    throw new AppError(`${label}「${value}」不是真實存在的日期。`, 'BAD_REQUEST', { [label]: value });
+  }
+  return assertDateInRange(date, label);
 }
 
 /**
@@ -368,15 +377,24 @@ export function inventoryValuation(db) {
   ).all();
   const parts = [];
   const sets = [];
-  for (const p of products) {
-    if (p.product_type === 'set') {
-      const components = db.prepare(`
-        select sc.component_product_id, sc.qty_per_set, cp.name as component_name,
-               cp.sku as component_sku, cp.stock_qty as component_stock_qty,
+  // 中-10：set 組成一次載入分組（原逐 set 查詢，10k SKU 下 N+1）。
+  const componentsBySet = new Map();
+  for (const c of db.prepare(`
+        select sc.set_product_id, sc.component_product_id, sc.qty_per_set,
+               cp.name as component_name, cp.sku as component_sku,
+               cp.stock_qty as component_stock_qty,
                cp.avg_cost_milli as component_avg_cost_milli
           from set_components sc join products cp on cp.id = sc.component_product_id
-         where sc.set_product_id = ? order by sc.id
-      `).all(p.id).map((c) => ({
+         order by sc.set_product_id, sc.id
+      `).all()) {
+    if (!componentsBySet.has(Number(c.set_product_id))) {
+      componentsBySet.set(Number(c.set_product_id), []);
+    }
+    componentsBySet.get(Number(c.set_product_id)).push(c);
+  }
+  for (const p of products) {
+    if (p.product_type === 'set') {
+      const components = (componentsBySet.get(Number(p.id)) ?? []).map((c) => ({
         component_product_id: Number(c.component_product_id),
         component_name: c.component_name,
         component_sku: c.component_sku,

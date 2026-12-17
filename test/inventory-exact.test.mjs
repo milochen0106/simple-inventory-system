@@ -1,4 +1,4 @@
-// 2b：數量 3 位小數、庫存整數重播、負庫存、預覽與存檔一致。
+// 2b：數量精度（L-1 單據整數、調整/組成千分位）、庫存重播、負庫存、預覽一致。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.mjs';
@@ -91,28 +91,28 @@ function stateSnapshot(db, productIds) {
   };
 }
 
-test('purchases reject a line with more than 3 decimal places and roll back', () => {
+test('purchases reject a fractional quantity line and roll back (L-1)', () => {
   const { db, supplierId, productId } = setup();
   const err = capture(() => createPurchase(db, purchasePayload(supplierId, [
     { product_id: productId, qty: 1.0001, price_unit: 'pcs', unit_price_twd: 100 },
   ])));
   assert.ok(err, '應丟出錯誤');
   assert.equal(err.code, 'BAD_REQUEST');
-  assert.match(err.message, /第 1 列數量最多只能有 3 位小數/);
+  assert.match(err.message, /第 1 列數量必須是整數/);
   assert.equal(count(db, 'purchases'), 0);
 });
 
-test('purchases report the correct line number for an over-precision quantity', () => {
+test('purchases report the correct line number for a fractional quantity', () => {
   const { db, supplierId, productId } = setup();
   const err = capture(() => createPurchase(db, purchasePayload(supplierId, [
     { product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 100 },
     { product_id: productId, qty: 0.0001, price_unit: 'pcs', unit_price_twd: 100 },
   ])));
   assert.ok(err);
-  assert.match(err.message, /第 2 列數量最多只能有 3 位小數/);
+  assert.match(err.message, /第 2 列數量必須是整數/);
 });
 
-test('sales reject a line with more than 3 decimal places and write nothing', () => {
+test('sales reject a fractional quantity line and write nothing (L-1)', () => {
   const { db, supplierId, customerId, productId } = setup();
   receive(db, supplierId, productId, { date: '2026-12-01', qty: 10, unitPriceTwd: 100 });
   const err = capture(() => createSale(db, {
@@ -123,7 +123,7 @@ test('sales reject a line with more than 3 decimal places and write nothing', ()
   }));
   assert.ok(err);
   assert.equal(err.code, 'BAD_REQUEST');
-  assert.match(err.message, /第 1 列數量最多只能有 3 位小數/);
+  assert.match(err.message, /第 1 列數量必須是整數/);
   assert.equal(count(db, 'sales'), 0);
   assert.equal(getProduct(db, productId).stock_qty, 10);
 });
@@ -143,45 +143,61 @@ test('inventory adjustments reject qty_delta with more than 3 decimal places', (
   assert.equal(count(db, 'inventory_adjustments'), 0);
 });
 
-test('fractional quantities accumulate exactly in thousandths (2.3 + 0.7 = 3)', () => {
-  const { db, supplierId, productId } = setup();
-  receive(db, supplierId, productId, { date: '2026-12-01', qty: 2.3, unitPriceTwd: 1000 });
-  receive(db, supplierId, productId, { date: '2026-12-02', qty: 0.7, unitPriceTwd: 1000 });
+test('fractional adjustment quantities accumulate exactly in thousandths (2.3 + 0.7 = 3)', () => {
+  const { db, productId } = setup();
+  createInventoryAdjustment(db, {
+    product_id: productId, date: '2026-12-01', qty_delta: 2.3,
+    unit_cost_milli: 1000000, reason: 'opening',
+  });
+  createInventoryAdjustment(db, {
+    product_id: productId, date: '2026-12-02', qty_delta: 0.7,
+    unit_cost_milli: 1000000, reason: 'count',
+  });
   assert.equal(getProduct(db, productId).stock_qty, 3);
 });
 
-test('0.1 x 3 does not leave a floating point residue in stock', () => {
-  const { db, supplierId, productId } = setup();
-  receive(db, supplierId, productId, { date: '2026-12-01', qty: 0.1, unitPriceTwd: 1000 });
-  receive(db, supplierId, productId, { date: '2026-12-02', qty: 0.1, unitPriceTwd: 1000 });
-  receive(db, supplierId, productId, { date: '2026-12-03', qty: 0.1, unitPriceTwd: 1000 });
+test('0.1 x 3 adjustments do not leave a floating point residue in stock', () => {
+  const { db, productId } = setup();
+  for (const date of ['2026-12-01', '2026-12-02', '2026-12-03']) {
+    createInventoryAdjustment(db, {
+      product_id: productId, date, qty_delta: 0.1,
+      unit_cost_milli: 1000000, reason: 'count',
+    });
+  }
   assert.equal(getProduct(db, productId).stock_qty, 0.3);
 });
 
-test('sale lines of 0.1 decrement stock exactly', () => {
+test('set sale lines deduct fractional components exactly (3 x 0.1)', () => {
   const { db, supplierId, customerId, productId } = setup();
   receive(db, supplierId, productId, { date: '2026-12-01', qty: 1, unitPriceTwd: 1000 });
+  const setId = createProduct(db, {
+    name: '套件', product_type: 'set', default_sale_price_twd: 2000,
+    components: [{ component_product_id: productId, qty_per_set: 0.1 }],
+  });
   createSale(db, {
     customer_id: customerId,
     date: '2026-12-02',
     tax_rate: 0,
     items: [
-      { product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_twd: 2000 },
-      { product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_twd: 2000 },
-      { product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_twd: 2000 },
+      { product_id: setId, qty: 1, price_unit: 'set', unit_price_twd: 2000 },
+      { product_id: setId, qty: 1, price_unit: 'set', unit_price_twd: 2000 },
+      { product_id: setId, qty: 1, price_unit: 'set', unit_price_twd: 2000 },
     ],
   });
   assert.equal(getProduct(db, productId).stock_qty, 0.7);
 });
 
-test('fractional sale exceeding stock fails with CONFLICT and leaves no partial document', () => {
-  const { db, supplierId, customerId, productId } = setup();
-  receive(db, supplierId, productId, { date: '2026-12-01', qty: 0.3, unitPriceTwd: 1000 });
+test('sale exceeding fractional stock fails with CONFLICT and leaves no partial document', () => {
+  const { db, customerId, productId } = setup();
+  createInventoryAdjustment(db, {
+    product_id: productId, date: '2026-12-01', qty_delta: 0.3,
+    unit_cost_milli: 1000000, reason: 'opening',
+  });
   const err = capture(() => createSale(db, {
     customer_id: customerId,
     date: '2026-12-02',
     tax_rate: 0,
-    items: [{ product_id: productId, qty: 0.301, price_unit: 'pcs', unit_price_twd: 2000 }],
+    items: [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 2000 }],
   }));
   assert.ok(err);
   assert.equal(err.code, 'CONFLICT');
@@ -194,13 +210,13 @@ test('fractional sale exceeding stock fails with CONFLICT and leaves no partial 
 test('deleting an earlier purchase that would starve a later sale rolls back with CONFLICT', () => {
   const { db, supplierId, customerId, productId } = setup();
   const purchase = receive(db, supplierId, productId, {
-    date: '2026-12-01', qty: 0.3, unitPriceTwd: 1000,
+    date: '2026-12-01', qty: 3, unitPriceTwd: 1000,
   });
   createSale(db, {
     customer_id: customerId,
     date: '2026-12-05',
     tax_rate: 0,
-    items: [{ product_id: productId, qty: 0.2, price_unit: 'pcs', unit_price_twd: 2000 }],
+    items: [{ product_id: productId, qty: 2, price_unit: 'pcs', unit_price_twd: 2000 }],
   });
 
   const err = capture(() => deletePurchase(db, purchase.id));
@@ -208,7 +224,7 @@ test('deleting an earlier purchase that would starve a later sale rolls back wit
   assert.equal(err.code, 'CONFLICT');
   assert.match(err.message, /庫存不足|無法/);
   assert.equal(count(db, 'purchases'), 1);
-  assert.equal(getProduct(db, productId).stock_qty, 0.1);
+  assert.equal(getProduct(db, productId).stock_qty, 1);
 });
 
 test('purchase preview totals equal the stored purchase document', () => {
@@ -251,11 +267,11 @@ test('purchase preview totals equal the stored purchase document', () => {
   assert.equal(preview.lines[0].landed_unit_cost_milli, stored.items[0].landed_unit_cost_milli);
 });
 
-test('purchase preview matches stored totals with several fractional lines', () => {
+test('purchase preview matches stored totals with several lines', () => {
   const { db, supplierId, productId } = setup();
   const items = [
-    { product_id: productId, qty: 0.1, unit_price_twd: 777, price_unit: 'pcs' },
-    { product_id: productId, qty: 2.3, unit_price_twd: 30, price_unit: 'pcs' },
+    { product_id: productId, qty: 1, unit_price_twd: 777, price_unit: 'pcs' },
+    { product_id: productId, qty: 23, unit_price_twd: 30, price_unit: 'pcs' },
   ];
   const form = {
     tax_rate: 0.05,
@@ -266,15 +282,14 @@ test('purchase preview matches stored totals with several fractional lines', () 
     items,
   };
   const preview = buildPurchaseTotals(form);
-  // 全台幣手算：列金額 halfUp(0.1×777)=78、halfUp(2.3×2995÷100)=69；
-  // 小計 147、稅 halfUp(147×5%)=7、含稅 154；
-  // overhead 333+777+7=1117，總成本 147+1117=1264。
-  assert.equal(preview.subtotal_twd, 147);
-  assert.equal(preview.tax_twd, 7);
-  assert.equal(preview.total_twd, 154);
-  assert.equal(preview.total_cost_twd, 1264);
-  assert.deepEqual(preview.lines.map((line) => line.amount_twd), [78, 69]);
-  assert.deepEqual(preview.lines.map((line) => line.landed_unit_cost_milli), [6710000, 257826]); // (78+593)÷0.1=6710 分；(69+524)÷2.3=257.826… 分→257826 毫分
+  // 手算：777、690；小計 1467、稅 73、含稅 1540；overhead 1183、總成本 2650；
+  // share1=halfUp(1183×777÷1467)=627、share2=556。
+  assert.equal(preview.subtotal_twd, 1467);
+  assert.equal(preview.tax_twd, 73);
+  assert.equal(preview.total_twd, 1540);
+  assert.equal(preview.total_cost_twd, 2650);
+  assert.deepEqual(preview.lines.map((line) => line.amount_twd), [777, 690]);
+  assert.deepEqual(preview.lines.map((line) => line.landed_unit_cost_milli), [1404000, 54174]);
   const created = createPurchase(db, {
     supplier_id: supplierId,
     date: '2026-12-01',
@@ -297,34 +312,34 @@ test('purchase preview matches stored totals with several fractional lines', () 
   });
 });
 
-test('sale form validation compares fractional stock exactly', () => {
+test('sale form validation compares stock exactly in thousandths', () => {
   const form = {
     customer_id: 1,
     date: '2026-12-02',
     items: [
-      { product_id: 1, qty: 0.1 },
-      { product_id: 1, qty: 0.2 },
+      { product_id: 1, qty: 1 },
+      { product_id: 1, qty: 2 },
     ],
   };
-  const v = validateSaleForm(form, { 1: 0.3 });
+  const v = validateSaleForm(form, { 1: 3 });
   assert.deepEqual(v, { ok: true, errors: [] });
 
-  const tooMuch = validateSaleForm(form, { 1: 0.299 });
+  const tooMuch = validateSaleForm(form, { 1: 2.999 });
   assert.equal(tooMuch.ok, false);
   assert.match(tooMuch.errors[0], /庫存不足/);
 });
 
-test('sale form validation rejects more than 3 decimal places', () => {
+test('sale form validation rejects fractional quantity (L-1)', () => {
   const v = validateSaleForm({
     customer_id: 1,
     date: '2026-12-02',
     items: [{ product_id: 1, qty: 1.2345 }],
   }, { 1: 100 });
   assert.equal(v.ok, false);
-  assert.match(v.errors[0], /第 1 列數量最多只能有 3 位小數/);
+  assert.match(v.errors[0], /第 1 列數量必須是整數/);
 });
 
-test('purchase form validation rejects more than 3 decimal places', () => {
+test('purchase form validation rejects fractional quantity (L-1)', () => {
   const v = validatePurchaseForm({
     supplier_id: 1,
     date: '2026-12-02',
@@ -332,7 +347,7 @@ test('purchase form validation rejects more than 3 decimal places', () => {
     items: [{ product_id: 1, qty: 1.2345, unit_price_twd: 100, price_unit: 'pcs' }],
   });
   assert.equal(v.ok, false);
-  assert.equal(v.errors['items[0].qty'], '數量最多只能有 3 位小數');
+  assert.equal(v.errors['items[0].qty'], '數量必須是整數（pcs 以個計，不可填小數）');
 });
 
 test('sale preview totals equal the stored sale document', () => {
@@ -341,8 +356,8 @@ test('sale preview totals equal the stored sale document', () => {
   const form = {
     tax_rate: 0.05,
     items: [
-      { product_id: productId, qty: 2.3, unit_price_twd: 2995, price_unit: 'pcs' },
-      { product_id: productId, qty: 0.1, unit_price_twd: 1000, price_unit: 'pcs' },
+      { product_id: productId, qty: 2, unit_price_twd: 2995, price_unit: 'pcs' },
+      { product_id: productId, qty: 1, unit_price_twd: 1000, price_unit: 'pcs' },
     ],
   };
   const preview = buildSaleTotals(form);
@@ -444,7 +459,8 @@ function mulberry32(seed) {
   };
 }
 
-const QTY_CHOICES = [0.001, 0.1, 0.3, 0.7, 1, 2.3, 5];
+const QTY_CHOICES = [1, 2, 3, 5, 7];
+const ADJ_QTY_CHOICES = [0.001, 0.1, 0.3, 0.7, 1, 2.3, 5];
 const DATES = [
   '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05',
   '2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10',
@@ -477,7 +493,7 @@ test('full replay after a seeded random operation sequence equals current state,
         });
         saleIds.push(created.id);
       } else if (roll < 0.85) {
-        const qtyDelta = pick([-1 * pick(QTY_CHOICES), pick(QTY_CHOICES)]);
+        const qtyDelta = pick([-1 * pick(ADJ_QTY_CHOICES), pick(ADJ_QTY_CHOICES)]);
         createInventoryAdjustment(db, {
           product_id: product,
           date,

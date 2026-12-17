@@ -10,6 +10,14 @@
 //   missing_attachments 明示缺檔清單），DB 與存在附件照常備份，降級包可還原
 //   （還原結果與稽核明示缺檔，附件紀錄保留）。
 //
+// Batch3 B組（part3 N2/L1/L4）：
+// - 回復點（遷移前/還原前/重設前）用獨立前綴、獨立保留池，手動/下載/
+//   自動 prune 永不刪回復點；prune 以檔名時間戳排序（複製回來的舊備份
+//   不以新 mtime 擠掉較新備份），keep 鉗制 1–365。
+// - 附件列欄位健全性核對（L1）：存在附件的 DB 列與 manifest 逐欄一致
+//   且副檔名/mime/stored_name 合法才可還原；欄位不合法的紀錄備份時
+//   降級列入缺檔（不擋備份/遷移），還原時明示。
+//
 // Batch2 C組（part3 M2、part4 M-5/N8）：
 // - 跨程序一致性：先 VACUUM INTO 快照、再由快照讀附件清單打包。快照後
 //   另一程序新增的附件不在快照 DB、也不在 manifest，備份保持一致可還原；
@@ -20,17 +28,18 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import {
-  closeSync, existsSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync,
-  statSync, writeSync, fsyncSync,
+  closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, renameSync,
+  rmSync, statSync, unlinkSync, writeSync, fsyncSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { AppError } from './errors.mjs';
 import {
   MAX_ZIP_ENTRIES, isZipFile, processZipFile, readZip, writeZipFile,
 } from './zip.mjs';
 import {
-  MAX_ATTACHMENT_BYTES, attachmentsDir as defaultAttachmentsDir, fsyncDir,
+  MAX_ATTACHMENT_BYTES, attachmentRowFieldError,
+  attachmentsDirForDb, fsyncDir,
   hashFileSha256, isStoredName, resolveAttachmentPath, sha256Hex,
   verifyAttachmentFile,
 } from './attachment-store.mjs';
@@ -50,6 +59,95 @@ export function backupTimestamp(now = new Date()) {
     + `-${String(now.getMilliseconds()).padStart(3, '0')}`;
 }
 
+/** 手動/下載備份前綴（保留池：backup_keep 設定）。 */
+export const MANUAL_BACKUP_PREFIX = '進銷存-';
+/** 自動備份前綴（保留池：backup_keep 設定）。 */
+export const AUTO_BACKUP_PREFIX = '進銷存-auto-';
+/**
+ * 回復點備份前綴（N2）：遷移前/還原前/重設前各有獨立前綴與保留池，
+ * 手動/下載/自動 prune 不得刪除回復點（舊版回復點與手動同前綴，
+ * 無法事後區分，僅新產生的回復點受保護）。
+ */
+export const MIGRATION_BACKUP_PREFIX = '進銷存-migration-';
+export const PRE_RESTORE_BACKUP_PREFIX = '進銷存-pre-restore-';
+export const PRE_RESET_BACKUP_PREFIX = '進銷存-pre-reset-';
+export const RECOVERY_BACKUP_PREFIXES = Object.freeze([
+  MIGRATION_BACKUP_PREFIX, PRE_RESTORE_BACKUP_PREFIX, PRE_RESET_BACKUP_PREFIX,
+]);
+
+/** 備份保留份數鉗制（L4）：非數字退回預設，數字鉗制 1–365。 */
+export function clampBackupKeep(value, fallback = 30) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(365, Math.max(1, Math.trunc(n)));
+}
+
+/** 檔名時間戳排序鍵（YYYYMMDD-HHMMSS-mmm，容忍舊格式缺秒/毫秒）。 */
+function backupNameSortKey(name) {
+  const m = name.match(/(\d{8})-(\d{4,6})(?:-(\d{3}))?/);
+  if (!m) return '';
+  return `${m[1]}-${m[2].padEnd(6, '0')}-${m[3] ?? '000'}`;
+}
+
+/**
+ * 保留政策清理（best-effort，失敗不拋錯）：只清指定前綴的 .zip/.db，
+ * 以檔名時間戳新到舊保留 keep 份（L4：不以 mtime 為準，複製/時鐘
+ * 偏移不擠掉較新備份；無時間戳檔名視為最舊）。
+ * - prefix 為手動池（進銷存-）時，自動與回復點前綴一律排除（N2），
+ *   不論 excludeAuto 設定；excludeAuto=false 僅供自動池自身清理。
+ * - excludePaths（本次剛建立的備份）永不刪除且計入保留份數（M6）。
+ * - keep 鉗制 0–365（0＝全清非排除者，供內部使用；設定值另以
+ *   clampBackupKeep 鉗制 1–365）。
+ */
+export function pruneBackups(dir, keep = 7, {
+  prefix = MANUAL_BACKUP_PREFIX, excludeAuto = true, excludePaths = [],
+} = {}) {
+  const keepN = Number.isFinite(Number(keep))
+    ? Math.min(365, Math.max(0, Math.trunc(Number(keep)))) : 7;
+  const excluded = new Set(excludePaths.map((p) => resolve(p)));
+  try {
+    if (!existsSync(dir)) return;
+    const files = [];
+    for (const name of readdirSync(dir)) {
+      if (!name.startsWith(prefix) || !(name.endsWith('.zip') || name.endsWith('.db'))) continue;
+      if (prefix === MANUAL_BACKUP_PREFIX) {
+        if (RECOVERY_BACKUP_PREFIXES.some((p) => name.startsWith(p))) continue;
+        if (excludeAuto && name.startsWith(AUTO_BACKUP_PREFIX)) continue;
+      }
+      const path = join(dir, name);
+      try {
+        files.push({
+          path,
+          key: backupNameSortKey(name),
+          mtime: statSync(path).mtimeMs,
+          excluded: excluded.has(resolve(path)),
+        });
+      } catch { /* 檔案已消失或不可讀，跳過 */ }
+    }
+    files.sort((a, b) => b.key.localeCompare(a.key)
+      || b.mtime - a.mtime || b.path.localeCompare(a.path));
+    let slots = Math.max(0, keepN - files.filter((f) => f.excluded).length);
+    for (const file of files) {
+      if (file.excluded) continue;
+      if (slots > 0) { slots -= 1; continue; }
+      try { unlinkSync(file.path); } catch { /* 清理失敗不影響備份 */ }
+    }
+  } catch (err) {
+    console.error('備份清理失敗（不影響備份結果）：', err);
+  }
+}
+
+/**
+ * 回復點保留池清理（N2/L3/L7）：三種回復點各自保留 keep 份，
+ * 遷移失敗重試/還原失敗累積的回復點有界，不無限成長；
+ * 也不會被手動/自動 prune 擠掉（獨立池）。
+ */
+export function pruneRecoveryBackups(dir, keep = 30, { excludePaths = [] } = {}) {
+  for (const prefix of RECOVERY_BACKUP_PREFIXES) {
+    pruneBackups(dir, clampBackupKeep(keep), { prefix, excludeAuto: false, excludePaths });
+  }
+}
+
 function hasAttachmentsTable(db) {
   return Boolean(db.prepare(
     "select name from sqlite_master where type = 'table' and name = 'attachments'",
@@ -66,7 +164,7 @@ export function missingAttachmentsWarning(missing) {
   if (!missing?.length) return null;
   const names = missing.slice(0, 10).map((m) => m.original_name ?? m.stored_name).join('、');
   const suffix = missing.length > 10 ? `…等共 ${missing.length} 份` : '';
-  return `降級備份：${missing.length} 份附件檔案遺失或損壞、未納入備份（${names}${suffix}）；`
+  return `降級備份：${missing.length} 份附件檔案遺失、損壞或紀錄不合法、未納入備份（${names}${suffix}）；`
     + '資料庫與其餘附件已備份，還原時將明示缺檔';
 }
 
@@ -85,14 +183,40 @@ export function assertAttachmentRowsMatchManifest(rows, manifest) {
       'BAD_REQUEST',
     );
   }
-  for (const item of [...manifest.attachments, ...missing]) {
+  const sameField = (a, b) => a === undefined || b === undefined || String(a) === String(b);
+  for (const item of manifest.attachments) {
     const row = byStored.get(item.stored_name);
-    if (!row || row.sha256 !== item.sha256 || Number(row.size_bytes) !== item.size_bytes) {
+    if (!row || row.sha256 !== item.sha256 || Number(row.size_bytes) !== item.size_bytes
+      || !sameField(row.doc_type, item.doc_type)
+      || !sameField(row.doc_id, item.doc_id)
+      || !sameField(row.original_name, item.original_name)
+      || !sameField(row.mime, item.mime)) {
       throw new AppError(
         `備份包附件「${item.original_name ?? item.stored_name}」與資料庫紀錄不一致，無法還原。`,
         'BAD_REQUEST',
       );
     }
+    // L1：存在附件（將實際還原/下載者）欄位須合法且互相一致；
+    // SHA 一致竄改 DB 列+manifest 仍會被欄位規則擋下。
+    const fieldError = attachmentRowFieldError(row) ?? attachmentRowFieldError(item);
+    if (fieldError) {
+      throw new AppError(`備份包附件紀錄不合法：${fieldError}，無法還原。`, 'BAD_REQUEST');
+    }
+  }
+  for (const item of missing) {
+    const row = byStored.get(item.stored_name);
+    if (!row || row.sha256 !== item.sha256 || Number(row.size_bytes) !== item.size_bytes
+      || !sameField(row.doc_type, item.doc_type)
+      || !sameField(row.doc_id, item.doc_id)
+      || !sameField(row.original_name, item.original_name)
+      || !sameField(row.mime, item.mime)) {
+      throw new AppError(
+        `備份包附件「${item.original_name ?? item.stored_name}」與資料庫紀錄不一致，無法還原。`,
+        'BAD_REQUEST',
+      );
+    }
+    // 缺檔紀錄不還原實體檔，欄位不合法者已於備份時降級明示（reason=invalid），
+    // 不因此拒絕整包還原（M3 原則）；紀錄保留供人工清理。
   }
 }
 
@@ -107,12 +231,13 @@ export function assertAttachmentRowsMatchManifest(rows, manifest) {
  * hooks.afterSnapshot 僅供測試模擬跨程序競態，路由層永不傳入。
  */
 export function createBackupBundleWithReport(db, dir, {
-  prefix = '進銷存-',
-  attachmentsDir = defaultAttachmentsDir(),
+  prefix = MANUAL_BACKUP_PREFIX,
+  attachmentsDir = null,
   schemaVersion = null,
   now = new Date(),
   hooks = null,
 } = {}) {
+  attachmentsDir ??= attachmentsDirForDb(db); // N3：跟隨 DB 檔案位置
   mkdirSync(dir, { recursive: true });
   const tmpDir = mkdtempSync(join(tmpdir(), 'inventory-backup-bundle-'));
   try {
@@ -138,9 +263,12 @@ export function createBackupBundleWithReport(db, dir, {
     const missing = [];
     for (const row of rows) {
       try {
+        // L1：欄位不合法的紀錄不打包為存在附件（還原必拒），降級明示；
+        // 不擋備份/遷移（M3），還原後紀錄保留供人工清理。
+        if (attachmentRowFieldError(row)) throw new Error('invalid attachment row');
         present.push({ row, path: verifyAttachmentFile(attachmentsDir, row) });
       } catch {
-        const reason = !isStoredName(row.stored_name)
+        const reason = attachmentRowFieldError(row) || !isStoredName(row.stored_name)
           ? 'invalid'
           : (existsSync(join(attachmentsDir, row.stored_name)) ? 'corrupt' : 'missing');
         missing.push({
@@ -188,7 +316,11 @@ export function createBackupBundleWithReport(db, dir, {
       })),
       missing_attachments: missing,
     };
-    const file = join(dir, `${prefix}${backupTimestamp(now)}.zip`);
+    // 低9：同毫秒連續備份不得互相覆寫——檔名已存在時加序號 -2、-3…。
+    let file = join(dir, `${prefix}${backupTimestamp(now)}.zip`);
+    for (let n = 2; existsSync(file); n++) {
+      file = join(dir, `${prefix}${backupTimestamp(now)}-${n}.zip`);
+    }
     const staging = `${file}.tmp-${process.pid}`;
     try {
       // 3) 逐檔串流寫入 zip（附件與 DB 由檔案串流，不全量載入）。

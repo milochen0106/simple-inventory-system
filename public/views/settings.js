@@ -174,14 +174,25 @@ export async function render(element, params) {
         el('button', {
           class: 'btn btn-primary',
           onclick: async () => {
+            const through = closeThroughInput.value;
+            const today = new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+            }).format(new Date());
+            const isFuture = through > today;
             const ok = await confirmDialog({
               title: '確認關帳',
-              message: `確定關帳至 ${closeThroughInput.value}？該日（含）以前單據將不可建/改/刪。`,
-              confirmText: '確認關帳',
+              message: isFuture
+                ? `警告：關帳日 ${through} 晚於今天 ${today}（未來日期）。`
+                  + '關帳後該日（含）以前單據不可建/改/刪，未來單據亦會被擋。確定要關帳至未來日？'
+                : `確定關帳至 ${through}？該日（含）以前單據將不可建/改/刪。`,
+              confirmText: isFuture ? '確認關帳至未來日' : '確認關帳',
+              danger: isFuture,
             });
             if (!ok) return;
             try {
-              const result = await api.post('/api/settings/period-close', { through: closeThroughInput.value });
+              const result = await api.post('/api/settings/period-close', {
+                through, confirm_future: isFuture,
+              });
               closeStatusText.textContent = `已關帳至 ${result.closed_through}（含當日以前單據不可建/改/刪）`;
               await alertDialog({ title: '關帳完成', message: `已關帳至 ${result.closed_through}。` });
             } catch (err) {
@@ -292,14 +303,14 @@ export async function render(element, params) {
     ...(me?.role === 'admin' ? [el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料庫備份'),
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
-        '每日自動備份（伺服器啟動與運行中檢查），保留份數與目錄可於下方設定；建議次要目錄指向外接硬碟或雲端同步資料夾達成異地保存。手動備份保留最近 7 份。備份為 zip 包，包含資料庫與全部單據附件（附 SHA256 清單，還原時逐檔驗證）；還原亦接受舊版純 .db 備份，但舊備份不含附件，還原後目前附件將被清除。'
+        '每日自動備份（伺服器啟動與運行中檢查），保留份數與目錄可於下方設定（自動/手動/下載備份共用保留份數，遷移前/還原前/重設前回復點另有獨立保留池，不會被一般備份清理刪掉）；建議次要目錄指向外接硬碟或雲端同步資料夾達成異地保存，且不可與主目錄相同。備份為 zip 包，包含資料庫與全部單據附件（附 SHA256 清單，還原時逐檔驗證）；還原亦接受舊版純 .db 備份，但舊備份不含附件，還原後目前附件將被清除。注意：備份檔未加密，內含帳號密碼雜湊與工作階段雜湊，請比照機密檔案保管；SHA256 僅防意外損壞、不防竄改，只可還原可信來源的備份檔。'
       ),
       secondaryWarn,
       el('div', { class: 'form-grid', style: { padding: '0', border: 'none', boxShadow: 'none', background: 'transparent', marginBottom: '16px' } },
         field('自動備份', el('label', {}, autoBackupCheckbox, ' 啟用每日自動備份')),
         field('備份目錄', backupDirInput),
         field('次要（異地）目錄', backupSecondaryInput),
-        field('自動備份保留份數', backupKeepInput),
+        field('備份保留份數（自動/手動/下載）', backupKeepInput),
       ),
       el('p', { style: { fontSize: '12px', color: 'var(--muted)', margin: '0 0 16px 0' } },
         '修改備份設定後請按上方「儲存設定」。伺服器未啟動時不會備份。'),
@@ -350,8 +361,10 @@ export async function render(element, params) {
               a.href = url;
               // E3：伺服器即時產生備份，檔名含時間；以 Content-Disposition 為準。
               const disposition = res.headers.get('content-disposition') || '';
+              const starMatch = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
               const match = /filename="([^"]+)"/.exec(disposition);
-              a.download = match ? decodeURIComponent(match[1]) : '進銷存備份.zip';
+              a.download = starMatch ? decodeURIComponent(starMatch[1])
+                : (match ? decodeURIComponent(match[1]) : '進銷存備份.zip');
               document.body.appendChild(a);
               a.click();
               document.body.removeChild(a);
@@ -414,7 +427,7 @@ export async function render(element, params) {
           if (!file) return await alertDialog({ title: '尚未選擇檔案', message: '請先選擇備份檔（zip 備份包或舊版 .db）。', tone: 'error' });
           const ok = await confirmDialog({
             title: '確認還原備份',
-            message: `還原 ${file.name} 會以備份內容取代目前資料與附件。系統會先備份目前資料（含附件）；若選擇舊版 .db 備份，目前附件將被清除。確定要繼續嗎？`,
+            message: `還原 ${file.name} 會以備份內容取代目前資料與附件。系統會先備份目前資料（含附件）；若選擇舊版 .db 備份，目前附件將被清除。還原後全部登入工作階段將被撤銷（須重新登入），備份目錄等備份設定保留現行值。只可還原可信來源的備份檔。確定要繼續嗎？`,
             confirmText: '確認還原',
             danger: true,
           });
@@ -423,11 +436,12 @@ export async function render(element, params) {
             const response = await fetch('/api/settings/restore', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || '還原失敗');
-            await alertDialog({ title: '還原完成', message: result.data.legacy
+            await alertDialog({ title: '還原完成', message: (result.data.legacy
               ? `已還原舊版 .db 備份，原有 ${result.data.attachments_cleared ?? 0} 份附件已清除。原資料備份：${result.data.backupPath}`
-              : `還原完成，含 ${result.data.attachments_restored ?? 0} 份附件（SHA256 已驗證）。原資料備份：${result.data.backupPath}`
+              : `還原完成，含 ${result.data.attachments_restored ?? 0} 份附件（SHA256 已驗證）。原資料備份：${result.data.backupPath}`)
                 + (result.data.restore_warning ? `\n警示：${result.data.restore_warning}` : '')
-                + (result.data.pre_restore_backup_warning ? `\n警示：${result.data.pre_restore_backup_warning}` : '') });
+                + (result.data.pre_restore_backup_warning ? `\n警示：${result.data.pre_restore_backup_warning}` : '')
+                + (result.data.security_warning ? `\n${result.data.security_warning}` : '') });
             location.hash = '#/dashboard';
             location.reload();
           } catch (err) { await alertDialog({ title: '還原失敗', message: err.message || '還原失敗', tone: 'error' }); }

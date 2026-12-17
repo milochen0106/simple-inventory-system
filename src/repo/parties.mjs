@@ -4,11 +4,13 @@ import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
 import { normalizeTaxId } from './tax-id.mjs';
 import { normalizePaymentTerms, todayTaipei } from './payment-terms.mjs';
+import { periodFor } from '../../shared/domain.mjs';
 import { notesSummary } from './payments.mjs';
 import {
   assertTextLength, MAX_ADDRESS_LENGTH, MAX_CONTACT_LENGTH, MAX_NAME_LENGTH,
   MAX_NOTE_LENGTH, MAX_PHONE_LENGTH,
 } from './text-limits.mjs';
+import { assertMoneyBound, likePattern } from './guards.mjs';
 
 const PARTY_TABLES = Object.freeze({
   supplier: 'suppliers',
@@ -30,50 +32,29 @@ const PARTY_DOCS = Object.freeze({
   },
 });
 
-/** 判斷日期是否屬於「本月」（依當下系統日期判斷） */
-function isCurrentMonth(dateStr) {
-  if (!dateStr) return false;
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim());
-  if (!m) return false;
-  const [, y, mo] = m;
-  const now = new Date();
-  const nowY = now.getFullYear();
-  const nowMo = now.getMonth() + 1; // JS month is 0-based
-  return Number(y) === nowY && Number(mo) === nowMo;
+/**
+ * L-5：本期/上期統計與月結期一致（26 日至次月 25 日），不再曆月切分。
+ */
+function periodBounds(today = todayTaipei()) {
+  const cur = periodFor(today);
+  const prevEndDate = new Date(Date.UTC(
+    Number(cur.start.slice(0, 4)), Number(cur.start.slice(5, 7)) - 1,
+    Number(cur.start.slice(8, 10)) - 1,
+  )).toISOString().slice(0, 10);
+  const prev = periodFor(prevEndDate);
+  return {
+    curStart: cur.start, curEnd: cur.end,
+    lastStart: prev.start, lastEnd: prev.end,
+  };
 }
 
-/** 判斷日期是否屬於「上一個完整月份」 */
-function isLastMonth(dateStr) {
-  if (!dateStr) return false;
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim());
-  if (!m) return false;
-  const [, y, mo] = m;
-  const now = new Date();
-  const nowY = now.getFullYear();
-  const nowMo = now.getMonth() + 1;
-  // 如果現在是 1月，上個月就是去年的 12月
-  const prevY = nowMo === 1 ? nowY - 1 : nowY;
-  const prevMo = nowMo === 1 ? 12 : nowMo - 1;
-  return Number(y) === prevY && Number(mo) === prevMo;
-}
-
-/** 取得當月/上月的起迄日期 (YYYY-MM-DD) */
-function monthStartEnd(isCurrent) {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = now.getMonth() + 1; // 1-12
-  if (isCurrent) {
-    const start = `${y}-${String(m).padStart(2, '0')}-01`;
-    const end = `${y}-${String(m).padStart(2, '0')}-31`;
-    return { start, end };
-  } else {
-    // 上一個完整月份
-    const prevMo = m === 1 ? 12 : m - 1;
-    const prevY = m === 1 ? y - 1 : y;
-    const start = `${prevY}-${String(prevMo).padStart(2, '0')}-01`;
-    const end = `${prevY}-${String(prevMo).padStart(2, '0')}-31`;
-    return { start, end };
-  }
+function statsPeriodFields(bounds) {
+  return {
+    stats_period_start: bounds.curStart,
+    stats_period_end: bounds.curEnd,
+    stats_last_period_start: bounds.lastStart,
+    stats_last_period_end: bounds.lastEnd,
+  };
 }
 
 function emptySupplierStats() {
@@ -91,49 +72,49 @@ function emptySupplierStats() {
 }
 
 /**
- * 一次取回多個供應商的進貨單頭，於 JS 分組加總應付（total_twd，台幣分）。
+ * 中-10：供應商進貨統計以 SQL GROUP BY 聚合（原載入全部進貨單頭於 JS 加總，
+ * 多年單據量下線性膨脹）。金額皆整數分，SQLite 整數加總精確。
  */
 function supplierStatsByParty(db, partyIds, {
   curStart, curEnd, lastStart, lastEnd,
 }) {
   const stats = new Map();
   if (partyIds.length === 0) return stats;
-
   const placeholders = partyIds.map(() => '?').join(', ');
+  const today = todayTaipei();
   const rows = db.prepare(`
-    select p.supplier_id, p.date, p.due_date, p.paid, p.total_twd, p.paid_amount_twd
+    select p.supplier_id,
+           coalesce(sum(p.total_twd), 0) as total_cents,
+           coalesce(sum(p.total_twd - coalesce(p.paid_amount_twd, 0)), 0) as unpaid_cents,
+           count(*) as doc_count,
+           max(p.date) as last_doc_date,
+           coalesce(sum(case when p.date >= ? and p.date <= ? then p.total_twd else 0 end), 0) as this_month_total,
+           coalesce(sum(case when p.date >= ? and p.date <= ? then coalesce(p.paid_amount_twd, 0) else 0 end), 0) as this_month_received,
+           coalesce(sum(case when p.date >= ? and p.date <= ?
+                             then p.total_twd - coalesce(p.paid_amount_twd, 0) else 0 end), 0) as last_month_unreceived,
+           coalesce(sum(case when p.due_date is not null and p.due_date < ?
+                              and p.total_twd - coalesce(p.paid_amount_twd, 0) > 0
+                             then p.total_twd - coalesce(p.paid_amount_twd, 0) else 0 end), 0) as overdue_cents,
+           coalesce(sum(case when p.due_date is not null and p.due_date < ?
+                              and p.total_twd - coalesce(p.paid_amount_twd, 0) > 0
+                             then 1 else 0 end), 0) as overdue_count
       from purchases p
      where p.supplier_id in (${placeholders})
-     order by p.id
-  `).all(...partyIds);
-
-  for (const header of rows) {
-    const payable = Number(header.total_twd);
-    let agg = stats.get(header.supplier_id);
-    if (!agg) {
-      agg = emptySupplierStats();
-      stats.set(header.supplier_id, agg);
-    }
-    agg.total_cents += payable;
-    agg.doc_count += 1;
-    if (agg.last_doc_date == null || header.date > agg.last_doc_date) {
-      agg.last_doc_date = header.date;
-    }
-    agg.unpaid_cents += payable - Number(header.paid_amount_twd ?? 0);
-    const balance = payable - Number(header.paid_amount_twd ?? 0);
-    if (balance > 0 && header.due_date && header.due_date < todayTaipei()) {
-      agg.overdue_cents += balance;
-      agg.overdue_count += 1;
-    }
-    if (header.date >= curStart && header.date <= curEnd) {
-      agg.this_month_total += payable;
-      agg.this_month_received += Number(header.paid_amount_twd ?? 0);
-    }
-    if (header.date >= lastStart && header.date <= lastEnd) {
-      agg.last_month_unreceived += payable - Number(header.paid_amount_twd ?? 0);
-    }
+     group by p.supplier_id
+  `).all(curStart, curEnd, curStart, curEnd, lastStart, lastEnd, today, today, ...partyIds);
+  for (const row of rows) {
+    stats.set(row.supplier_id, {
+      total_cents: Number(row.total_cents),
+      unpaid_cents: Number(row.unpaid_cents),
+      doc_count: Number(row.doc_count),
+      this_month_total: Number(row.this_month_total),
+      last_month_unreceived: Number(row.last_month_unreceived),
+      this_month_received: Number(row.this_month_received),
+      last_doc_date: row.last_doc_date,
+      overdue_cents: Number(row.overdue_cents),
+      overdue_count: Number(row.overdue_count),
+    });
   }
-
   return stats;
 }
 
@@ -223,7 +204,7 @@ function normalizeCreditLimit(value) {
   if (!Number.isInteger(n) || n < 0) {
     throw new AppError('信用額度必須是大於或等於 0 的整數（分），0 或空白表示不設限。', 'BAD_REQUEST', { credit_limit_twd: value });
   }
-  return n === 0 ? null : n;
+  return n === 0 ? null : assertMoneyBound(n, '信用額度', { field: 'credit_limit_twd' });
 }
 
 /**
@@ -298,14 +279,14 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
 
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
-    const like = `%${keyword}%`;
+    const like = likePattern(keyword);
     if (excludePiiSearch) {
       // reader 個資遮蔽：遮蔽欄位（聯絡人/電話/手機/傳真/地址/統編）不參與
       // 搜尋比對，否則可用片段探測是否存在（oracle）。僅比對名稱與備註。
-      where.push('(p.name like ? or p.note like ?)');
+      where.push("(p.name like ? escape '\\' or p.note like ? escape '\\')");
       params.push(like, like);
     } else {
-      where.push('(p.name like ? or p.contact like ? or p.phone like ? or p.mobile like ? or p.fax like ? or p.address like ? or p.tax_id like ? or p.note like ?)');
+      where.push("(p.name like ? escape '\\' or p.contact like ? escape '\\' or p.phone like ? escape '\\' or p.mobile like ? escape '\\' or p.fax like ? escape '\\' or p.address like ? escape '\\' or p.tax_id like ? escape '\\' or p.note like ? escape '\\')");
       params.push(like, like, like, like, like, like, like, like);
     }
   }
@@ -315,9 +296,9 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
   const direction = String(dir ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
   const orderBy = sortCol ? `${sortCol} ${direction}, p.id asc` : 'p.id asc';
 
-  // 月度統計：本月/上月收入、本月已收/上月未收
-  const { start: curStart, end: curEnd } = monthStartEnd(true);
-  const { start: lastStart, end: lastEnd } = monthStartEnd(false);
+  // 本期/上期（26–25）統計
+  const bounds = periodBounds();
+  const { curStart, curEnd, lastStart, lastEnd } = bounds;
 
   if (kind === 'supplier') {
     // 應付台幣必須逐行精確換算；SQLite 只能做浮點乘法，因此一次取出
@@ -345,6 +326,7 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
         this_month_received: agg.this_month_received,
         overdue_cents: agg.overdue_cents,
         overdue_count: agg.overdue_count,
+        ...statsPeriodFields(bounds),
       }, notes.by_party.get(party.id));
     });
 
@@ -398,6 +380,7 @@ export function listParties(db, kind, { q = '', includeInactive = false, payment
     this_month_received: Number(row.this_month_received ?? 0),
     overdue_cents: Number(row.overdue_cents ?? 0),
     overdue_count: Number(row.overdue_count ?? 0),
+    ...statsPeriodFields(bounds),
   })).map((row) => withCreditUsage(withNotes(row, saleNotes.by_party.get(row.id))));
   return rows;
 }
@@ -419,8 +402,8 @@ export function getParty(db, kind, id) {
   if (!party) throw notFound(kind, id);
 
   const docs = PARTY_DOCS[kind];
-  const { start: curStart, end: curEnd } = monthStartEnd(true);
-  const { start: lastStart, end: lastEnd } = monthStartEnd(false);
+  const bounds = periodBounds();
+  const { curStart, curEnd, lastStart, lastEnd } = bounds;
 
   if (kind === 'supplier') {
     const agg = supplierStatsByParty(
@@ -438,6 +421,7 @@ export function getParty(db, kind, id) {
       this_month_received: agg.this_month_received,
       overdue_cents: agg.overdue_cents,
       overdue_count: agg.overdue_count,
+      ...statsPeriodFields(bounds),
     }, notesSummary(db, 'purchase', { partyId: id }).by_party.get(id));
   }
 
@@ -469,6 +453,7 @@ export function getParty(db, kind, id) {
     this_month_received: Number(totals.this_month_received ?? 0),
     overdue_cents: Number(totals.overdue_cents ?? 0),
     overdue_count: Number(totals.overdue_count ?? 0),
+    ...statsPeriodFields(bounds),
   }, notesSummary(db, 'sale', { partyId: id }).by_party.get(id)));
 }
 

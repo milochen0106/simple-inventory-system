@@ -395,7 +395,7 @@ test('F5-T6: auto backup + reset include/clear attachments', () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('F5-T7: print documents are whitelist-built without cost fields', () => {
+test('F5-T7: print documents are whitelist-built (sale without cost, purchase with L-3 totals)', () => {
   const db = openDb();
   db.prepare("insert into settings (key, value) values ('company_name', 'MILO 油封') on conflict(key) do update set value = excluded.value").run();
   const { purchase, sale } = setupDocs(db);
@@ -424,8 +424,12 @@ test('F5-T7: print documents are whitelist-built without cost fields', () => {
   assert.equal(purchaseDoc.party.name, '供應商甲');
   assert.equal(purchaseDoc.subtotal_twd, 200000);
   assert.equal(purchaseDoc.total_twd, 210000);
+  assert.equal(purchaseDoc.customs_duty_twd, 77700);
+  assert.equal(purchaseDoc.freight_twd, 88800);
+  assert.equal(typeof purchaseDoc.total_cost_twd, 'number');
+  assert.equal(purchaseDoc.balance_twd, purchaseDoc.total_twd - purchaseDoc.paid_amount_twd);
   const purchaseJson = JSON.stringify(purchaseDoc);
-  for (const forbidden of ['cost', 'landed', 'customs', 'freight', '77700', '88800', 'source_']) {
+  for (const forbidden of ['landed', 'avg_cost', 'source_']) {
     assert.ok(!purchaseJson.includes(forbidden), `進貨單列印不得含 ${forbidden}`);
   }
   db.close();

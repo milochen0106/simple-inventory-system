@@ -1,16 +1,32 @@
 // 資料庫核心：連線、遷移、交易、單號、稽核紀錄。
 //
 // 只用 Node.js 內建模組（node:sqlite），沒有任何 npm 依賴。
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+//
+// Batch3 B組（part3 N3/N4/N6/L3）：
+// - 遷移前備份讀 settings 的 backup_dir/backup_secondary_dir/backup_keep，
+//   附件目錄跟隨 DB 檔案位置；回復點獨立前綴與保留池（失敗重試不累積）。
+// - 雙程序同時遷移以 lock 檔互斥：後到者等待、重讀版本、已升級即直接
+//   開啟；逾時給中文友善錯誤，不再裸露 database is locked。
+// - user_version=0 但已有資料表、或版本標記與實際欄位不符（schema
+//   健全檢查）一律拒絕開啟，不靜默當新建庫或帶病運行。
+// - migrate 回傳報告（含 v11 刪除摘要），供還原結果/稽核回報（N6）。
+import {
+  closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 import { getAuthUserId } from './auth-context.mjs';
 import { divHalfUp, mulHalfUp, normalizeProductKey, qtyToMilli } from '../shared/domain.mjs';
 import { computeDueDate, termsFromParty, todayTaipei } from './repo/payment-terms.mjs';
-import { createBackupBundleWithReport } from './backup-bundle.mjs';
+import {
+  MIGRATION_BACKUP_PREFIX, clampBackupKeep, createBackupBundleWithReport,
+  pruneBackups, verifyBackupBundleFile,
+} from './backup-bundle.mjs';
+import { attachmentsDirForDbFile, fsyncDir, fsyncFile } from './attachment-store.mjs';
 import { MAX_ZIP_TOTAL_BYTES } from './zip.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
@@ -30,7 +46,20 @@ export function nowIso() {
  * @param {string} [file] 資料庫檔案路徑；預設 ':memory:'（測試用）
  * @returns {DatabaseSync}
  */
-export function openDb(file = ':memory:') {
+function isBusyError(err) {
+  return /database is locked|database table is locked|SQLITE_BUSY/i.test(err?.message ?? '');
+}
+
+function friendlyBusyError(err) {
+  return new AppError(
+    '資料庫正被另一個程序使用或升級中（database is locked），已中止開啟、原資料未變更；'
+    + '請確認沒有重複啟動本程式，稍後再重新開啟即可。',
+    'CONFLICT',
+    { cause: err?.message },
+  );
+}
+
+export function openDb(file = ':memory:', options = {}) {
   const memory = file === ':memory:';
   let db;
   try {
@@ -58,12 +87,12 @@ export function openDb(file = ':memory:') {
       db.exec('PRAGMA synchronous = FULL');
     }
 
-    migrate(db);
+    migrate(db, options);
   } catch (err) {
     // 初始化／遷移失敗必須釋放控制代碼，否則 Windows 上檔案被鎖住無法刪除。
     // close 本身的錯誤不可掩蓋原始錯誤。
     try { db.close(); } catch { /* 忽略，保留原始錯誤 */ }
-    throw err;
+    throw isBusyError(err) && !(err instanceof AppError) ? friendlyBusyError(err) : err;
   }
   return db;
 }
@@ -86,13 +115,234 @@ export function backupBaseDir() {
   return resolve(fileURLToPath(import.meta.url), '..', '..');
 }
 
+let expectedSchemaCache = null;
+
+/**
+ * 本程式預期的完整 schema（表 → 欄位清單），由 schema.sql 建立的
+ * 記憶體 DB 列舉並快取。供 schema 健全檢查（L3）與還原/驗證的
+ * 缺表/缺欄位核對（L2/N7）共用單一來源。
+ */
+export function expectedSchema() {
+  if (expectedSchemaCache) return expectedSchemaCache;
+  const mem = new DatabaseSync(':memory:');
+  try {
+    mem.exec(SCHEMA_SQL);
+    const tables = mem.prepare(
+      "select name from sqlite_master where type = 'table' and name not like 'sqlite_%' order by name",
+    ).all().map((r) => r.name);
+    const columns = {};
+    const columnInfo = {};
+    for (const table of tables) {
+      const info = mem.prepare(`PRAGMA table_info("${table}")`).all();
+      columns[table] = info.map((c) => c.name);
+      columnInfo[table] = Object.fromEntries(info.map((c) => [c.name, {
+        type: c.type || 'TEXT', notnull: Boolean(c.notnull),
+        dflt: c.dflt_value, pk: Boolean(c.pk),
+      }]));
+    }
+    expectedSchemaCache = { tables, columns, columnInfo };
+    return expectedSchemaCache;
+  } finally { mem.close(); }
+}
+
+/**
+ * Schema 健全問題清單（L3）：缺表、缺欄位。版本標記與實際結構不符
+ * （如 v13 結構標記為目前版本）時，查詢成本欄位才失敗太晚；開啟/
+ * 遷移/還原/驗證前先在此擋下。額外表/欄位不算問題（還原時另行回報）。
+ */
+export function schemaSanityProblems(db) {
+  const expected = expectedSchema();
+  const present = new Set(db.prepare(
+    "select name from sqlite_master where type = 'table'",
+  ).all().map((r) => r.name));
+  const problems = [];
+  for (const table of expected.tables) {
+    if (!present.has(table)) {
+      problems.push({ table, missing_table: true, missing_columns: expected.columns[table] });
+      continue;
+    }
+    const cols = new Set(db.prepare(`PRAGMA table_info("${table}")`).all().map((c) => c.name));
+    const missing = expected.columns[table].filter((c) => !cols.has(c));
+    if (missing.length) problems.push({ table, missing_table: false, missing_columns: missing });
+  }
+  return problems;
+}
+
+function assertSchemaSanity(db, current) {
+  const problems = schemaSanityProblems(db);
+  if (!problems.length) return;
+  const detail = problems.map((p) => (p.missing_table
+    ? `缺少資料表 ${p.table}`
+    : `${p.table} 缺少欄位 ${p.missing_columns.join('、')}`)).join('；');
+  throw new AppError(
+    `資料庫結構不完整（版本標記 v${current}，但 ${detail}），可能為損壞或版本標記異常，`
+    + '已拒絕開啟/還原、原資料未變更；請以備份還原，或聯絡管理者檢查。',
+    'CONFLICT',
+    { problems },
+  );
+}
+
+/**
+ * 補齊歷史遷移漏補的欄位（L3 健全檢查暴露）：v2 的 customers/suppliers
+ * 只有 id/name，後續遷移未補聯絡欄位，schema.sql 的 CREATE IF NOT
+ * EXISTS 也不會改既有表。允許清單欄位（聯絡資訊，補空值安全）任何
+ * 版本皆補；遷移中另補可安全預設的欄位（nullable 或常數預設）。
+ * 成本毫分欄位永不自動補（標記異常時補 0 會靜默歸零成本），
+ * 缺失時由健全檢查拒絕開啟。
+ */
+const HEALABLE_COLUMNS = {
+  customers: ['contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'note',
+    'is_active', 'created_at', 'updated_at'],
+  suppliers: ['contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'note',
+    'is_active', 'created_at', 'updated_at'],
+};
+
+function backfillMissingColumns(db, { allowGeneric = false } = {}) {
+  const expected = expectedSchema();
+  const present = new Set(db.prepare(
+    "select name from sqlite_master where type = 'table'",
+  ).all().map((r) => r.name));
+  for (const table of expected.tables) {
+    if (!present.has(table)) continue;
+    const cols = new Set(db.prepare(`PRAGMA table_info("${table}")`).all().map((c) => c.name));
+    for (const col of expected.columns[table]) {
+      if (cols.has(col)) continue;
+      const info = expected.columnInfo[table][col];
+      const healable = (HEALABLE_COLUMNS[table] ?? []).includes(col);
+      const constantDefault = info.dflt != null
+        && /^('([^']|'')*'|-?\d+(\.\d+)?|NULL|TRUE|FALSE)$/i.test(String(info.dflt));
+      const genericSafe = allowGeneric && !info.pk && !col.endsWith('_milli')
+        && (!info.notnull || constantDefault);
+      if (!healable && !genericSafe) continue;
+      const type = /^[A-Z ]+$/.test(info.type) ? info.type : 'TEXT';
+      let ddl = `ALTER TABLE "${table}" ADD COLUMN "${col}" ${type}`;
+      if (info.notnull) {
+        const fallback = /INT|REAL|NUM/.test(type) ? '0' : "''";
+        ddl += ` NOT NULL DEFAULT ${constantDefault ? info.dflt : fallback}`;
+      } else if (constantDefault) {
+        ddl += ` DEFAULT ${info.dflt}`;
+      }
+      db.exec(ddl);
+      if (healable && col.endsWith('_at')) {
+        db.prepare(`update "${table}" set "${col}" = ? where "${col}" = ''`).run(nowIso());
+      }
+      console.warn(`[遷移] 已補齊 ${table}.${col} 欄位（歷史遷移漏補，補預設值）。`);
+    }
+  }
+}
+
+// ── 雙程序遷移互斥（N4）──
+// 檔案型 DB 遷移前取 <db>.migrate.lock（wx 建立）；後到者等待並重讀
+// 版本：對方升級完成即直接以新版開啟，不再裸露 database is locked、
+// 也不重複備份/遷移。lock 持有者已結束（pid 不存在）視為殘留並清除；
+// 等待逾時給中文友善錯誤。lock 檔建立失敗（目錄唯讀等）不擋遷移，
+// 改靠 busy_timeout 與友善錯誤翻譯。
+const heldMigrationLocks = new Set();
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function isPidAlive(pid) {
+  if (!pid || pid === process.pid) return pid === process.pid;
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+}
+
+function withMigrationLock(mainFile, timeoutMs, fn) {
+  const lockPath = `${resolve(mainFile)}.migrate.lock`;
+  if (heldMigrationLocks.has(lockPath)) return fn(); // 同程序重入
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let acquired = false;
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try { writeFileSync(fd, JSON.stringify({ pid: process.pid, at: nowIso() })); }
+      finally { closeSync(fd); }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        console.warn(`[遷移] 無法建立遷移鎖 ${lockPath}（${err.message}），改以 busy_timeout 等待。`);
+        break;
+      }
+      // 殘留 lock：持有者已結束，或內容損壞且夠舊 → 清除重試。
+      let stale = false;
+      try {
+        const info = JSON.parse(readFileSync(lockPath, 'utf8'));
+        if (info?.pid && info.pid !== process.pid && !isPidAlive(Number(info.pid))) stale = true;
+      } catch {
+        try { stale = Date.now() - statSync(lockPath).mtimeMs > 30_000; } catch { stale = true; }
+      }
+      if (stale) {
+        try { unlinkSync(lockPath); } catch { /* 他人已清除，下一輪重試 */ }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new AppError(
+          '另一個程序正在升級資料庫，等待逾時仍未完成，已中止開啟、原資料未變更；'
+          + '請確認沒有重複啟動本程式，稍後再重新開啟即可（升級完成後會自動以新版開啟）。'
+          + `若確定沒有其他程序運行，可刪除殘留的遷移鎖檔案後重試：${lockPath}`,
+          'CONFLICT',
+          { lock_file: lockPath },
+        );
+      }
+      sleepSync(Math.min(100, Math.max(1, deadline - Date.now())));
+    }
+  }
+  if (!acquired) return fn();
+  heldMigrationLocks.add(lockPath);
+  try {
+    return fn();
+  } finally {
+    heldMigrationLocks.delete(lockPath);
+    try {
+      const info = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (info?.pid === process.pid) unlinkSync(lockPath);
+    } catch { /* lock 已被清除或損壞，不掩蓋遷移結果 */ }
+  }
+}
+
 /**
  * 套用 schema.sql。可重複呼叫（DDL 全部 IF NOT EXISTS）。
  * 資料庫版本比程式新時直接拒絕開啟，避免舊程式寫壞新資料。
+ * 檔案型 DB 需要遷移時以 lock 檔互斥（N4）；回傳遷移報告
+ * { from_version, to_version, migration_backup_file, v11_deletions }，
+ * v11_deletions 為 100pcs 刪除摘要（無刪除為 null），供還原回報（N6）。
  *
  * @param {DatabaseSync} db
  */
-export function migrate(db, { skipPreMigrationBackup = false } = {}) {
+export function migrate(db, { skipPreMigrationBackup = false, migrationLockTimeoutMs = 60_000 } = {}) {
+  const mainFile = db.prepare('PRAGMA database_list').all()
+    .find((row) => row.name === 'main')?.file || null;
+  const run = () => {
+    try {
+      return migrateInner(db, { skipPreMigrationBackup, mainFile });
+    } catch (err) {
+      throw isBusyError(err) && !(err instanceof AppError) ? friendlyBusyError(err) : err;
+    }
+  };
+  if (!mainFile) return run();
+  const current = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+  if (current >= SCHEMA_VERSION) return run();
+  return withMigrationLock(mainFile, migrationLockTimeoutMs, run);
+}
+
+function migrateInner(db, { skipPreMigrationBackup, mainFile }) {
+  const current = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+  // 遷移交易可能較久（大庫重建/重播）：等待上限放寬，結束後恢復預設。
+  if (current < SCHEMA_VERSION) {
+    try { db.exec('PRAGMA busy_timeout = 30000'); } catch { /* 忽略 */ }
+  }
+  try {
+    return migrateBody(db, { skipPreMigrationBackup, mainFile });
+  } finally {
+    if (current < SCHEMA_VERSION) {
+      try { db.exec('PRAGMA busy_timeout = 5000'); } catch { /* 忽略 */ }
+    }
+  }
+}
+
+function migrateBody(db, { skipPreMigrationBackup, mainFile }) {
   const row = db.prepare('PRAGMA user_version').get();
   const current = Number(row?.user_version ?? 0);
 
@@ -113,14 +363,35 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
     );
   }
 
-  // 遷移前自動備份（僅檔案型資料庫；VACUUM 不可在交易內執行）。
-  let migrationBackupFile = null;
-  let mainFile = null;
-  if (current > 0 && current < SCHEMA_VERSION) {
-    mainFile = db.prepare('PRAGMA database_list').all()
-      .find((row) => row.name === 'main')?.file || null;
-    if (mainFile && !skipPreMigrationBackup) migrationBackupFile = backupBeforeMigration(db);
+  // L3：user_version=0 但已有資料表＝版本標記遺失/異常，不可當新建庫
+  // 遷移（會跳過 v11 刪除處理等歷史步驟且無遷移前備份），拒絕開啟。
+  if (current === 0) {
+    const existing = db.prepare(
+      "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'",
+    ).all().map((r) => r.name);
+    if (existing.length) {
+      throw new AppError(
+        `資料庫版本標記異常（user_version=0，但已有 ${existing.length} 張資料表：`
+        + `${existing.slice(0, 8).join('、')}${existing.length > 8 ? '…' : ''}），`
+        + '已拒絕開啟、原資料未變更；請以備份還原，或聯絡管理者確認實際版本後再處理。',
+        'CONFLICT',
+        { tables: existing },
+      );
+    }
   }
+  if (current < 0) {
+    throw new AppError(
+      `資料庫版本標記異常（user_version=${current}），已拒絕開啟、原資料未變更；請以備份還原。`,
+      'CONFLICT', { current },
+    );
+  }
+
+  // 遷移前自動備份（僅檔案型資料庫；VACUUM 不可在交易內執行）。
+  let migrationBackup = null;
+  if (current > 0 && current < SCHEMA_VERSION && mainFile && !skipPreMigrationBackup) {
+    migrationBackup = backupBeforeMigration(db, mainFile);
+  }
+  const migrationBackupFile = migrationBackup?.path ?? null;
   // v2 → v3 會重建 products 與明細表。SQLite 在 foreign_keys 啟用時
   // 不允許 DROP 被明細引用的 products，因此只在遷移交易期間關閉外鍵，
   // 並於 COMMIT 前執行 foreign_key_check 驗證所有關聯仍完整。
@@ -131,7 +402,15 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
   // Sprint 7 / v11：刪除清單先於交易算出並（檔案型 DB）寫出 JSON 供核對，
   // 交易失敗時檔案維持 status=planned，不會誤報已刪除。
   const v11Plan = current >= 2 && current < 11
-    ? planMigrationV11(db, { fromVersion: current, backupFile: migrationBackupFile, mainFile })
+    ? planMigrationV11(db, {
+      fromVersion: current,
+      backupFile: migrationBackupFile,
+      mainFile,
+      // 刪除清單與遷移前備份同目錄（跟隨備份設定）；還原副本遷移
+      // （skipPreMigrationBackup）不寫檔案，摘要由回傳報告帶出（N6）。
+      reportDir: skipPreMigrationBackup ? null
+        : (migrationBackup?.dir ?? (mainFile ? join(backupBaseDir(), 'backups') : null)),
+    })
     : null;
   if (v11Plan?.report_file) writeMigrationV11Report(v11Plan);
 
@@ -205,6 +484,12 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
         }
       }
 
+      // 先補歷史漏補欄位（安全清單/遷移中可預設者），再做健全檢查。
+      backfillMissingColumns(db, { allowGeneric: current < SCHEMA_VERSION });
+      // L3：遷移後（或版本已是目前版時）結構須完整，缺表/缺欄位即
+      // 回滾拒絕，不帶病開啟到查詢才失敗。
+      assertSchemaSanity(db, current);
+
       if (current < SCHEMA_VERSION) {
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
@@ -235,6 +520,31 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       console.warn(`[遷移 v11] 已刪除 ${doc.doc_no}（${doc.date}，金額 ${doc.total_twd} 分，原因：${doc.reason}）`);
     }
   }
+  return {
+    from_version: current,
+    to_version: SCHEMA_VERSION,
+    migration_backup_file: migrationBackupFile,
+    v11_deletions: v11Plan ? summarizeV11Deletions(v11Plan) : null,
+  };
+}
+
+/** v11 刪除摘要（N6）：張數、金額合計（分）、付款筆數與單號清單。 */
+function summarizeV11Deletions(plan) {
+  const d = plan.deleted;
+  const total = (rows) => rows.reduce((sum, r) => sum + Number(r.total_twd || 0), 0);
+  const summary = {
+    purchases_count: d.purchases.length,
+    sales_count: d.sales.length,
+    returns_count: d.returns.length,
+    payments_count: d.payments_count,
+    purchases_total_twd: total(d.purchases),
+    sales_total_twd: total(d.sales),
+    returns_total_twd: total(d.returns),
+    doc_nos: [...d.purchases, ...d.sales, ...d.returns].map((r) => r.doc_no),
+    report_file: plan.report_file ?? null,
+  };
+  summary.total_count = summary.purchases_count + summary.sales_count + summary.returns_count;
+  return summary.total_count > 0 || summary.payments_count > 0 ? summary : null;
 }
 
 function hasColumn(db, table, column) {
@@ -359,19 +669,98 @@ function migrateV4(db) {
  * 但單一附件遺失/損壞不可擋住遷移（part3 M3）：降級備份明示缺檔後照常遷移，
  * DB 本體（金額帳）仍有回復點。
  */
-function backupBeforeMigration(db) {
-  // 與手動／自動備份同一基準（見 backupBaseDir；測試時隔離到暫存目錄）。
-  // Sprint 11 起遷移前備份同為 DB+附件 zip 包（v13 前無附件表時附件清單為空），
-  // 確保成本毫分（v14）等遷移的回復點包含附件。
-  const dir = join(backupBaseDir(), 'backups');
+function readBackupSettingsForMigration(db) {
+  try {
+    return Object.fromEntries(
+      db.prepare('select key, value from settings').all().map((r) => [r.key, r.value]),
+    );
+  } catch { return {}; } // 舊版 DB 無 settings 表時用預設
+}
+
+function resolveMigrationBackupDir(setting) {
+  if (!setting) return '';
+  return isAbsolute(setting) ? setting : join(backupBaseDir(), setting);
+}
+
+function sameDir(a, b) {
+  const norm = (x) => (process.platform === 'win32' ? resolve(x).toLowerCase() : resolve(x));
+  return norm(a) === norm(b);
+}
+
+/**
+ * 遷移前備份（N3）：讀 settings 的 backup_dir/backup_secondary_dir/
+ * backup_keep（相對路徑以 backupBaseDir 為基準，與手動/自動備份一致），
+ * 附件目錄跟隨 DB 檔案位置（整包搬移 data/ 仍找得到附件）。
+ * 回復點獨立前綴與保留池（N2/L3）：失敗重試累積有界、手動 prune 不刪。
+ * 設定目錄寫入失敗時退回預設 backups/ 並警示；兩處皆失敗才中止遷移
+ * （無回復點不升級）。異地副本失敗僅警示，不擋遷移（主備份已存在）。
+ * 回傳 { path, dir, secondary_path, keep }。
+ */
+function backupBeforeMigration(db, mainFile) {
+  const settings = readBackupSettingsForMigration(db);
+  const keep = clampBackupKeep(settings.backup_keep);
+  const primaryDir = resolveMigrationBackupDir(settings.backup_dir || 'backups');
+  const secondaryDir = resolveMigrationBackupDir(settings.backup_secondary_dir || '');
+  const attachmentsDir = attachmentsDirForDbFile(mainFile);
   const current = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-  const report = createBackupBundleWithReport(db, dir, { schemaVersion: current });
+  const create = (dir) => createBackupBundleWithReport(db, dir, {
+    prefix: MIGRATION_BACKUP_PREFIX, attachmentsDir, schemaVersion: current,
+  });
+  let dir = primaryDir;
+  let report;
+  try {
+    report = create(dir);
+  } catch (err) {
+    const fallbackDir = join(backupBaseDir(), 'backups');
+    if (sameDir(fallbackDir, primaryDir)) {
+      throw new AppError(
+        `遷移前備份失敗，已中止升級、原資料未變更：${err.message}`
+        + '請檢查備份目錄是否可寫、磁碟空間是否足夠後再重新開啟。',
+        'CONFLICT', { backup_dir: primaryDir },
+      );
+    }
+    console.warn(`[遷移] 警示：遷移前備份寫入設定目錄 ${primaryDir} 失敗（${err.message}），改寫入預設目錄 ${fallbackDir}。`);
+    try {
+      dir = fallbackDir;
+      report = create(dir);
+    } catch (fallbackErr) {
+      throw new AppError(
+        `遷移前備份失敗（設定目錄與預設目錄皆無法寫入），已中止升級、原資料未變更：${fallbackErr.message}`
+        + '請檢查備份目錄是否可寫、磁碟空間是否足夠後再重新開啟。',
+        'CONFLICT', { backup_dir: primaryDir },
+      );
+    }
+  }
   console.warn(`[遷移] 結構升級前已自動備份至 ${report.path}`);
   if (report.warning) console.warn(`[遷移] 警示：${report.warning}（遷移照常進行）`);
   if (report.file_bytes > MAX_ZIP_TOTAL_BYTES) {
     console.warn('[遷移] 警示：遷移前備份超過還原上傳上限 2 GiB，無法經介面上傳還原（遷移照常進行）');
   }
-  return report.path;
+  pruneBackups(dir, keep, {
+    prefix: MIGRATION_BACKUP_PREFIX, excludeAuto: false, excludePaths: [report.path],
+  });
+  let secondaryPath = null;
+  if (secondaryDir && !sameDir(secondaryDir, dir)) {
+    try {
+      mkdirSync(secondaryDir, { recursive: true });
+      secondaryPath = join(secondaryDir, basename(report.path));
+      copyFileSync(report.path, secondaryPath);
+      fsyncFile(secondaryPath);
+      fsyncDir(secondaryDir);
+      if (!verifyBackupBundleFile(secondaryPath)) throw new Error('異地遷移前備份驗證失敗');
+      pruneBackups(secondaryDir, keep, {
+        prefix: MIGRATION_BACKUP_PREFIX, excludeAuto: false, excludePaths: [secondaryPath],
+      });
+      console.warn(`[遷移] 遷移前備份異地副本：${secondaryPath}`);
+    } catch (err) {
+      if (secondaryPath) rmSync(secondaryPath, { force: true });
+      secondaryPath = null;
+      console.warn(`[遷移] 警示：遷移前備份異地副本失敗（${err.message}），主備份已存在，遷移照常進行。`);
+    }
+  } else if (secondaryDir) {
+    console.warn('[遷移] 警示：次要（異地）目錄與主備份目錄相同，已略過異地副本；請改設不同目錄。');
+  }
+  return { path: report.path, dir, secondary_path: secondaryPath, keep };
 }
 
 /**
@@ -665,10 +1054,15 @@ function assertSetUnitsReady(db) {
     db.prepare("select name from sqlite_master where type = 'table'").all().map((r) => r.name),
   );
   if (!tables.every((name) => existing.has(name))) return;
-  for (const table of tables) {
-    if (!hasColumn(db, table, 'units_per_set')) {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN units_per_set INTEGER`);
-    }
+  // L3：補欄位以單一交易原子完成且明示——中止時僅新增空欄位供人工
+  // 補填（遷移前備份已建立），既有資料不變、冪等可重跑，不靜默改 DB。
+  const addedColumns = tables.filter((table) => !hasColumn(db, table, 'units_per_set'));
+  if (addedColumns.length) {
+    tx(db, () => {
+      for (const table of addedColumns) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN units_per_set INTEGER`);
+      }
+    });
   }
   const problems = [];
   for (const row of db.prepare(
@@ -689,9 +1083,12 @@ function assertSetUnitsReady(db) {
   if (problems.length > 0) {
     throw new AppError(
       '資料庫升級中止：以下 set 資料未定義每組內含數量，請先補填 units_per_set（正整數）或刪除該資料後重跑：'
-      + problems.join('、'),
+      + problems.join('、')
+      + (addedColumns.length
+        ? `（已先新增 ${addedColumns.join('、')} 的 units_per_set 空欄位供補填，既有資料未變更，遷移前備份已建立）`
+        : ''),
       'CONFLICT',
-      { set_rows_missing_units: problems },
+      { set_rows_missing_units: problems, added_columns: addedColumns },
     );
   }
 }
@@ -1021,7 +1418,7 @@ function migrateV10(db) {
  * `migration_v11_deletion_list` 供 API GET /api/migrations/v11/deletions 查詢，
  * 並逐張 console.warn。備份檔路徑一併記錄於清單。
  */
-function planMigrationV11(db, { fromVersion, backupFile, mainFile }) {
+function planMigrationV11(db, { fromVersion, backupFile, mainFile, reportDir = null }) {
   const tables = new Set(
     db.prepare("select name from sqlite_master where type = 'table'").all().map((r) => r.name),
   );
@@ -1122,10 +1519,10 @@ function planMigrationV11(db, { fromVersion, backupFile, mainFile }) {
   }
 
   let reportFile = null;
-  if (mainFile) {
+  if (reportDir) {
     const now = new Date();
     const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
-    reportFile = join(backupBaseDir(), 'backups', `migration-v11-deletions-${ts}.json`);
+    reportFile = join(reportDir, `migration-v11-deletions-${ts}.json`);
   }
 
   return {
@@ -1152,6 +1549,16 @@ function planMigrationV11(db, { fromVersion, backupFile, mainFile }) {
 function writeMigrationV11Report(plan) {
   mkdirSync(dirname(plan.report_file), { recursive: true });
   writeFileSync(plan.report_file, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+  // L3：遷移失敗重試的刪除清單有界保留（最新 30 份，檔名時間戳排序）。
+  try {
+    const dir = dirname(plan.report_file);
+    const reports = readdirSync(dir)
+      .filter((n) => n.startsWith('migration-v11-deletions-') && n.endsWith('.json'))
+      .sort().reverse();
+    for (const name of reports.slice(30)) {
+      if (join(dir, name) !== plan.report_file) rmSync(join(dir, name), { force: true });
+    }
+  } catch { /* 清理失敗不影響遷移 */ }
 }
 
 /** BigInt half-up 除法（遷移庫存重播用）。 */
@@ -1626,6 +2033,15 @@ export function tx(db, fn) {
   db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN');
   try {
     const result = fn();
+    // 低3：async fn 回傳 Promise 時不可立即 COMMIT（非同步寫入會落在交易外），
+    // 偵測 thenable 即回滾並大聲失敗，逼呼叫端改同步寫法。
+    if (result && (typeof result === 'object' || typeof result === 'function')
+      && typeof result.then === 'function') {
+      throw new AppError(
+        'tx() 不支援非同步函式（thenable/Promise）：交易內寫入必須同步完成，請改為同步函式。',
+        'BAD_REQUEST',
+      );
+    }
     db.exec(nested ? `RELEASE ${savepoint}` : 'COMMIT');
     return result;
   } catch (err) {

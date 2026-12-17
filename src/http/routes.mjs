@@ -14,15 +14,16 @@ import {
 import { normalizeTaxRate } from '../repo/tax-rate.mjs';
 import { isValidTaxId } from '../repo/tax-id.mjs';
 import { normalizeInvoiceNo } from '../repo/invoice.mjs';
-import { createReadStream, createWriteStream, mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { createReadStream, createWriteStream, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { decimalPlaces } from '../../shared/domain.mjs';
 import { MAX_ATTACHMENT_BYTES } from '../attachment-store.mjs';
 import {
   assertAnomaliesConfirmed, assertSaleConfirmed, closePeriod, defaultCloseThrough,
-  detectAnomalies, getPeriodClose, reopenPeriod,
+  detectAnomalies, getPeriodClose, isPurchaseNonAmountEdit, isSaleNonAmountEdit,
+  reopenPeriod,
 } from '../repo/controls.mjs';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
@@ -86,7 +87,7 @@ function parseCsvText(text) {
     }
   }
 
-  if (quoted) throw new Error('CSV 引號未結束');
+  if (quoted) throw new AppError('CSV 引號未結束，請檢查檔案格式。', 'BAD_REQUEST');
   record.push(field);
   if (record.some((value) => value !== '')) records.push(record);
   if (records.length === 0) return { headers: [], rows: [] };
@@ -285,13 +286,13 @@ function csvRows(db, r, type, parsed) {
     }
   }
   const partiesByName = new Map();
-  for (const party of db.prepare(`select id, name from ${partyTable}`).all()) {
+  for (const party of db.prepare(`select id, name, is_active from ${partyTable}`).all()) {
     if (!partiesByName.has(party.name)) partiesByName.set(party.name, []);
     partiesByName.get(party.name).push(party);
   }
   const productsBySku = new Map();
   const productsByNormKey = new Map();
-  for (const product of db.prepare('select id, name, sku, norm_key, product_type from products order by id').all()) {
+  for (const product of db.prepare('select id, name, sku, norm_key, product_type, is_active from products order by id').all()) {
     if (product.sku) {
       const skuKey = String(product.sku).toUpperCase();
       if (!productsBySku.has(skuKey)) productsBySku.set(skuKey, []);
@@ -319,11 +320,50 @@ function csvRows(db, r, type, parsed) {
     try {
       if (existingSources.has(source)) { rows.forEach((row) => out.push({ row: row._row, status: 'skip', reason: '來源單號已匯入', source_doc_no: source })); continue; }
       if (rows.some((row) => !row.product_name?.trim() || !(Number(row.qty) > 0))) throw new Error('品項名稱與正數數量為必填');
+      // 中-9：同單多列的單頭欄位必須一致，否則整單拒絕（原靜默以首列為準，
+      // 其餘列相異的日期/對象/稅率/關稅運費/發票被忽略無警示）。
+      const headerFields = type === 'purchases'
+        ? ['date', 'supplier_name', 'import_mode', 'tax_rate', 'tax_in_cost',
+          'customs_duty_twd', 'freight_twd', 'paid', 'paid_amount_twd',
+          'supplier_invoice_no', 'supplier_invoice_date', 'note',
+          'source_currency', 'source_amount', 'source_exchange_rate']
+        : ['date', 'customer_name', 'tax_rate', 'paid', 'paid_amount_twd',
+          'invoice_no', 'invoice_date', 'invoice_status', 'note'];
+      for (const field of headerFields) {
+        if (!parsed.headers.includes(field)) continue;
+        const values = new Set(rows.map((row) => String(row[field] ?? '').trim()));
+        if (values.size > 1) {
+          throw new Error(
+            `同一單據 ${source} 的單頭欄位「${field}」各列不一致（${[...values].join(' / ')}），`
+            + '請統一後再匯入',
+          );
+        }
+      }
+      // 中-9：單頭金額欄非數字/負數/非整數不得以 Number()||0 靜默少計。
+      for (const field of ['customs_duty_twd', 'freight_twd', 'paid_amount_twd']) {
+        const raw = rows[0][field];
+        if (raw != null && String(raw).trim() !== ''
+          && (!/^\d+$/.test(String(raw).trim()))) {
+          throw new Error(`單頭欄位「${field}」須為非負整數分（目前「${raw}」）`);
+        }
+      }
+      if (rows[0].tax_rate != null && String(rows[0].tax_rate).trim() !== '') {
+        // 稅率白名單與手動建單一致（海外進貨強制 0 除外，仍須為數字）。
+        const rate = Number(rows[0].tax_rate);
+        if (!Number.isFinite(rate)) throw new Error(`單頭欄位「tax_rate」不是有效數字（目前「${rows[0].tax_rate}」）`);
+        if (!(type === 'purchases' && rows[0].import_mode === 'overseas')) {
+          normalizeTaxRate(rate, { defaultRate: type === 'sales' ? 0.05 : 0 });
+        }
+      }
       const partyName = type === 'purchases' ? rows[0].supplier_name : rows[0].customer_name;
       const partyRows = partiesByName.get(partyName) ?? [];
       const party = partyRows[0];
       if (!party) throw new Error(`找不到${type === 'purchases' ? '供應商' : '客戶'}「${partyName}」`);
       if (partyRows.length !== 1) throw new Error('往來對象名稱不唯一，請先清理重複主檔');
+      // 中-1：停用主檔不可經 CSV 建立新交易（預覽即標 error）。
+      if (Number(party.is_active ?? 1) !== 1) {
+        throw new Error(`${type === 'purchases' ? '供應商' : '客戶'}「${partyName}」已停用，不可匯入新交易`);
+      }
       const invoiceRaw = type === 'purchases' ? rows[0].supplier_invoice_no : rows[0].invoice_no;
       if (invoiceRaw?.trim()) {
         const invoiceNo = normalizeInvoiceNo(invoiceRaw, type === 'purchases' ? '供應商發票號碼' : '發票號碼');
@@ -345,6 +385,9 @@ function csvRows(db, r, type, parsed) {
         const product = productRows[0];
         if (!product) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」（規格/材質需完全相同）`);
         if (productRows.length !== 1) throw new Error(`商品「${row.product_name}」規格/材質有重複主檔`);
+        if (Number(product.is_active ?? 1) !== 1) {
+          throw new Error(`商品「${product.name}」已停用，不可匯入新交易`);
+        }
         if (!/^\d{4}-\d{2}-\d{2}$/.test(row.date ?? '')) throw new Error(`第 ${row._row} 列日期格式錯誤`);
         if (type === 'purchases' && row.import_mode && !['overseas', 'local'].includes(row.import_mode)) throw new Error('進貨模式 import_mode 須為 overseas 或 local');
         const unit = row.price_unit || 'pcs';
@@ -575,6 +618,12 @@ export function parsePagination(q) {
   return { page, page_size: pageSize };
 }
 
+/** 中-10：僅在帶 page/page_size 時啟用分頁，未帶維持既有陣列回應相容。 */
+function optionalPagination(q) {
+  return (q.page != null && q.page !== '') || (q.page_size != null && q.page_size !== '')
+    ? parsePagination(q) : {};
+}
+
 function stableStringify(value) {
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
   if (value && typeof value === 'object') {
@@ -628,6 +677,20 @@ export function idempotentCreate(db, req, endpoint, body, createFn, { status = 2
 
 /** 回傳錯誤 JSON（已知 AppError → 對應 status；未知錯誤一律 500 通用訊息，不洩漏細節）。 */
 export function sendError(res, err) {
+  // 中-6：唯一/外鍵/檢查約束屬客戶端資料衝突，回 409/400 而非 500
+  // （訊息不洩漏表結構細節，完整錯誤寫 console 供追蹤）。
+  if (!(err instanceof AppError) && typeof err?.message === 'string'
+    && /UNIQUE constraint failed|FOREIGN KEY constraint failed/.test(err.message)) {
+    console.error('資料約束衝突：', err);
+    sendJson(res, 409, { error: '資料與既有紀錄衝突（重複或已被引用），請重新整理後確認再送出。' });
+    return;
+  }
+  if (!(err instanceof AppError) && typeof err?.message === 'string'
+    && /CHECK constraint failed|NOT NULL constraint failed|datatype mismatch/.test(err.message)) {
+    console.error('資料格式約束錯誤：', err);
+    sendJson(res, 400, { error: '輸入資料格式不正確，請確認後再送出。' });
+    return;
+  }
   if (err instanceof AppError && STATUS_BY_CODE[err.code] != null) {
     const payload = { error: err.message };
     if (err.details != null) payload.details = err.details;
@@ -946,7 +1009,9 @@ export function createRoutes({ router, repo, db }) {
   // ---------- 庫存調整 ----------
   router.add('GET', '/api/inventory-adjustments', async (req, res) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    sendJson(res, 200, { data: maskForReader(req, r.listInventoryAdjustments(db, q)) });
+    sendJson(res, 200, {
+      data: maskForReader(req, r.listInventoryAdjustments(db, { ...q, ...optionalPagination(q) })),
+    });
   });
 
   router.add('POST', '/api/inventory-adjustments', async (req, res) => {
@@ -1088,6 +1153,7 @@ export function createRoutes({ router, repo, db }) {
       data: maskCustomerPricesForReader(req, r.listCustomerPrices(db, {
         customer_id: q.customer_id ? Number(q.customer_id) : null,
         product_id: q.product_id ? Number(q.product_id) : null,
+        ...optionalPagination(q),
       })),
     });
   });
@@ -1203,14 +1269,17 @@ export function createRoutes({ router, repo, db }) {
   router.add('PUT', '/api/purchases/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
     const currentPurchase = r.getPurchase(db, Number(params.id));
-    body.anomalies = assertAnomaliesConfirmed(db, 'purchase', {
-      date: body.date ?? currentPurchase.header.date,
-      import_mode: body.import_mode ?? currentPurchase.header.import_mode,
-      customs_duty_twd: body.customs_duty_twd ?? currentPurchase.header.customs_duty_twd,
-      paid: body.paid,
-      payment_method: body.payment_method ?? body.method,
-      anomaly_note: body.anomaly_note,
-    });
+    body.anomalies = isPurchaseNonAmountEdit(currentPurchase, body)
+      ? []
+      : assertAnomaliesConfirmed(db, 'purchase', {
+        date: body.date ?? currentPurchase.header.date,
+        import_mode: body.import_mode ?? currentPurchase.header.import_mode,
+        customs_duty_twd: body.customs_duty_twd ?? currentPurchase.header.customs_duty_twd,
+        items: body.items ?? currentPurchase.items,
+        paid: body.paid,
+        payment_method: body.payment_method ?? body.method,
+        anomaly_note: body.anomaly_note,
+      });
     r.updatePurchase(db, Number(params.id), body);
     const header = r.getPurchase(db, Number(params.id)).header;
     sendJson(res, 200, { data: withDraftWarnings({ ok: true }, 'supplier', header.supplier_id, header.date) });
@@ -1356,16 +1425,18 @@ export function createRoutes({ router, repo, db }) {
   router.add('PUT', '/api/sales/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
     const currentSale = r.getSale(db, Number(params.id));
-    const confirmed = assertSaleConfirmed(db, {
-      date: body.date ?? currentSale.header.date,
-      customer_id: body.customer_id ?? currentSale.header.customer_id,
-      items: body.items ?? currentSale.items,
-      tax_rate: body.tax_rate ?? currentSale.header.tax_rate,
-      paid: body.paid,
-      payment_method: body.payment_method ?? body.method,
-      anomaly_note: body.anomaly_note,
-      credit_note: body.credit_note,
-    }, { excludeSaleId: Number(params.id) });
+    const confirmed = isSaleNonAmountEdit(currentSale, body)
+      ? { anomalies: [], credit_warnings: [] }
+      : assertSaleConfirmed(db, {
+        date: body.date ?? currentSale.header.date,
+        customer_id: body.customer_id ?? currentSale.header.customer_id,
+        items: body.items ?? currentSale.items,
+        tax_rate: body.tax_rate ?? currentSale.header.tax_rate,
+        paid: body.paid,
+        payment_method: body.payment_method ?? body.method,
+        anomaly_note: body.anomaly_note,
+        credit_note: body.credit_note,
+      }, { excludeSaleId: Number(params.id) });
     body.anomalies = confirmed.anomalies;
     body.credit_warnings = confirmed.credit_warnings;
     r.updateSale(db, Number(params.id), body);
@@ -1595,7 +1666,7 @@ export function createRoutes({ router, repo, db }) {
   // ---------- 對帳單 ----------
   router.add('GET', '/api/statements', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    const statements = r.listStatements(db, { type: q.type ?? '' });
+    const statements = r.listStatements(db, { type: q.type ?? '', ...optionalPagination(q) });
     sendJson(res, 200, { data: statements });
   });
 
@@ -1767,6 +1838,21 @@ export function createRoutes({ router, repo, db }) {
         throw new AppError('自動備份開關須為 0 或 1。', 'BAD_REQUEST', { auto_backup_enabled: value });
       }
     }
+    // L4：次要（異地）目錄不可與主備份目錄相同（不算異地、prune 互擾）。
+    {
+      const currentCfg = getBackupSettings(db);
+      const merged = Object.fromEntries(entries.map(([k, v]) => [k, String(v)]));
+      const primary = resolveBackupDir(merged.backup_dir ?? currentCfg.backup_dir);
+      const secondaryRaw = merged.backup_secondary_dir ?? currentCfg.backup_secondary_dir;
+      const secondary = secondaryRaw ? resolveBackupDir(secondaryRaw) : '';
+      const norm = (x) => (process.platform === 'win32' ? resolve(x).toLowerCase() : resolve(x));
+      if (secondary && norm(secondary) === norm(primary)) {
+        throw new AppError(
+          '次要（異地）備份目錄不可與主備份目錄相同，請改設不同目錄（外接硬碟或雲端同步資料夾）。',
+          'BAD_REQUEST', { backup_secondary_dir: secondaryRaw },
+        );
+      }
+    }
     const before = Object.fromEntries(db.prepare('select key, value from settings').all().filter((row) => allowed.has(row.key)).map((row) => [row.key, row.value]));
     tx(db, () => {
       for (const [key, value] of entries) {
@@ -1787,7 +1873,11 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('POST', '/api/settings/period-close', async (req, res) => {
     const body = await readJsonBody(req);
-    sendJson(res, 200, { data: closePeriod(db, { through: body.through, note: body.note }) });
+    sendJson(res, 200, {
+      data: closePeriod(db, {
+        through: body.through, note: body.note, confirm_future: body.confirm_future,
+      }),
+    });
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/period-close/reopen', async (req, res) => {
@@ -1796,10 +1886,12 @@ export function createRoutes({ router, repo, db }) {
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/backup', async (req, res) => {
-    const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
+    const cfg = getBackupSettings(db);
+    const dir = resolveBackupDir(cfg.backup_dir);
     // 附件缺檔時為降級備份，結果明示缺檔清單與警示（不靜默缺檔）。
     const report = backupDbWithReport(db, dir);
-    pruneBackups(dir, 7, { excludePaths: [report.path] });
+    // N2：手動保留份數讀 backup_keep 設定，prune 不刪回復點/自動備份。
+    pruneBackups(dir, cfg.backup_keep, { excludePaths: [report.path] });
     sendJson(res, 200, {
       data: {
         path: report.path,
@@ -1857,14 +1949,19 @@ export function createRoutes({ router, repo, db }) {
   router.add('GET', '/api/settings/backup/download', async (req, res) => {
     // E3：下載前先即時產生備份（含目前全部資料），檔名含產生時間，
     // 不再下載可能落後於目前資料的最近一次自動備份。
-    const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
+    const cfg = getBackupSettings(db);
+    const dir = resolveBackupDir(cfg.backup_dir);
     const report = backupDbWithReport(db, dir);
     const filePath = report.path;
-    pruneBackups(dir, 7, { excludePaths: [filePath] });
+    pruneBackups(dir, cfg.backup_keep, { excludePaths: [filePath] });
     const latest = filePath.split(/[\\/]/).pop();
+    // L7：Content-Length 供瀏覽器顯示進度/驗證完整；檔名以 RFC 5987
+    // filename* 傳中文原名，filename 為 ASCII 備援（舊瀏覽器）。
+    const asciiFallback = latest.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '_');
     res.writeHead(200, {
       'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename="${encodeURIComponent(latest)}"`,
+      'Content-Length': statSync(filePath).size,
+      'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(latest)}`,
       // 降級備份（附件缺檔）/超過還原上限以標頭明示，前端下載後警示使用者。
       ...(report.degraded ? { 'X-Backup-Degraded': '1' } : {}),
       ...([report.warning, report.restore_limit_warning].filter(Boolean).length

@@ -13,12 +13,14 @@ import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertNotClosed } from './controls.mjs';
 import { assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
+import { assertMoneyBound, MAX_UNIT_PRICE_CENTS } from './guards.mjs';
+import { pagedQuery } from './pagination.mjs';
 
 function normalizePrice(value) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
     throw new AppError('客戶別售價必須是大於或等於 0 的整數（分）', 'BAD_REQUEST', { price_twd: value });
   }
-  return value;
+  return assertMoneyBound(value, '客戶別售價', { max: MAX_UNIT_PRICE_CENTS, field: 'price_twd' });
 }
 
 function normalizeId(value, field, label) {
@@ -42,14 +44,20 @@ const SELECT = `
     join customers c on c.id = cp.customer_id
     join products p on p.id = cp.product_id`;
 
-export function listCustomerPrices(db, { customer_id = null, product_id = null } = {}) {
+export function listCustomerPrices(db, { customer_id = null, product_id = null, page, page_size } = {}) {
   const where = [];
   const params = [];
   if (customer_id != null && customer_id !== '') { where.push('cp.customer_id = ?'); params.push(Number(customer_id)); }
   if (product_id != null && product_id !== '') { where.push('cp.product_id = ?'); params.push(Number(product_id)); }
-  return db.prepare(
-    `${SELECT}${where.length ? ` where ${where.join(' and ')}` : ''} order by c.name, p.name, cp.effective_from, cp.id`,
-  ).all(...params);
+  const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
+  // 中-10：帶 page/page_size 時分頁；未帶維持陣列相容。
+  return pagedQuery(db, {
+    countSql: `select count(*) as c from customer_prices cp
+      join customers c on c.id = cp.customer_id
+      join products p on p.id = cp.product_id${whereSql}`,
+    sql: `${SELECT}${whereSql} order by c.name, p.name, cp.effective_from, cp.id`,
+    params, page, pageSize: page_size,
+  });
 }
 
 /** 價格歷史（客戶或商品至少給一；新到舊）。歷史不可刪除，無刪除 API。 */

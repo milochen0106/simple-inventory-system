@@ -148,6 +148,10 @@ CREATE TABLE IF NOT EXISTS sales (
   paid         INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
   paid_amount_twd INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount_twd >= 0),  -- 已收金額快取（分，D10）
   paid_at      TEXT,
+  invoice_no   TEXT,  -- 發票號碼（Sprint 6 登錄勾稽；舊庫由遷移補欄位）
+  invoice_date TEXT,
+  invoice_status TEXT  NOT NULL DEFAULT 'not_issued'
+                       CHECK (invoice_status IN ('not_issued', 'issued', 'void')),
   note         TEXT,
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))

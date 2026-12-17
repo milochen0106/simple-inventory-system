@@ -229,11 +229,35 @@ export function clearSeedData(db, { backupDir = 'backups' } = {}) {
       const info = db.prepare(`delete from ${table} where id in (${list.map(() => '?').join(',')})`).run(...list);
       return Number(info.changes);
     };
+    // 低11：多型關聯無 FK，示範單據的 payments/attachments/returns 等
+    // 必須一併清除，否則留孤兒（foreign_key_check 查不到）。
+    const seedReturnIds = db.prepare(
+      `select id from returns
+        where (type = 'sales_return' and original_doc_id in (${ids.sales.length ? ids.sales.map(() => '?').join(',') : 'null'}))
+           or (type = 'purchase_return' and original_doc_id in (${ids.purchases.length ? ids.purchases.map(() => '?').join(',') : 'null'}))`,
+    ).all(...ids.sales, ...ids.purchases).map((r) => Number(r.id));
+    if (seedReturnIds.length) {
+      const marks = seedReturnIds.map(() => '?').join(',');
+      db.prepare(`delete from attachments where doc_type = 'return' and doc_id in (${marks})`)
+        .run(...seedReturnIds);
+      db.prepare(`delete from return_items where return_id in (${marks})`).run(...seedReturnIds);
+      db.prepare(`delete from returns where id in (${marks})`).run(...seedReturnIds);
+    }
     if (ids.sales.length) {
-      db.prepare(`delete from sale_items where sale_id in (${ids.sales.map(() => '?').join(',')})`).run(...ids.sales);
+      const marks = ids.sales.map(() => '?').join(',');
+      db.prepare(`delete from payments where doc_type = 'sale' and doc_id in (${marks})`)
+        .run(...ids.sales);
+      db.prepare(`delete from attachments where doc_type = 'sale' and doc_id in (${marks})`)
+        .run(...ids.sales);
+      db.prepare(`delete from sale_items where sale_id in (${marks})`).run(...ids.sales);
     }
     if (ids.purchases.length) {
-      db.prepare(`delete from purchase_items where purchase_id in (${ids.purchases.map(() => '?').join(',')})`).run(...ids.purchases);
+      const marks = ids.purchases.map(() => '?').join(',');
+      db.prepare(`delete from payments where doc_type = 'purchase' and doc_id in (${marks})`)
+        .run(...ids.purchases);
+      db.prepare(`delete from attachments where doc_type = 'purchase' and doc_id in (${marks})`)
+        .run(...ids.purchases);
+      db.prepare(`delete from purchase_items where purchase_id in (${marks})`).run(...ids.purchases);
     }
     deleted.sales = del('sales', ids.sales);
     deleted.purchases = del('purchases', ids.purchases);

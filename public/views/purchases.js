@@ -7,7 +7,7 @@ import {
 } from '../lib/dom.mjs';
 import { canWrite } from '../lib/role.mjs';
 import {
-  lineAmount, taxOf, apportion, decimalPlaces, parseAmountOrThrow, unitCostMilliFromTotal,
+  lineAmount, taxOf, apportion, parseAmountOrThrow, unitCostMilliFromTotal,
 } from '../../shared/domain.mjs';
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
@@ -144,8 +144,8 @@ export function validatePurchaseForm(form) {
       const qty = Number(item.qty);
       if (!Number.isFinite(qty) || qty <= 0) {
         errors[`${prefix}.qty`] = '數量必須大於 0';
-      } else if (decimalPlaces(qty) > 3) {
-        errors[`${prefix}.qty`] = '數量最多只能有 3 位小數';
+      } else if (!Number.isInteger(qty)) {
+        errors[`${prefix}.qty`] = '數量必須是整數（pcs 以個計，不可填小數）';
       }
       const priceTwd = Number(item.unit_price_twd);
       if (!Number.isFinite(priceTwd) || priceTwd < 0) {
@@ -325,6 +325,7 @@ export async function renderPurchases(element, params) {
 /** 進貨單表單視圖（新增/編輯）。 */
 export async function renderPurchaseForm(element, params) {
   const isNew = !params?.id || params.id === 'new';
+  let loadedUpdatedAt = null; // B-15 樂觀鎖版本
   element.replaceChildren(
     el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…'))
   );
@@ -688,6 +689,7 @@ export async function renderPurchaseForm(element, params) {
           supplier_invoice_no: supplierInvoiceNoInput.value.trim() || null,
           supplier_invoice_date: supplierInvoiceDateInput.value || null,
           note: noteInput.value.trim(),
+          ...(!isNew && loadedUpdatedAt ? { expected_updated_at: loadedUpdatedAt } : {}),
           items: itemsRows.map((it) => ({
             product_id: Number(it.product_id),
             qty: Number(it.qty),
@@ -816,6 +818,7 @@ export async function renderPurchaseForm(element, params) {
     try {
       const purchase = await api.get(`/api/purchases/${params.id}`);
       const h = purchase.header || purchase;
+      loadedUpdatedAt = h.updated_at ?? null;
       supplierSelect.value = h.supplier_id;
       dateInput.value = h.date;
       dueDateInput.value = h.due_date || '';

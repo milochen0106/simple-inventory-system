@@ -466,6 +466,21 @@ export async function renderProductDetail(element, params) {
           ]),
           '尚無銷貨紀錄。'
         ),
+        // 低12：set 組成出貨與直接銷貨分列並標示語意，避免誤讀銷量。
+        sectionWithTable(
+          isSet ? '組成零件出貨（經 set 銷貨）' : '經 set 組成出貨',
+          ['日期', '單號', '客戶', isSet ? '組成零件' : '所屬 set', '組數', '出貨量', '成本 (TWD)'],
+          [...(history.component_sales ?? [])].reverse().map((c) => [
+            c.date,
+            c.doc_no,
+            c.customer_name,
+            isSet ? c.component_name : c.set_product_name,
+            { text: String(c.set_qty), numeric: true },
+            { text: String(c.qty), numeric: true },
+            { text: c.cost_twd == null ? '—' : twdMoney(c.cost_twd), numeric: true },
+          ]),
+          history.semantics_note || '尚無經 set 組成出貨紀錄。',
+        ),
         sectionWithTable('期初與盤點調整',
           ['日期', '單號', '原因', '數量變化', '單位成本', '備註'],
           [...(history.adjustments ?? [])].reverse().map((a) => [
