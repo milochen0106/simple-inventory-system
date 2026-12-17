@@ -90,7 +90,7 @@ function buildNav(user) {
         }, '登出'),
       ),
       el('div', { class: 'nav-footer-row' },
-        el('span', { class: 'nav-footer-ver' }, 'v1.18.3 離線版'),
+        el('span', { class: 'nav-footer-ver' }, 'v1.18.4 離線版'),
         el('button', { class: 'theme-toggle', type: 'button', 'aria-label': '切換深色模式', onclick: () => {
           const dark = document.documentElement.dataset.theme !== 'dark';
           document.documentElement.dataset.theme = dark ? 'dark' : 'light';

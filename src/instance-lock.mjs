@@ -47,6 +47,21 @@ export function acquireInstanceLock(dbFile, {
   });
   const startedAt = now().toISOString();
 
+  // v1.18.4：setPort/heartbeat 改原子替換（同目錄 tmp 檔寫滿後 rename），
+  // 避免並行讀取者讀到半截 JSON 而誤判 CONFLICT（須等 stale 或手刪）。
+  // Windows 上 renameSync 經 MoveFileEx(REPLACE_EXISTING) 可覆寫既有檔。
+  let tmpCounter = 0;
+  const writeAtomic = () => {
+    const tmpPath = `${lockPath}.tmp-${pid}-${tmpCounter++}`;
+    try {
+      writeFileSync(tmpPath, payload());
+      renameSync(tmpPath, lockPath);
+    } catch (err) {
+      try { rmSync(tmpPath, { force: true }); } catch { /* 清理失敗不掩蓋原錯誤 */ }
+      throw err;
+    }
+  };
+
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const fd = openSync(lockPath, 'wx');
@@ -57,14 +72,14 @@ export function acquireInstanceLock(dbFile, {
         takeover,
         setPort(nextPort) {
           port = nextPort;
-          if (!released) { try { writeFileSync(lockPath, payload()); } catch { /* 心跳下次補 */ } }
+          if (!released) { try { writeAtomic(); } catch { /* 心跳下次補 */ } }
         },
         heartbeat() {
           if (released) return;
           try {
             // 只更新自己的 lock（pid 相符才寫，避免覆寫接管者）。
             const current = JSON.parse(readFileSync(lockPath, 'utf8'));
-            if (Number(current.pid) === pid) writeFileSync(lockPath, payload());
+            if (Number(current.pid) === pid) writeAtomic();
           } catch { /* lock 已被接管/刪除：不重建，避免雙寫 */ }
         },
         release() {
@@ -75,6 +90,10 @@ export function acquireInstanceLock(dbFile, {
             if (Number(current.pid) === pid) rmSync(lockPath, { force: true });
           } catch {
             // 內容損壞或已不存在：僅在 mtime 逾 stale 時清掉，避免刪到新實例的 lock。
+            // 保守策略殘留情境：若 lock 恰在 release 前損壞且未逾 stale，
+            // 檔案會殘留；下次啟動視為新鮮損壞拒絕（CONFLICT），須等逾
+            // staleMs 自動接管或手動刪除。此為刻意取捨，寧可擋啟動不誤刪
+            // 可能屬於新實例的 lock。原子寫入後損壞機率已大幅降低。
             try {
               if (Date.now() - statSync(lockPath).mtimeMs > staleMs) {
                 rmSync(lockPath, { force: true });

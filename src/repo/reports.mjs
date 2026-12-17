@@ -178,7 +178,7 @@ export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = t
     lines.push(csvLine([
       row.date, row.doc_no,
       row.type === 'sales_return' ? '銷貨退貨' : '進貨退貨',
-      row.party_name ?? '', row.tax_id ?? '',
+      row.party_name ?? '', maskTaxId ? '' : (row.tax_id ?? ''),
       yuan(row.subtotal_twd), yuan(row.tax_twd), yuan(row.total_twd),
       row.allowance_no ?? '', row.allowance_date ?? '', row.original_doc_no ?? '',
     ]));
