@@ -3,6 +3,8 @@
 import { AppError } from '../errors.mjs';
 import { mulDivHalfUp, mulHalfUp, periodFor, qtyToMilli } from '../../shared/domain.mjs';
 import { todayTaipei } from './controls.mjs';
+import { paymentMethodLabel } from './payment-terms.mjs';
+import { unclearedChecks } from './payments.mjs';
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const INVOICE_STATUS_LABELS = { not_issued: '未開立', issued: '已開立', void: '已作廢' };
@@ -224,10 +226,11 @@ function groupSum(rows, keyOf, labelOf) {
  * F2 收付款彙總：期間內 payments 逐筆＋依對象/方式彙總，合計與 payments 表勾稽。
  * 收款 = sale 付款（客戶），付款 = purchase 付款（供應商）；含退貨沖抵與對帳單結清。
  */
-export function paymentsSummary(db, { from = '', to = '' } = {}) {
+export function paymentsSummary(db, { from = '', to = '', uncleared_checks = false, today = null } = {}) {
   const period = normalizePeriod(from, to);
   const rows = db.prepare(`
-    select p.id, p.doc_type, p.doc_id, p.amount_twd, p.paid_date, p.method, p.note,
+    select p.id, p.doc_type, p.doc_id, p.amount_twd, p.paid_date, p.method,
+           p.check_no, p.check_due_date, p.check_cleared, p.note,
            case when p.doc_type = 'sale' then s.doc_no else pu.doc_no end as doc_no,
            case when p.doc_type = 'sale' then s.customer_id else pu.supplier_id end as party_id,
            case when p.doc_type = 'sale' then c.name else su.name end as party_name
@@ -248,7 +251,10 @@ export function paymentsSummary(db, { from = '', to = '' } = {}) {
     party_name: row.party_name ?? null,
     paid_date: row.paid_date,
     method: row.method ?? null,
-    method_label: row.method && String(row.method).trim() ? String(row.method) : '（未填方式）',
+    method_label: paymentMethodLabel(row.method),
+    check_no: row.check_no ?? null,
+    check_due_date: row.check_due_date ?? null,
+    check_cleared: Number(row.check_cleared ?? 0),
     amount_twd: Number(row.amount_twd),
     note: row.note ?? null,
   }));
@@ -262,12 +268,17 @@ export function paymentsSummary(db, { from = '', to = '' } = {}) {
     count: entries.length,
     total_twd: entries.reduce((sum, r) => sum + r.amount_twd, 0),
   });
-  return {
+  const result = {
     period,
     receipts: summarize(rows.filter((r) => r.kind === 'receipt')),
     payments_out: summarize(rows.filter((r) => r.kind === 'payment')),
     entries: rows,
   };
+  // M2：結帳報表可篩未兌現支票（票到期日 >= 今天且未標記兌現，不限報表期間）。
+  if (uncleared_checks) {
+    result.uncleared_checks = unclearedChecks(db, { today: today ?? todayTaipei() });
+  }
+  return result;
 }
 
 /** F2 CSV：彙總段＋逐筆明細；maskSupplierPayments（reader）時供應商付款金額留空。 */
@@ -292,10 +303,12 @@ export function paymentsSummaryCsv(db, { from = '', to = '', maskSupplierPayment
     csvLine(['方式', '筆數', '金額']),
     ...summary.payments_out.by_method.map((r) => csvLine([r.method_label, r.count, amount('payment', r.amount_twd)])),
     '[逐筆明細]',
-    csvLine(['日期', '收/付', '對象', '單號', '方式', '金額', '備註']),
+    csvLine(['日期', '收/付', '對象', '單號', '方式', '票號', '支票到期日', '已兌現', '金額', '備註']),
     ...summary.entries.map((r) => csvLine([
       r.paid_date, r.kind === 'receipt' ? '收款' : '付款', r.party_name ?? '',
-      r.doc_no ?? '', r.method_label, amount(r.kind, r.amount_twd), r.note ?? '',
+      r.doc_no ?? '', r.method_label, r.check_no ?? '', r.check_due_date ?? '',
+      r.method === 'check' ? (r.check_cleared ? '是' : '否') : '',
+      amount(r.kind, r.amount_twd), r.note ?? '',
     ])),
   ];
   return lines.join('\r\n');

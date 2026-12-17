@@ -31,19 +31,23 @@ async function request(method, path, body, extraHeaders) {
     const data = await requestRaw(method, path, body, extraHeaders);
     return data.data ?? data;
   } catch (err) {
-    // L1：異常單據 409 → 警示 modal＋備註必填，帶 anomaly_note 重送一次。
+    // L1+M3：異常／信用警示 409 → 警示 modal＋備註必填，帶備註重送一次（不硬擋）。
     // 冪等鍵沿用原 header；首次攔截未建單，重送不會撞冪等衝突。
-    const anomalies = err.details?.code === 'ANOMALY_CONFIRM_REQUIRED'
-      ? err.details.anomalies : null;
-    if (!anomalies || !body || typeof body !== 'object' || typeof document === 'undefined') {
+    const confirmCodes = ['ANOMALY_CONFIRM_REQUIRED', 'CREDIT_CONFIRM_REQUIRED'];
+    const warnings = confirmCodes.includes(err.details?.code)
+      ? [...(err.details.anomalies ?? []), ...(err.details.credit_warnings ?? [])]
+      : null;
+    if (!warnings?.length || !body || typeof body !== 'object' || typeof document === 'undefined') {
       throw err;
     }
-    const note = await anomalyDialog(anomalies);
+    const note = await anomalyDialog(warnings);
     if (!note) {
-      err.message = '已取消異常確認，未儲存。';
+      err.message = '已取消確認，未儲存。';
       throw err;
     }
-    const data = await requestRaw(method, path, { ...body, anomaly_note: note }, extraHeaders);
+    const data = await requestRaw(method, path, {
+      ...body, anomaly_note: note, credit_note: note,
+    }, extraHeaders);
     return data.data ?? data;
   }
 }

@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS suppliers (
   address      TEXT,
   tax_id       TEXT,
   payment_type TEXT    NOT NULL DEFAULT 'monthly',
+  payment_term_type TEXT NOT NULL DEFAULT 'monthly'
+                       CHECK (payment_term_type IN ('monthly', 'prepaid', 'custom')),
+  payment_cutoff_day INTEGER NOT NULL DEFAULT 25 CHECK (payment_cutoff_day BETWEEN 1 AND 31),
+  payment_due_rule TEXT NOT NULL DEFAULT 'next_month_end'
+                       CHECK (payment_due_rule IN ('next_month_end', 'next_month_day', 'days_after_cutoff')),
+  payment_due_day INTEGER CHECK (payment_due_day IS NULL OR payment_due_day BETWEEN 1 AND 31),
+  payment_custom_days INTEGER CHECK (payment_custom_days IS NULL OR payment_custom_days >= 0),
   note         TEXT,
   is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -60,6 +67,14 @@ CREATE TABLE IF NOT EXISTS customers (
   tax_id       TEXT,
   payment_type TEXT    NOT NULL DEFAULT 'monthly'
                        CHECK (payment_type IN ('monthly')),
+  payment_term_type TEXT NOT NULL DEFAULT 'monthly'
+                       CHECK (payment_term_type IN ('monthly', 'prepaid', 'custom')),
+  payment_cutoff_day INTEGER NOT NULL DEFAULT 25 CHECK (payment_cutoff_day BETWEEN 1 AND 31),
+  payment_due_rule TEXT NOT NULL DEFAULT 'next_month_end'
+                       CHECK (payment_due_rule IN ('next_month_end', 'next_month_day', 'days_after_cutoff')),
+  payment_due_day INTEGER CHECK (payment_due_day IS NULL OR payment_due_day BETWEEN 1 AND 31),
+  payment_custom_days INTEGER CHECK (payment_custom_days IS NULL OR payment_custom_days >= 0),
+  credit_limit_twd INTEGER CHECK (credit_limit_twd IS NULL OR credit_limit_twd >= 0),  -- 信用額度（分）；NULL/0=不設限（M3）
   note         TEXT,
   is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
   created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -74,6 +89,8 @@ CREATE TABLE IF NOT EXISTS purchases (
   source_doc_no    TEXT,
   supplier_id      INTEGER NOT NULL REFERENCES suppliers (id) ON DELETE RESTRICT,
   date             TEXT    NOT NULL,
+  due_date         TEXT,  -- 到期日快照（M2，依供應商付款條件推算，可逐單修改）
+  due_date_estimated INTEGER NOT NULL DEFAULT 0 CHECK (due_date_estimated IN (0, 1)),  -- 1=遷移推算值
   import_mode      TEXT    NOT NULL DEFAULT 'overseas'
                        CHECK (import_mode IN ('overseas', 'local')),  -- 海外進口 / 本土進貨（D4）
   tax_rate         REAL    NOT NULL DEFAULT 0 CHECK (tax_rate >= 0),
@@ -120,6 +137,8 @@ CREATE TABLE IF NOT EXISTS sales (
   source_doc_no TEXT,
   customer_id  INTEGER NOT NULL REFERENCES customers (id) ON DELETE RESTRICT,
   date         TEXT    NOT NULL,
+  due_date     TEXT,  -- 到期日快照（M2，依客戶付款條件推算，可逐單修改）
+  due_date_estimated INTEGER NOT NULL DEFAULT 0 CHECK (due_date_estimated IN (0, 1)),  -- 1=遷移推算值
   tax_rate     REAL    NOT NULL DEFAULT 0.05 CHECK (tax_rate >= 0),
   subtotal_twd INTEGER NOT NULL DEFAULT 0,  -- 未稅合計（台幣分）
   tax_twd      INTEGER NOT NULL DEFAULT 0,  -- 稅額（台幣分）
@@ -279,7 +298,10 @@ CREATE TABLE IF NOT EXISTS payments (
   doc_id      INTEGER NOT NULL,
   amount_twd  INTEGER NOT NULL CHECK (amount_twd > 0),
   paid_date   TEXT    NOT NULL,
-  method      TEXT,
+  method      TEXT,  -- 結構化方式代碼 transfer/cash/check/other（M2；舊自由文字保留原值）
+  check_no    TEXT,  -- 支票票號（method=check 必填）
+  check_due_date TEXT,  -- 支票到期日
+  check_cleared INTEGER NOT NULL DEFAULT 0 CHECK (check_cleared IN (0, 1)),  -- 支票已兌現標記
   note        TEXT,
   created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   created_by  INTEGER
@@ -374,9 +396,32 @@ CREATE TABLE IF NOT EXISTS customer_prices (
   customer_id INTEGER NOT NULL REFERENCES customers (id) ON DELETE CASCADE,
   product_id  INTEGER NOT NULL REFERENCES products (id) ON DELETE CASCADE,
   price_twd   INTEGER NOT NULL CHECK (price_twd >= 0),  -- 售價（分，pcs 每個／set 每組）
+  effective_from TEXT NOT NULL DEFAULT (date('now', '+8 hours')),  -- 生效日期（F4，Asia/Taipei；可未來預告調價）
+  note        TEXT,
   created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  UNIQUE (customer_id, product_id)
+  UNIQUE (customer_id, product_id, effective_from)
 );
 CREATE INDEX IF NOT EXISTS idx_customer_prices_customer ON customer_prices (customer_id);
 CREATE INDEX IF NOT EXISTS idx_customer_prices_product ON customer_prices (product_id);
+
+-- Sprint 10（SCHEMA v12，F4）：客戶別價格變更歷史（新增／修改／刪除全留痕，不可刪歷史）。
+-- customer_id/product_id 不設外鍵：主檔刪除後歷史仍保留（名稱快照一併保存）。
+CREATE TABLE IF NOT EXISTS customer_price_history (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id   INTEGER NOT NULL,
+  product_id    INTEGER NOT NULL,
+  customer_name TEXT,
+  product_name  TEXT,
+  action        TEXT    NOT NULL CHECK (action IN ('create', 'update', 'delete', 'migration')),
+  old_price_twd INTEGER CHECK (old_price_twd IS NULL OR old_price_twd >= 0),
+  new_price_twd INTEGER CHECK (new_price_twd IS NULL OR new_price_twd >= 0),
+  effective_from TEXT   NOT NULL,
+  note          TEXT,
+  changed_by    INTEGER,  -- users.id；遷移／系統為 NULL
+  changed_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_customer_price_history_customer
+  ON customer_price_history (customer_id, changed_at, id);
+CREATE INDEX IF NOT EXISTS idx_customer_price_history_product
+  ON customer_price_history (product_id, changed_at, id);

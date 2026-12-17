@@ -26,6 +26,7 @@ import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 import { assertInvoiceNoUnique, normalizeSaleInvoice } from './invoice.mjs';
 import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
+import { computeDueDate, requireDateStr, termsFromParty } from './payment-terms.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set']);
 
@@ -145,7 +146,7 @@ function normalizePaid(value) {
  * 明細臨時調整（item.components）或商品主檔組成。單價未給時依
  * 客戶別價格 → 商品預設售價帶入（SET-9），皆無則報錯要求輸入。
  */
-function normalizeItems(db, items, customerId = null) {
+function normalizeItems(db, items, customerId = null, docDate = null) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new AppError('至少需要一個品項', 'BAD_REQUEST', { items });
   }
@@ -169,7 +170,7 @@ function normalizeItems(db, items, customerId = null) {
     let unitPrice = item.unit_price_twd;
     if (unitPrice == null) {
       const resolved = customerId != null
-        ? resolveCustomerPrice(db, customerId, product.id)
+        ? resolveCustomerPrice(db, customerId, product.id, docDate)
         : { price_twd: product.default_sale_price_twd ?? null };
       if (resolved.price_twd == null) {
         throw new AppError(
@@ -300,9 +301,13 @@ export function createSale(db, payload = {}) {
 
   return tx(db, () => {
     const customer = getParty(db, 'customer', data.customer_id);
-    const items = normalizeItems(db, data.items, customer.id);
-    const taxRate = normalizeTaxRate(data.tax_rate);
     const date = normalizeDate(data.date);
+    const items = normalizeItems(db, data.items, customer.id, date);
+    const taxRate = normalizeTaxRate(data.tax_rate);
+    // M2：到期日快照（逐單指定優先，否則依客戶付款條件推算；主檔日後變更不回溯）。
+    const dueDate = data.due_date != null && data.due_date !== ''
+      ? requireDateStr(data.due_date, '到期日')
+      : computeDueDate(termsFromParty(customer), date);
 
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
     assertPeriodUnlocked(db, 'customer', customer.id, date);
@@ -319,14 +324,16 @@ export function createSale(db, payload = {}) {
     // 銷貨一律先記未收款；收款狀態由月結帳單（Task 8）統一更新。
     const result = db.prepare(
       `insert into sales
-         (doc_no, source_doc_no, customer_id, date, tax_rate, subtotal_twd, tax_twd, total_twd,
+         (doc_no, source_doc_no, customer_id, date, due_date, due_date_estimated,
+          tax_rate, subtotal_twd, tax_twd, total_twd,
           cost_twd, paid, paid_at, invoice_no, invoice_date, invoice_status, note, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, null, ?, ?, ?, ?, ?, ?)`,
+       values (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, 0, null, ?, ?, ?, ?, ?, ?)`,
     ).run(
       docNo,
       optionalText(data.source_doc_no),
       customer.id,
       date,
+      dueDate,
       taxRate,
       subtotal,
       tax,
@@ -342,7 +349,12 @@ export function createSale(db, payload = {}) {
     const id = Number(result.lastInsertRowid);
     issueItems(db, id, items);
     if ((data.paid === 1 || data.paid === true) && total > 0) {
-      addPayment(db, 'sale', id, { amount_twd: total, paid_date: date, method: data.payment_method ?? data.method ?? null, note: data.payment_note ?? '建立時已收款' });
+      addPayment(db, 'sale', id, {
+        amount_twd: total, paid_date: date,
+        method: data.payment_method ?? data.method ?? null,
+        check_no: data.check_no, check_due_date: data.check_due_date,
+        note: data.payment_note ?? '建立時已收款',
+      });
     }
     rebuildInventory(db, saleItemStockProductIds(items));
     writeAudit(db, { action: 'create', table: 'sales', recordId: id, after: getSale(db, id), note: anomalyAuditNote(data) });
@@ -438,7 +450,7 @@ export function updateSale(db, id, payload = {}) {
     let paidAt = header.paid_at;
 
     const itemsProvided = data.items !== undefined;
-    const replacement = itemsProvided ? normalizeItems(db, data.items, customer.id) : null;
+    const replacement = itemsProvided ? normalizeItems(db, data.items, customer.id, date) : null;
     if (itemsProvided) assertReturnsWithinItems(db, 'sales_return', id, replacement);
     assertIssuedInvoiceEditable(header, {
       customerId: customer.id, date, taxRate, invoice, replacement, currentItems: current.items,
@@ -468,9 +480,21 @@ export function updateSale(db, id, payload = {}) {
     }
 
     assertTotalCoversPaid(db, 'sale', id, total);
+    // M2：到期日逐單修改（未提供沿用快照；提供空值依目前客戶條件重算）。
+    // 客戶或單據日變更且未指定 due_date 時不自動重算（快照原則），須逐單改。
+    let dueDate = header.due_date ?? null;
+    let dueEstimated = Number(header.due_date_estimated ?? 0);
+    if (data.due_date !== undefined) {
+      dueDate = data.due_date == null || data.due_date === ''
+        ? computeDueDate(termsFromParty(customer), date)
+        : requireDateStr(data.due_date, '到期日');
+      dueEstimated = 0;
+    }
+    const dueChanged = dueDate !== (header.due_date ?? null);
     db.prepare(
 `update sales
-          set customer_id = ?, date = ?, tax_rate = ?, subtotal_twd = ?,
+          set customer_id = ?, date = ?, due_date = ?, due_date_estimated = ?,
+              tax_rate = ?, subtotal_twd = ?,
               tax_twd = ?, total_twd = ?, cost_twd = ?, paid = ?, paid_at = ?,
               invoice_no = ?, invoice_date = ?, invoice_status = ?,
               note = ?, updated_at = ?
@@ -478,6 +502,8 @@ export function updateSale(db, id, payload = {}) {
     ).run(
       customer.id,
       date,
+      dueDate,
+      dueEstimated,
       taxRate,
       subtotal,
       tax,
@@ -497,7 +523,12 @@ export function updateSale(db, id, payload = {}) {
       const balance = total - Number(header.paid_amount_twd ?? 0);
       if (balance > 0) {
         const payDate = data.paid_at ? String(data.paid_at).slice(0, 10) : date;
-        addPayment(db, 'sale', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, method: data.payment_method ?? data.method ?? null, note: data.payment_note ?? '標記已收款' });
+        addPayment(db, 'sale', id, {
+          amount_twd: balance, paid_date: payDate >= date ? payDate : date,
+          method: data.payment_method ?? data.method ?? null,
+          check_no: data.check_no, check_due_date: data.check_due_date,
+          note: data.payment_note ?? '標記已收款',
+        });
       } else syncDocPayment(db, 'sale', id);
     } else syncDocPayment(db, 'sale', id);
     if (itemsProvided || date !== header.date) {
@@ -506,7 +537,14 @@ export function updateSale(db, id, payload = {}) {
         ...saleItemStockProductIds(replacement ?? current.items),
       ]);
     }
-    writeAudit(db, { action: 'update', table: 'sales', recordId: id, before, after: getSale(db, id), note: anomalyAuditNote(data) });
+    const auditNotes = [
+      anomalyAuditNote(data),
+      dueChanged ? `到期日修改：${header.due_date ?? '（無）'} → ${dueDate}` : null,
+    ].filter(Boolean);
+    writeAudit(db, {
+      action: 'update', table: 'sales', recordId: id, before, after: getSale(db, id),
+      note: auditNotes.length ? auditNotes.join('；') : null,
+    });
   });
 }
 

@@ -69,8 +69,9 @@ export async function renderDashboard(element, params) {
   const periodCloseWrap = el('div', {});
 
   const agingWrap = el('section', { class: 'section' });
+  const creditWrap = el('section', { class: 'section' });
   const returnsWrap = el('section', { class: 'section' });
-  element.replaceChildren(toolbar, seedWarningWrap, periodCloseWrap, cardsWrap, returnsWrap, recentWrap, agingWrap, lowStockWrap);
+  element.replaceChildren(toolbar, seedWarningWrap, periodCloseWrap, cardsWrap, returnsWrap, recentWrap, creditWrap, agingWrap, lowStockWrap);
 
   let dashboard = null;
   let recentPurchases = [];
@@ -106,6 +107,7 @@ export async function renderDashboard(element, params) {
       renderPeriodClose();
       renderRecent();
       renderLowStock();
+      renderCredit();
       renderAging();
     } catch (err) {
       element.replaceChildren(
@@ -305,25 +307,67 @@ export async function renderDashboard(element, params) {
     );
   }
 
+  // M3：信用額度總覽（超額／逾期客戶；reader 額度欄位由後端遮蔽）。
+  function renderCredit() {
+    const credit = dashboard?.credit;
+    if (!credit || (!credit.customers?.length && !credit.overdue_total_twd)) {
+      creditWrap.replaceChildren();
+      return;
+    }
+    const fmt = (v) => (v == null ? '—' : twdMoney(v));
+    creditWrap.replaceChildren(
+      el('div', { class: 'section-header' },
+        el('h2', { class: 'section-title' }, '信用額度與逾期未收')),
+      el('p', { style: { fontSize: '14px' } },
+        `逾期未收合計 ${fmt(credit.overdue_total_twd)}；超額客戶 ${credit.over_limit_count} 家`),
+      credit.customers.length
+        ? el('div', { class: 'table-wrap' }, el('table', {},
+          el('thead', {}, el('tr', {},
+            el('th', {}, '客戶'), el('th', { class: 'numeric' }, '未收'),
+            el('th', { class: 'numeric' }, '信用額度'), el('th', { class: 'numeric' }, '使用率'),
+            el('th', { class: 'numeric' }, '超額'), el('th', { class: 'numeric' }, '逾期未收'))),
+          el('tbody', {}, ...credit.customers.map((c) => el('tr', {},
+            el('td', {}, c.customer_name),
+            el('td', { class: 'numeric' }, fmt(c.unpaid_twd)),
+            el('td', { class: 'numeric' }, c.credit_limit_twd == null ? '不設限' : fmt(c.credit_limit_twd)),
+            el('td', { class: 'numeric' }, c.usage_ratio == null ? '—' : `${Math.round(c.usage_ratio * 100)}%`),
+            el('td', { class: 'numeric', style: c.over_twd > 0 ? { color: 'var(--danger)', fontWeight: '600' } : {} },
+              c.over_twd > 0 ? fmt(c.over_twd) : '—'),
+            el('td', { class: 'numeric', style: c.overdue_twd > 0 ? { color: 'var(--danger)', fontWeight: '600' } : {} },
+              c.overdue_twd > 0 ? fmt(c.overdue_twd) : '—'))))))
+        : el('div', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無超額或逾期客戶'),
+    );
+  }
+
+  let agingBasis = 'due';
   async function renderAging() {
     try {
       const [cust, supp] = await Promise.all([
-        api.get('/api/aging?type=customer'),
-        api.get('/api/aging?type=supplier'),
+        api.get(`/api/aging?type=customer&basis=${agingBasis}`),
+        api.get(`/api/aging?type=supplier&basis=${agingBasis}`),
       ]);
       const fmt = (v) => (v == null ? '—' : twdMoney(v));
+      const buckets = agingBasis === 'due'
+        ? [['not_due', '未到期'], ['overdue_1_30', '逾期 1–30 天'],
+          ['overdue_31_60', '逾期 31–60 天'], ['overdue_61_90', '逾期 61–90 天'],
+          ['overdue_90_plus', '逾期 90 天以上']]
+        : [['d0_30', '0–30 天'], ['d31_60', '31–60 天'],
+          ['d61_90', '61–90 天'], ['d91_plus', '91 天以上']];
       const table = (title, data) => el('div', {},
         el('h3', { style: { fontSize: '14px', margin: '12px 0 8px' } }, title),
         data.parties.length
           ? el('div', { class: 'table-wrap' }, el('table', {},
-            el('thead', {}, el('tr', {}, el('th', {}, '往來對象'), el('th', { class: 'numeric' }, '0–30 天'), el('th', { class: 'numeric' }, '31–60 天'), el('th', { class: 'numeric' }, '61–90 天'), el('th', { class: 'numeric' }, '91 天以上'), el('th', { class: 'numeric' }, '總計'))),
+            el('thead', {}, el('tr', {}, el('th', {}, '往來對象'),
+              ...buckets.map(([, label]) => el('th', { class: 'numeric' }, label)),
+              el('th', { class: 'numeric' }, '總計'))),
             el('tbody', {}, ...data.parties.map((r) => el('tr', {},
               el('td', {}, r.party_name),
-              el('td', { class: 'numeric' }, fmt(r.d0_30)),
-              el('td', { class: 'numeric' }, fmt(r.d31_60)),
-              el('td', { class: 'numeric' }, fmt(r.d61_90)),
-              el('td', { class: 'numeric' }, fmt(r.d91_plus)),
-              el('td', { class: 'numeric' }, fmt(r.total)))))))
+              ...buckets.map(([key]) => el('td', { class: 'numeric' }, fmt(r[key]))),
+              el('td', { class: 'numeric' }, fmt(r.total))))),
+            el('tfoot', {}, el('tr', { class: 'total-row' },
+              el('td', {}, '合計'),
+              ...buckets.map(([key]) => el('td', { class: 'numeric' }, fmt(data.totals[key]))),
+              el('td', { class: 'numeric' }, fmt(data.totals.total))))))
           : el('div', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無未付餘額'));
       const pendingLine = (title, data) => {
         const rows = data.pending_returns ?? [];
@@ -331,10 +375,24 @@ export async function renderDashboard(element, params) {
         return el('div', { style: { fontSize: '13px', color: 'var(--danger)', marginTop: '6px' } },
           `${title}待處理退貨：${rows.map((row) => `${row.party_name} ${fmt(row.amount)}`).join('；')}`);
       };
-      // E2：pendingLine 無資料時回 null，replaceChildren 傳入 null 會顯示字面
-      // 「null」文字，須先過濾。
+      const basisSelect = el('select', { 'aria-label': '帳齡基準' },
+        el('option', { value: 'due' }, '依到期日'),
+        el('option', { value: 'doc' }, '依單據日'));
+      basisSelect.value = agingBasis;
+      basisSelect.addEventListener('change', () => {
+        agingBasis = basisSelect.value;
+        renderAging();
+      });
+      const estimated = (cust.estimated_due_count ?? 0) + (supp.estimated_due_count ?? 0);
       agingWrap.replaceChildren(...[
-        el('div', { class: 'section-header' }, el('h2', { class: 'section-title' }, '帳齡（未付餘額）')),
+        el('div', { class: 'section-header' },
+          el('h2', { class: 'section-title' },
+            `帳齡（未付餘額，${agingBasis === 'due' ? '依到期日' : '依單據日'}）`),
+          basisSelect),
+        estimated > 0
+          ? el('div', { style: { fontSize: '12px', color: 'var(--muted)' } },
+            `含 ${estimated} 張遷移推算到期日單據（due_date_estimated），可逐單修改到期日。`)
+          : null,
         table('應收帳款（客戶）', cust),
         pendingLine('應收', cust),
         table('應付帳款（供應商）', supp),

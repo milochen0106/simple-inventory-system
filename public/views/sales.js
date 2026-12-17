@@ -309,6 +309,7 @@ export async function renderSales(element, params) {
       el('tr', {},
         el('th', {}, '單號'),
         el('th', {}, '日期'),
+        el('th', {}, '到期日'),
         el('th', {}, '客戶'),
         el('th', { class: 'numeric' }, '未稅'),
         el('th', { class: 'numeric' }, '稅額'),
@@ -323,6 +324,7 @@ export async function renderSales(element, params) {
     const bodyRows = sales.map((sRow) => el('tr', { class: saleRowClass() },
       el('td', { class: 'mono', style: { fontSize: '13px' } }, sRow.doc_no),
       el('td', {}, sRow.date),
+      el('td', {}, sRow.due_date ? `${sRow.due_date}${sRow.due_date_estimated ? '（推算）' : ''}` : '—'),
       el('td', { style: { fontWeight: '500' } }, sRow.customer_name),
       el('td', { class: 'numeric' }, twdMoney(sRow.subtotal_twd)),
       el('td', { class: 'numeric' }, twdMoney(sRow.tax_twd)),
@@ -411,6 +413,9 @@ export async function renderSaleForm(element, params) {
     ...customers.map((c) => el('option', { value: c.id }, partyOptionLabel(c)))
   );
   const dateInput = el('input', { type: 'date', value: isNew ? today : '', style: { width: '160px' } });
+  const dueDateInput = el('input', { type: 'date', 'aria-label': '到期日', style: { width: '160px' } });
+  const dueHint = el('span', { style: { fontSize: '11px', color: 'var(--muted)', display: 'block' } },
+    isNew ? '留空依客戶付款條件自動推算' : '到期日快照，可逐單修改（留稽核）');
   const taxRateInput = taxRateSelect(isNew ? (settings.default_tax_rate || '0.05') : '0.05');
   const taxModeSelect = el('select', {},
     el('option', { value: 'net' }, '輸入未稅單價'),
@@ -486,6 +491,8 @@ export async function renderSaleForm(element, params) {
       },
     }, '刪除');
 
+    const priceSourceHint = el('div', { style: { fontSize: '11px', color: 'var(--muted)' } },
+      item.unit_price_twd != null ? '來源：原單單價' : '');
     const componentsEditor = createSetComponentsEditor(item.components ?? [], {
       onChange: () => updateAmount(),
     });
@@ -501,7 +508,7 @@ export async function renderSaleForm(element, params) {
       el('div', { class: 'line-item-row' },
         lineItemCell('商品', productContainer, stockHint),
         lineItemCell('數量', qtyInput),
-        lineItemCell('單價 (TWD)', priceInput),
+        lineItemCell('單價 (TWD)', priceInput, priceSourceHint),
         lineItemCell('單位', unitSelect, setHint),
         lineItemCell('小計', amountDisplay),
         el('div', { class: 'line-item-actions' }, removeBtn),
@@ -519,6 +526,7 @@ export async function renderSaleForm(element, params) {
       buildable_qty: item.buildable_qty ?? null,
       componentsEditor,
       priceInput,
+      priceSourceHint,
       qtyInput,
       updateStockHint: null,
       // 既有單載入不自動覆寫單價；使用者在 picker 重新選商品才視為自動帶價。
@@ -566,6 +574,7 @@ export async function renderSaleForm(element, params) {
     priceInput.addEventListener('input', (e) => {
       rowData.unit_price_twd = e.target.value;
       rowData.priceManual = true;
+      priceSourceHint.textContent = '來源：手動';
       updateAmount();
     });
     unitSelect.addEventListener('change', (e) => { rowData.price_unit = e.target.value; updateAmount(); });
@@ -603,7 +612,7 @@ export async function renderSaleForm(element, params) {
     row._priceSeq = seq;
     try {
       const resolved = await api.get(
-        `/api/customer-prices/resolve?customer_id=${encodeURIComponent(customerId)}&product_id=${encodeURIComponent(productId)}`,
+        `/api/customer-prices/resolve?customer_id=${encodeURIComponent(customerId)}&product_id=${encodeURIComponent(productId)}&date=${encodeURIComponent(dateInput.value || today)}`,
       );
       if (!canApplyPriceResponse({
         seq,
@@ -620,12 +629,22 @@ export async function renderSaleForm(element, params) {
       });
       row.unit_price_twd = value;
       if (row.priceInput) row.priceInput.value = value;
+      if (row.priceSourceHint) {
+        row.priceSourceHint.textContent = resolved.source === 'customer'
+          ? `來源：客戶別價（生效 ${resolved.effective_from}，依單據日 ${resolved.as_of}）`
+          : resolved.source === 'default' ? '來源：預設價' : '來源：無設定，請手動輸入';
+      }
       row.updateAmount?.();
     } catch {
       // 帶價失敗不阻擋手動輸入
     }
   }
   customerSelect.addEventListener('change', () => {
+    for (const row of itemsRows) {
+      if (shouldAutoPrice(row)) resolvePriceForRow(row);
+    }
+  });
+  dateInput.addEventListener('change', () => {
     for (const row of itemsRows) {
       if (shouldAutoPrice(row)) resolvePriceForRow(row);
     }
@@ -727,6 +746,7 @@ export async function renderSaleForm(element, params) {
         formData = {
           customer_id: Number(customerSelect.value),
           date: dateInput.value,
+          due_date: dueDateInput.value || (isNew ? undefined : ''),
           tax_rate: Number(taxRateInput.value || 0),
           invoice_no: invoiceNoInput.value.trim() || null,
           invoice_date: invoiceDateInput.value || null,
@@ -787,6 +807,7 @@ export async function renderSaleForm(element, params) {
       el('div', { class: 'form-row' },
         formGroup('客戶', customerSelect, { minWidth: '200px' }),
         formGroup('日期', dateInput),
+        formGroup('到期日', el('div', {}, dueDateInput, dueHint)),
         formGroup('稅率', taxRateInput),
         formGroup('單價輸入模式', taxModeSelect),
       ),
@@ -835,6 +856,8 @@ export async function renderSaleForm(element, params) {
       const h = sale.header || sale;
       customerSelect.value = h.customer_id;
       dateInput.value = h.date;
+      dueDateInput.value = h.due_date || '';
+      if (h.due_date_estimated) dueHint.textContent = '此到期日為遷移推算值，可逐單修改（留稽核）';
       taxRateInput.value = Number(h.tax_rate) === 0 ? '0' : '0.05';
       invoiceNoInput.value = h.invoice_no || '';
       invoiceDateInput.value = h.invoice_date || '';

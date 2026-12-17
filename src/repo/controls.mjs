@@ -11,31 +11,17 @@
 //    收付款），關帳狀態存 settings.period_closed_through，免 schema 遷移。
 import { AppError } from '../errors.mjs';
 import { tx, writeAudit } from '../db.mjs';
-import { lineAmount, mulDivHalfUp, periodFor, qtyToMilli } from '../../shared/domain.mjs';
+import {
+  lineAmount, mulDivHalfUp, periodFor, qtyToMilli, taxOf,
+} from '../../shared/domain.mjs';
+import { todayTaipei, validDateStr } from './payment-terms.mjs';
+
+export { todayTaipei };
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 export const PERIOD_CLOSE_KEY = 'period_closed_through';
 
-/** 台灣日期（Asia/Taipei）YYYY-MM-DD，不受伺服器時區影響。 */
-export function todayTaipei(now = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(now);
-  const get = (type) => parts.find((part) => part.type === type)?.value ?? '';
-  return `${get('year')}-${get('month')}-${get('day')}`;
-}
-
-/** 驗證真實存在的 YYYY-MM-DD；不合法回 null（交由各 repo 原有驗證報錯）。 */
-function validDate(value) {
-  if (typeof value !== 'string' || !DATE_PATTERN.test(value)) return null;
-  const probe = new Date(Date.UTC(
-    Number(value.slice(0, 4)), Number(value.slice(5, 7)) - 1, Number(value.slice(8, 10)),
-  ));
-  if (probe.getUTCFullYear() !== Number(value.slice(0, 4))
-    || probe.getUTCMonth() !== Number(value.slice(5, 7)) - 1
-    || probe.getUTCDate() !== Number(value.slice(8, 10))) return null;
-  return value;
-}
+const validDate = validDateStr;
 
 function requireDate(value, label) {
   const date = validDate(value);
@@ -186,12 +172,15 @@ function setCostTwd(db, item, product) {
 }
 
 /** 銷貨明細有效單價：明細指定 → 客戶別價格 → 預設售價（與 sales.normalizeItems 同序）。 */
-function effectiveSalePrice(db, item, product, customerId) {
+function effectiveSalePrice(db, item, product, customerId, docDate = null) {
   if (item.unit_price_twd != null) return item.unit_price_twd;
   if (customerId != null) {
-    const row = db.prepare(
-      'select price_twd from customer_prices where customer_id = ? and product_id = ?',
-    ).get(Number(customerId), product.id);
+    // F4：依單據日期取生效中最新客戶別價（未給日期以今天為準）。
+    const asOf = validDate(docDate) ?? todayTaipei();
+    const row = db.prepare(`
+      select price_twd from customer_prices
+       where customer_id = ? and product_id = ? and effective_from <= ?
+       order by effective_from desc, id desc limit 1`).get(Number(customerId), product.id, asOf);
     if (row) return Number(row.price_twd);
   }
   return product.default_sale_price_twd ?? null;
@@ -206,7 +195,7 @@ function saleAnomalies(db, payload) {
     const item = raw ?? {};
     const product = productRow(db, item.product_id);
     if (!product) { subtotalKnown = false; return; }
-    const price = effectiveSalePrice(db, item, product, payload.customer_id);
+    const price = effectiveSalePrice(db, item, product, payload.customer_id, payload.date);
     if (typeof price !== 'number' || !Number.isFinite(price)) { subtotalKnown = false; return; }
     const qty = typeof item.qty === 'number' && Number.isFinite(item.qty) ? item.qty : null;
     if (qty != null && qty > 0) {
@@ -245,6 +234,111 @@ function saleAnomalies(db, payload) {
     });
   }
   return out;
+}
+
+/** 本單含稅金額推估（信用檢查用）；明細價格無法確定時回 null（交由 repo 驗證）。 */
+export function estimateSaleTotal(db, payload) {
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  if (items.length === 0) return null;
+  let subtotal = 0;
+  for (const raw of items) {
+    const item = raw ?? {};
+    const product = productRow(db, item.product_id);
+    if (!product) return null;
+    const price = effectiveSalePrice(db, item, product, payload.customer_id, payload.date);
+    if (typeof price !== 'number' || !Number.isFinite(price)) return null;
+    const qty = typeof item.qty === 'number' && Number.isFinite(item.qty) ? item.qty : null;
+    if (qty == null || qty <= 0) return null;
+    try {
+      subtotal += lineAmount(qty, price, item.price_unit ?? (product.product_type === 'set' ? 'set' : 'pcs'));
+    } catch { return null; }
+  }
+  const taxRate = typeof payload.tax_rate === 'number' ? payload.tax_rate : 0.05;
+  return subtotal + taxOf(subtotal, taxRate);
+}
+
+/**
+ * M3 信用額度／逾期警示偵測（不丟錯）。
+ * 觸發：未收餘額（不含本單）＋本單含稅 > 額度（額度 0/NULL 不設限），
+ * 或已有逾期未收（due_date < 今天且餘額 > 0，不含本單）。
+ * 本單建立時即全額收款（paid）者，本單不計入額度占用。
+ */
+export function detectCreditWarnings(db, payload = {}, { today = todayTaipei(), excludeSaleId = null } = {}) {
+  const customerId = Number(payload?.customer_id);
+  if (!Number.isInteger(customerId) || customerId <= 0) return [];
+  const customer = db.prepare(
+    'select id, name, credit_limit_twd from customers where id = ?',
+  ).get(customerId);
+  if (!customer) return [];
+  const rows = db.prepare(`
+    select id, due_date, (total_twd - paid_amount_twd) as balance
+      from sales where customer_id = ? and total_twd - paid_amount_twd > 0`).all(customerId)
+    .filter((row) => excludeSaleId == null || Number(row.id) !== Number(excludeSaleId));
+  const unpaid = rows.reduce((sum, row) => sum + Number(row.balance), 0);
+  const overdueRows = rows.filter((row) => row.due_date && row.due_date < today);
+  const overdue = overdueRows.reduce((sum, row) => sum + Number(row.balance), 0);
+  const out = [];
+  const limit = customer.credit_limit_twd == null ? 0 : Number(customer.credit_limit_twd);
+  const thisTotal = estimateSaleTotal(db, payload);
+  const paidImmediately = payload.paid === 1 || payload.paid === true;
+  if (limit > 0 && thisTotal != null && !paidImmediately && unpaid + thisTotal > limit) {
+    out.push({
+      code: 'CREDIT_LIMIT_EXCEEDED',
+      label: '超過信用額度',
+      message: `客戶「${customer.name}」信用額度 ${limit} 分，目前未收 ${unpaid} 分，`
+        + `本單含稅 ${thisTotal} 分，合計 ${unpaid + thisTotal} 分，超出 ${unpaid + thisTotal - limit} 分`,
+      customer_id: customer.id,
+      credit_limit_twd: limit,
+      unpaid_twd: unpaid,
+      this_total_twd: thisTotal,
+      projected_twd: unpaid + thisTotal,
+      excess_twd: unpaid + thisTotal - limit,
+      overdue_twd: overdue,
+    });
+  }
+  if (overdue > 0) {
+    out.push({
+      code: 'OVERDUE_UNPAID',
+      label: '已有逾期未收',
+      message: `客戶「${customer.name}」已有逾期未收 ${overdue} 分（${overdueRows.length} 張單據到期未收清）`,
+      customer_id: customer.id,
+      credit_limit_twd: limit > 0 ? limit : null,
+      unpaid_twd: unpaid,
+      this_total_twd: thisTotal,
+      overdue_twd: overdue,
+      overdue_count: overdueRows.length,
+    });
+  }
+  return out;
+}
+
+function confirmationNote(payload) {
+  const anomaly = typeof payload?.anomaly_note === 'string' ? payload.anomaly_note.trim() : '';
+  const credit = typeof payload?.credit_note === 'string' ? payload.credit_note.trim() : '';
+  return anomaly || credit;
+}
+
+/**
+ * 銷貨建立／編輯合併確認：異常（L1）＋信用/逾期（M3）一次攔截，
+ * 備註必填、填寫後放行（不硬擋）；回傳 { anomalies, credit_warnings } 供稽核。
+ */
+export function assertSaleConfirmed(db, payload = {}, opts = {}) {
+  const anomalies = detectAnomalies(db, 'sale', payload, opts);
+  const creditWarnings = detectCreditWarnings(db, payload, opts);
+  if (anomalies.length === 0 && creditWarnings.length === 0) {
+    return { anomalies, credit_warnings: creditWarnings };
+  }
+  if (!confirmationNote(payload)) {
+    const labels = [...anomalies, ...creditWarnings].map((a) => a.label).join('、');
+    const code = anomalies.length === 0
+      ? 'CREDIT_CONFIRM_REQUIRED' : 'ANOMALY_CONFIRM_REQUIRED';
+    throw new AppError(
+      `偵測到需確認事項（${labels}），請確認並填寫備註後再送出。`,
+      code,
+      { code, anomalies, credit_warnings: creditWarnings },
+    );
+  }
+  return { anomalies, credit_warnings: creditWarnings };
 }
 
 function missingMethodAnomaly(payload, label) {
@@ -305,7 +399,7 @@ export function detectAnomalies(db, kind, payload = {}, { today = todayTaipei() 
 export function assertAnomaliesConfirmed(db, kind, payload = {}, opts = {}) {
   const anomalies = detectAnomalies(db, kind, payload, opts);
   if (anomalies.length === 0) return anomalies;
-  const note = typeof payload?.anomaly_note === 'string' ? payload.anomaly_note.trim() : '';
+  const note = confirmationNote(payload);
   if (!note) {
     throw new AppError(
       `偵測到異常單據（${anomalies.map((a) => a.label).join('、')}），請確認並填寫備註後再送出。`,
@@ -319,8 +413,15 @@ export function assertAnomaliesConfirmed(db, kind, payload = {}, opts = {}) {
 /** 稽核 note：異常項＋確認備註；無異常回 null（不污染一般稽核）。 */
 export function anomalyAuditNote(payload = {}) {
   const anomalies = Array.isArray(payload?.anomalies) ? payload.anomalies : [];
-  const note = typeof payload?.anomaly_note === 'string' ? payload.anomaly_note.trim() : '';
-  if (anomalies.length === 0 || !note) return null;
-  const list = anomalies.map((a) => `${a.code}（${a.message}）`).join('；');
-  return `異常確認：${list}；備註：${note}`;
+  const creditWarnings = Array.isArray(payload?.credit_warnings) ? payload.credit_warnings : [];
+  const note = confirmationNote(payload);
+  if ((anomalies.length === 0 && creditWarnings.length === 0) || !note) return null;
+  const parts = [];
+  if (anomalies.length) {
+    parts.push(`異常確認：${anomalies.map((a) => `${a.code}（${a.message}）`).join('；')}`);
+  }
+  if (creditWarnings.length) {
+    parts.push(`信用警示確認：${creditWarnings.map((a) => `${a.code}（${a.message}）`).join('；')}`);
+  }
+  return `${parts.join('；')}；備註：${note}`;
 }

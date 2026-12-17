@@ -9,9 +9,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { AppError } from './errors.mjs';
 import { getAuthUserId } from './auth-context.mjs';
 import { divHalfUp, mulHalfUp, normalizeProductKey, qtyToMilli } from '../shared/domain.mjs';
+import { computeDueDate, termsFromParty, todayTaipei } from './repo/payment-terms.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -136,7 +137,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
   const rebuildingSetUnit = current === 2;
   const rebuildingV7 = current >= 2 && current < 7;
   const rebuildingV11 = current >= 2 && current < 11;
-  if (rebuildingSetUnit || rebuildingV7 || rebuildingV11) db.exec('PRAGMA foreign_keys = OFF');
+  const rebuildingV12 = current >= 2 && current < 12;
+  if (rebuildingSetUnit || rebuildingV7 || rebuildingV11 || rebuildingV12) db.exec('PRAGMA foreign_keys = OFF');
   try {
     // SQLite 的 DDL 也在交易內，整份 schema 要嘛全上、要嘛全不上，
     // 避免中途失敗留下半套資料表。
@@ -171,7 +173,9 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
 
       if (rebuildingV11) migrateV11(db, v11Plan);
 
-      if (rebuildingV7 || rebuildingV11) {
+      if (current < 12) migrateV12(db, { fresh: current === 0 });
+
+      if (rebuildingV7 || rebuildingV11 || rebuildingV12) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
         if (violations.length > 0) {
           throw new AppError('資料庫升級後外鍵檢查失敗，遷移已取消。', 'CONFLICT', {
@@ -185,7 +189,7 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       }
     });
   } finally {
-    if (rebuildingSetUnit || rebuildingV7 || rebuildingV11) db.exec('PRAGMA foreign_keys = ON');
+    if (rebuildingSetUnit || rebuildingV7 || rebuildingV11 || rebuildingV12) db.exec('PRAGMA foreign_keys = ON');
   }
   if (v11Plan) {
     v11Plan.status = 'completed';
@@ -1089,6 +1093,159 @@ function migrateV11(db, plan) {
     table: 'settings',
     after: plan,
     note: `schema v${plan.schema_from}→v11：刪除 100pcs 進貨 ${purchaseIds.length} 張、銷貨 ${saleIds.length} 張、退貨 ${returnIds.length} 張，舊 set 明細轉 pcs，商品轉 part`,
+  });
+}
+
+/**
+ * v11 → v12（Sprint 10：F4 價格歷史＋M2 到期日/付款條件＋M3 信用額度）。
+ * 交易內執行、失敗整體回滾；檔案型 DB 遷移前已由 backupBeforeMigration 備份。
+ * 內容：
+ *  - customers/suppliers 付款條件欄位（預設月結、25 日結帳、次月月底到期；
+ *    供應商 payment_type=prepaid 者 term_type=prepaid、其他自訂字串→custom 30 天）；
+ *    customers.credit_limit_twd（NULL=不設限，既有客戶不受影響）。
+ *  - sales/purchases due_date 快照欄位；既有單據依目前主檔條件推算回填，
+ *    due_date_estimated=1 標示推算值，金額與餘額不變。
+ *  - payments 支票欄位（check_no/check_due_date/check_cleared）；舊 method
+ *    中文自由文字（匯款/現金/支票/其他）正規化為代碼，其他文字保留原值。
+ *  - customer_prices 加 effective_from（遷移日，Asia/Taipei）與 note，
+ *    唯一鍵改 (customer_id, product_id, effective_from) 以支援未來生效價；
+ *    價格歷史表補「遷移前既有價格」起點紀錄（action=migration），金額不變。
+ * 全部欄位存在檢查，冪等可重跑（新建 DB schema.sql 已含新欄位時僅補索引）。
+ */
+function migrateV12(db, { fresh = false } = {}) {
+  const add = (table, column, ddl) => {
+    if (!hasColumn(db, table, column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  const migrationDate = todayTaipei();
+
+  for (const table of ['customers', 'suppliers']) {
+    add(table, 'payment_type', "payment_type TEXT NOT NULL DEFAULT 'monthly'");
+    add(table, 'payment_term_type',
+      "payment_term_type TEXT NOT NULL DEFAULT 'monthly' CHECK (payment_term_type IN ('monthly', 'prepaid', 'custom'))");
+    add(table, 'payment_cutoff_day',
+      'payment_cutoff_day INTEGER NOT NULL DEFAULT 25 CHECK (payment_cutoff_day BETWEEN 1 AND 31)');
+    add(table, 'payment_due_rule',
+      "payment_due_rule TEXT NOT NULL DEFAULT 'next_month_end' CHECK (payment_due_rule IN ('next_month_end', 'next_month_day', 'days_after_cutoff'))");
+    add(table, 'payment_due_day',
+      'payment_due_day INTEGER CHECK (payment_due_day IS NULL OR payment_due_day BETWEEN 1 AND 31)');
+    add(table, 'payment_custom_days',
+      'payment_custom_days INTEGER CHECK (payment_custom_days IS NULL OR payment_custom_days >= 0)');
+  }
+  add('customers', 'credit_limit_twd',
+    'credit_limit_twd INTEGER CHECK (credit_limit_twd IS NULL OR credit_limit_twd >= 0)');
+  // 供應商既有 payment_type 推定條件類型（客戶 payment_type 固定 monthly，不推定）。
+  db.exec(`
+    update suppliers set payment_term_type = 'prepaid'
+     where payment_type = 'prepaid' and payment_term_type = 'monthly';
+    update suppliers set payment_term_type = 'custom', payment_custom_days = coalesce(payment_custom_days, 30)
+     where payment_type not in ('monthly', 'prepaid') and payment_term_type = 'monthly';
+  `);
+
+  for (const table of ['sales', 'purchases']) {
+    add(table, 'due_date', 'due_date TEXT');
+    add(table, 'due_date_estimated',
+      'due_date_estimated INTEGER NOT NULL DEFAULT 0 CHECK (due_date_estimated IN (0, 1))');
+  }
+  // 既有單據 due_date 回填（推算標示）：逐單依目前主檔條件推算。
+  let backfilled = 0;
+  for (const [table, partyTable, partyColumn] of [
+    ['sales', 'customers', 'customer_id'],
+    ['purchases', 'suppliers', 'supplier_id'],
+  ]) {
+    const parties = new Map(
+      db.prepare(`select * from ${partyTable}`).all().map((row) => [row.id, row]),
+    );
+    const rows = db.prepare(
+      `select id, ${partyColumn} as party_id, date from ${table} where due_date is null order by id`,
+    ).all();
+    const update = db.prepare(
+      `update ${table} set due_date = ?, due_date_estimated = 1 where id = ?`,
+    );
+    for (const row of rows) {
+      const party = parties.get(row.party_id);
+      update.run(computeDueDate(termsFromParty(party), row.date), row.id);
+      backfilled += 1;
+    }
+  }
+
+  add('payments', 'check_no', 'check_no TEXT');
+  add('payments', 'check_due_date', 'check_due_date TEXT');
+  add('payments', 'check_cleared',
+    'check_cleared INTEGER NOT NULL DEFAULT 0 CHECK (check_cleared IN (0, 1))');
+  db.exec(`
+    update payments set method = case method
+      when '匯款' then 'transfer' when '現金' then 'cash'
+      when '支票' then 'check' when '其他' then 'other' else method end
+     where method in ('匯款', '現金', '支票', '其他');
+  `);
+
+  // customer_prices：effective_from/note＋唯一鍵重建（舊唯一鍵無法 ALTER）。
+  const cpSql = db.prepare(
+    "select sql from sqlite_master where type = 'table' and name = 'customer_prices'",
+  ).get()?.sql ?? '';
+  let priceStarts = 0;
+  if (!cpSql.includes('effective_from')) {
+    const existing = db.prepare(`
+      select cp.id, cp.customer_id, cp.product_id, cp.price_twd,
+             cp.created_at, cp.updated_at, c.name as customer_name, p.name as product_name
+        from customer_prices cp
+        left join customers c on c.id = cp.customer_id
+        left join products p on p.id = cp.product_id
+       order by cp.id`).all();
+    db.exec(`
+      CREATE TABLE customer_prices_new (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id INTEGER NOT NULL REFERENCES customers (id) ON DELETE CASCADE,
+        product_id  INTEGER NOT NULL REFERENCES products (id) ON DELETE CASCADE,
+        price_twd   INTEGER NOT NULL CHECK (price_twd >= 0),
+        effective_from TEXT NOT NULL DEFAULT (date('now', '+8 hours')),
+        note        TEXT,
+        created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE (customer_id, product_id, effective_from)
+      )`);
+    const insert = db.prepare(`
+      insert into customer_prices_new
+        (id, customer_id, product_id, price_twd, effective_from, note, created_at, updated_at)
+      values (?, ?, ?, ?, ?, null, ?, ?)`);
+    for (const row of existing) {
+      insert.run(row.id, row.customer_id, row.product_id, row.price_twd,
+        migrationDate, row.created_at, row.updated_at);
+    }
+    db.exec(`
+      DROP TABLE customer_prices;
+      ALTER TABLE customer_prices_new RENAME TO customer_prices;
+    `);
+    // 歷史起點紀錄（不可刪歷史；遷移者 NULL）。
+    const insertHistory = db.prepare(`
+      insert into customer_price_history
+        (customer_id, product_id, customer_name, product_name, action,
+         old_price_twd, new_price_twd, effective_from, note, changed_by, changed_at)
+      values (?, ?, ?, ?, 'migration', null, ?, ?, '遷移前既有價格', null, ?)`);
+    for (const row of existing) {
+      insertHistory.run(row.customer_id, row.product_id, row.customer_name ?? null,
+        row.product_name ?? null, row.price_twd, migrationDate, nowIso());
+      priceStarts += 1;
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_customer_prices_customer ON customer_prices (customer_id);
+    CREATE INDEX IF NOT EXISTS idx_customer_prices_product ON customer_prices (product_id);
+    CREATE INDEX IF NOT EXISTS idx_customer_prices_effective
+      ON customer_prices (customer_id, product_id, effective_from);
+    CREATE INDEX IF NOT EXISTS idx_sales_due_date ON sales (due_date);
+    CREATE INDEX IF NOT EXISTS idx_purchases_due_date ON purchases (due_date);
+    CREATE INDEX IF NOT EXISTS idx_payments_check
+      ON payments (method, check_cleared, check_due_date);
+  `);
+  if (!fresh) writeAudit(db, {
+    action: 'migrate',
+    table: 'settings',
+    after: {
+      schema_to: 12, migration_date: migrationDate,
+      due_date_backfilled: backfilled, price_history_starts: priceStarts,
+    },
+    note: `schema v11→v12（Sprint 10）：付款條件/信用額度欄位、due_date 回填 ${backfilled} 張（推算標示）、客戶別價生效日 ${migrationDate} 與歷史起點 ${priceStarts} 筆`,
   });
 }
 

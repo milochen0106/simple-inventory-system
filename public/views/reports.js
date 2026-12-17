@@ -49,7 +49,7 @@ export async function render(element) {
       el('div', { class: 'empty-state-desc' }, '載入中…')));
     try {
       const [payments, valuation, flow] = await Promise.all([
-        api.get(`/api/reports/payments-summary?${query()}`),
+        api.get(`/api/reports/payments-summary?${query()}&uncleared_checks=true`),
         api.get('/api/reports/inventory-valuation'),
         api.get(`/api/reports/inventory-flow?${query()}`),
       ]);
@@ -103,15 +103,32 @@ export async function render(element) {
       groupTable('收款（依方式）', data.receipts.by_method, 'method_label'),
       groupTable('付款（依供應商）', data.payments_out.by_party, 'party_name'),
       groupTable('付款（依方式）', data.payments_out.by_method, 'method_label'),
+      ...(data.uncleared_checks ? [
+        el('h3', { style: { fontSize: '14px', margin: '12px 0 6px' } },
+          `未兌現支票（票到期日 ≥ ${data.uncleared_checks.today}，共 ${data.uncleared_checks.count} 張；`
+          + `應收票據 ${fmt(data.uncleared_checks.receipts_twd)}、應付票據 ${fmt(data.uncleared_checks.payments_twd)}）`),
+        data.uncleared_checks.entries.length
+          ? table(['收/付', '對象', '單號', '票號', '支票到期日', '金額'],
+            data.uncleared_checks.entries.map((r) => el('tr', {},
+              el('td', {}, r.kind === 'receipt' ? '收款' : '付款'),
+              el('td', {}, r.party_name ?? '—'),
+              el('td', { class: 'mono' }, r.doc_no ?? '—'),
+              el('td', { class: 'mono' }, r.check_no ?? '—'),
+              el('td', {}, r.check_due_date ?? '—'),
+              el('td', { class: 'numeric' }, fmt(r.amount_twd)))))
+          : el('p', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無未兌現支票'),
+      ] : []),
       el('h3', { style: { fontSize: '14px', margin: '12px 0 6px' } }, '逐筆明細'),
       data.entries.length
-        ? table(['日期', '收/付', '對象', '單號', '方式', '金額', '備註'],
+        ? table(['日期', '收/付', '對象', '單號', '方式', '票號／到期日', '金額', '備註'],
           data.entries.map((r) => el('tr', {},
             el('td', {}, r.paid_date),
             el('td', {}, r.kind === 'receipt' ? '收款' : '付款'),
             el('td', {}, r.party_name ?? '—'),
             el('td', { class: 'mono' }, r.doc_no ?? '—'),
             el('td', {}, r.method_label),
+            el('td', {}, r.method === 'check'
+              ? `${r.check_no ?? '—'}／${r.check_due_date ?? '—'}${r.check_cleared ? '（已兌現）' : ''}` : '—'),
             el('td', { class: 'numeric' }, fmt(r.amount_twd)),
             el('td', {}, r.note ?? '—'))))
         : el('p', { style: { color: 'var(--muted)', fontSize: '13px' } }, '期間內無收付款'),
