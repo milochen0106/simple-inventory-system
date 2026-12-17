@@ -11,6 +11,7 @@
 // 全台幣計價（Sprint 3）：金額整數分；原幣別僅備註欄記錄，不參與計算。
 // 海外模式（import_mode='overseas'）後端強制 tax_rate=0、tax_in_cost=0（D4）。
 import { AppError } from '../errors.mjs';
+import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
   apportion, decimalPlaces, divHalfUp, lineAmount, taxOf,
@@ -653,7 +654,8 @@ export function updatePurchase(db, id, payload = {}) {
  * @param {number} id
  */
 export function deletePurchase(db, id) {
-  return tx(db, () => {
+  let removedAttachmentFiles = [];
+  const result = tx(db, () => {
     const before = getPurchase(db, id);
     assertNotClosed(db, before.header.date, '進貨單');
 
@@ -679,9 +681,12 @@ export function deletePurchase(db, id) {
       after: null,
     });
 
+    removedAttachmentFiles = deleteAttachmentRowsForDoc(db, 'purchase', id);
     db.prepare('delete from purchases where id = ?').run(id);
     rebuildInventory(db, productIds);
   });
+  removeAttachmentFiles(removedAttachmentFiles);
+  return result;
 }
 
 const PURCHASE_SORT = Object.freeze({

@@ -6,6 +6,7 @@ import { lineAmount, taxOf, parseAmountOrThrow } from '../../shared/domain.mjs';
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
 import { taxRateSelect } from './_payments.js';
+import { attachmentSection } from '../lib/attachments.mjs';
 
 export const RETURN_TYPE_LABELS = { sales_return: '銷貨退貨', purchase_return: '進貨退貨' };
 export const SETTLEMENT_LABELS = { offset: '沖抵餘額', refund: '退款', pending: '待處理' };
@@ -560,7 +561,7 @@ export async function renderReturnDetail(element, params) {
     },
   }, '刪除退貨單');
 
-  element.replaceChildren(
+  element.replaceChildren(...[
     el('div', { class: 'section-header', style: { marginBottom: '20px' } },
       el('h2', { class: 'section-title', style: { margin: 0 } }, `退貨單 ${h.doc_no}`),
       el('button', { type: 'button', class: 'btn btn-ghost', onclick: () => { location.hash = '#/returns'; } }, '← 返回列表')),
@@ -600,7 +601,8 @@ export async function renderReturnDetail(element, params) {
       el('div', { style: { marginTop: '12px' } }, formGroup('備註', noteInput, { width: '100%' })),
       errorBox,
       el('div', { style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '16px' } },
-        ...(isAdmin() ? [deleteBtn] : []), ...(canWrite() ? [saveBtn] : []))));
+        ...(isAdmin() ? [deleteBtn] : []), ...(canWrite() ? [saveBtn] : []))),
+    attachmentSection({ docType: 'return', docId: params.id })].filter(Boolean));
 }
 
 export async function render(element, params) {

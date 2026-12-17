@@ -2,6 +2,7 @@
 // 結算 offset 時在原單建立「退貨沖抵」付款紀錄，超出餘額轉待處理。
 // 折讓證明單由會計開立，ERP 只回填 allowance_no / allowance_date 勾稽。
 import { AppError } from '../errors.mjs';
+import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { decimalPlaces, divHalfUp, lineAmount, mulDivHalfUp, mulHalfUp, qtyToMilli, taxOf } from '../../shared/domain.mjs';
 import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
@@ -567,7 +568,8 @@ export function updateReturn(db, id, payload = {}) {
 }
 
 export function deleteReturn(db, id) {
-  return tx(db, () => {
+  let removedAttachmentFiles = [];
+  const result = tx(db, () => {
     const before = getReturn(db, id);
     const { header } = before;
     assertNotClosed(db, header.date, '退貨單');
@@ -587,9 +589,12 @@ export function deleteReturn(db, id) {
     }
     writeAudit(db, { action: 'delete', table: 'returns', recordId: id, before, after: null });
     const productIds = returnItemStockProductIds(before.items);
+    removedAttachmentFiles = deleteAttachmentRowsForDoc(db, 'return', id);
     db.prepare('delete from returns where id = ?').run(id);
     rebuildInventory(db, productIds);
   });
+  removeAttachmentFiles(removedAttachmentFiles);
+  return result;
 }
 
 /** 原單刪除／改往來對象前的守衛：已有連結退貨單時擋下。 */

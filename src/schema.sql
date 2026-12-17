@@ -425,3 +425,22 @@ CREATE INDEX IF NOT EXISTS idx_customer_price_history_customer
   ON customer_price_history (customer_id, changed_at, id);
 CREATE INDEX IF NOT EXISTS idx_customer_price_history_product
   ON customer_price_history (product_id, changed_at, id);
+
+-- Sprint 11（SCHEMA v13，F5）：單據附件中繼資料。實體檔存 data/attachments/
+-- （stored_name 為系統產生檔名，與原檔名脫鉤）；備份改 DB+附件打包 zip。
+-- doc_type/doc_id 多型指向 purchases/sales/returns，不設外鍵，應用層驗證單據存在，
+-- 單據刪除時同交易刪除附件紀錄並清除實體檔。reader 完全不可見（API 層遮蔽）。
+CREATE TABLE IF NOT EXISTS attachments (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_type      TEXT    NOT NULL CHECK (doc_type IN ('purchase', 'sale', 'return')),
+  doc_id        INTEGER NOT NULL,
+  original_name TEXT    NOT NULL,  -- 使用者原檔名（消毒後，僅顯示/下載用）
+  stored_name   TEXT    NOT NULL UNIQUE,  -- 系統產生實體檔名
+  mime          TEXT    NOT NULL CHECK (mime IN ('application/pdf', 'image/jpeg', 'image/png')),
+  size_bytes    INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 10485760),
+  sha256        TEXT    NOT NULL,
+  uploaded_by   INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  uploaded_by_name TEXT,  -- 上傳者帳號快照（使用者刪除後仍可追溯）
+  created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_doc ON attachments (doc_type, doc_id, id);

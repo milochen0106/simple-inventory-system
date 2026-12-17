@@ -10,9 +10,10 @@ import { AppError } from './errors.mjs';
 import { getAuthUserId } from './auth-context.mjs';
 import { divHalfUp, mulHalfUp, normalizeProductKey, qtyToMilli } from '../shared/domain.mjs';
 import { computeDueDate, termsFromParty, todayTaipei } from './repo/payment-terms.mjs';
+import { createBackupBundle } from './backup-bundle.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -175,6 +176,8 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
 
       if (current < 12) migrateV12(db, { fresh: current === 0 });
 
+      if (current < 13) migrateV13(db, { fresh: current === 0 });
+
       if (rebuildingV7 || rebuildingV11 || rebuildingV12) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
         if (violations.length > 0) {
@@ -253,14 +256,44 @@ function migrateV4(db) {
 /** 遷移前以 VACUUM INTO 備份檔案型資料庫；失敗時直接丟錯，遷移不執行。 */
 function backupBeforeMigration(db) {
   // 與手動／自動備份同一基準（見 backupBaseDir；測試時隔離到暫存目錄）。
+  // Sprint 11 起遷移前備份同為 DB+附件 zip 包（v13 前無附件表時附件清單為空），
+  // 確保日後成本毫分（v14）等遷移的回復點包含附件。
   const dir = join(backupBaseDir(), 'backups');
-  mkdirSync(dir, { recursive: true });
-  const now = new Date();
-  const ts = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}-${String(now.getMilliseconds()).padStart(3, '0')}`;
-  const file = join(dir, `進銷存-${ts}.db`);
-  db.prepare('VACUUM INTO ?').run(file);
+  const current = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+  const file = createBackupBundle(db, dir, { schemaVersion: current });
   console.warn(`[遷移] 結構升級前已自動備份至 ${file}`);
   return file;
+}
+
+/**
+ * v12 → v13（Sprint 11：F5 單據附件）。交易內執行、失敗整體回滾；
+ * 檔案型 DB 遷移前已由 backupBeforeMigration 備份（zip 包）。
+ * 內容僅新增 attachments 表與索引（schema.sql 已含，IF NOT EXISTS 冪等），
+ * 不改任何既有資料；成本毫分遷移順延 v14（Sprint 12）。
+ */
+function migrateV13(db, { fresh = false } = {}) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS attachments (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      doc_type      TEXT    NOT NULL CHECK (doc_type IN ('purchase', 'sale', 'return')),
+      doc_id        INTEGER NOT NULL,
+      original_name TEXT    NOT NULL,
+      stored_name   TEXT    NOT NULL UNIQUE,
+      mime          TEXT    NOT NULL CHECK (mime IN ('application/pdf', 'image/jpeg', 'image/png')),
+      size_bytes    INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 10485760),
+      sha256        TEXT    NOT NULL,
+      uploaded_by   INTEGER REFERENCES users (id) ON DELETE SET NULL,
+      uploaded_by_name TEXT,
+      created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_attachments_doc ON attachments (doc_type, doc_id, id);
+  `);
+  if (!fresh) writeAudit(db, {
+    action: 'migrate',
+    table: 'settings',
+    after: { schema_to: 13 },
+    note: 'schema v12→v13（Sprint 11）：新增單據附件表（實體檔存 data/attachments，備份改 DB+附件 zip 包）',
+  });
 }
 
 /**

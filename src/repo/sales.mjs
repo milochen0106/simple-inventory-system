@@ -18,6 +18,7 @@ import { decimalPlaces, lineAmount, qtyToMilli, taxOf } from '../../shared/domai
 import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
 import { resolveCustomerPrice } from './customer-prices.mjs';
 import { getParty } from './parties.mjs';
+import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
 import { pagedQuery } from './pagination.mjs';
@@ -555,7 +556,8 @@ export function updateSale(db, id, payload = {}) {
  * @param {number} id
  */
 export function deleteSale(db, id) {
-  return tx(db, () => {
+  let removedAttachmentFiles = [];
+  const result = tx(db, () => {
     const before = getSale(db, id);
     assertNotClosed(db, before.header.date, '銷貨單');
 
@@ -583,9 +585,13 @@ export function deleteSale(db, id) {
       after: null,
     });
 
+    removedAttachmentFiles = deleteAttachmentRowsForDoc(db, 'sale', id);
     db.prepare('delete from sales where id = ?').run(id);
     rebuildInventory(db, productIds);
   });
+  // F5：交易提交後才刪附件實體檔（紀錄已同交易刪除並留稽核）。
+  removeAttachmentFiles(removedAttachmentFiles);
+  return result;
 }
 
 const SALE_SORT = Object.freeze({

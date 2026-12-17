@@ -12,6 +12,8 @@ import {
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
 import { paymentBadge, paymentSection, taxRateSelect } from './_payments.js';
+import { attachmentSection } from '../lib/attachments.mjs';
+import { openDocPrint } from '../lib/doc-print.mjs';
 
 /** 建立進貨列表 API 查詢字串（純函式）。 */
 export function buildPurchaseListQuery({
@@ -702,6 +704,11 @@ export async function renderPurchaseForm(element, params) {
     el('div', { class: 'section-header', style: { marginBottom: '20px' } },
       el('h2', { class: 'section-title', style: { margin: 0 } }, isNew ? '新增進貨單' : '編輯進貨單'),
       el('span', { class: 'badge badge-purchase' }, '進貨'),
+      // F5：進貨單列印含進價，reader 不顯示（後端亦 403）。
+      ...(!isNew && canWrite() ? [el('button', {
+        type: 'button', class: 'btn btn-ghost', style: { marginLeft: 'auto' },
+        onclick: () => openDocPrint('purchase', params.id),
+      }, '列印進貨單')] : []),
     ),
 
     el('div', { class: 'form-section' },
@@ -771,7 +778,10 @@ export async function renderPurchaseForm(element, params) {
     ),
   );
 
-  element.replaceChildren(formEl, ...(!isNew ? [paymentSection({ docType: 'purchase', docId: params.id, kind: 'purchase' })] : []));
+  element.replaceChildren(formEl, ...(!isNew ? [
+    paymentSection({ docType: 'purchase', docId: params.id, kind: 'purchase' }),
+    attachmentSection({ docType: 'purchase', docId: params.id }),
+  ].filter(Boolean) : []));
 
   if (itemsRows.length === 0) addItemRow();
   applyImportMode();
