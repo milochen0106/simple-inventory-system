@@ -6,6 +6,7 @@ import { AppError } from '../errors.mjs';
 import { detectSeedData } from '../seed.mjs';
 import { periodFor, roundHalfUp } from '../../shared/domain.mjs';
 import { partyEntries } from './ledger-entries.mjs';
+import { getPeriodClose } from './controls.mjs';
 
 function optionalText(value) {
   if (value == null || value === '') return null;
@@ -95,6 +96,8 @@ export function dashboard(db, today) {
     },
     // D2：總覽頁警示用。無示範資料時 present 為 false。
     demo_seed_warning: detectSeedData(db),
+    // F1：總覽顯示目前關帳狀態。
+    period_close: getPeriodClose(db),
   };
 }
 

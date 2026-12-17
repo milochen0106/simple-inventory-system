@@ -66,10 +66,11 @@ export async function renderDashboard(element, params) {
   const recentWrap = el('section', { class: 'section' });
   const lowStockWrap = el('section', { class: 'section' });
   const seedWarningWrap = el('div', {});
+  const periodCloseWrap = el('div', {});
 
   const agingWrap = el('section', { class: 'section' });
   const returnsWrap = el('section', { class: 'section' });
-  element.replaceChildren(toolbar, seedWarningWrap, cardsWrap, returnsWrap, recentWrap, agingWrap, lowStockWrap);
+  element.replaceChildren(toolbar, seedWarningWrap, periodCloseWrap, cardsWrap, returnsWrap, recentWrap, agingWrap, lowStockWrap);
 
   let dashboard = null;
   let recentPurchases = [];
@@ -102,6 +103,7 @@ export async function renderDashboard(element, params) {
       renderCards();
       renderReturns();
       renderSeedWarning();
+      renderPeriodClose();
       renderRecent();
       renderLowStock();
       renderAging();
@@ -114,6 +116,20 @@ export async function renderDashboard(element, params) {
         )
       );
     }
+  }
+
+  // F1：總覽顯示目前關帳狀態。
+  function renderPeriodClose() {
+    const through = dashboard?.period_close?.closed_through;
+    if (!through) {
+      periodCloseWrap.replaceChildren();
+      return;
+    }
+    periodCloseWrap.replaceChildren(
+      el('div', { style: { marginBottom: '16px', padding: '12px 16px', border: '1px solid var(--warning)', background: 'var(--warning-soft)', borderRadius: '8px', fontSize: '13px' } },
+        el('strong', {}, `期間已關帳至 ${through}`),
+        '（含當日以前進貨/銷貨/退貨/調整/收付款不可建、改、刪；解鎖請至設定頁，由管理者填寫原因）'),
+    );
   }
 
   // D2：資料庫仍含示範資料時，每次載入總覽頁都要顯示警示（含已鎖定對帳單）。

@@ -341,7 +341,7 @@ test('HTTP API server', async (t) => {
       const pid = prod.data.id;
       const mkPurchase = async (date, unit) => authFetch(`${baseUrl}/api/purchases`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ supplier_id: supId, date, import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0, note: '', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_twd: unit }] }),
+        body: JSON.stringify({ supplier_id: supId, date, import_mode: 'overseas', tax_rate: 0, tax_in_cost: 0, customs_duty_twd: 0, freight_twd: 0, note: '', anomaly_note: '測試補登舊單（Sprint 9 異常確認）', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_twd: unit }] }),
       });
       await mkPurchase('2026-11-01', 100);
       await mkPurchase('2026-11-02', 300);
@@ -360,7 +360,7 @@ test('HTTP API server', async (t) => {
       const cid = cust.data.id;
       const mkSale = async (date, unit) => authFetch(`${baseUrl}/api/sales`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customer_id: cid, date, tax_rate: 0, note: '', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_twd: unit }] }),
+        body: JSON.stringify({ customer_id: cid, date, tax_rate: 0, note: '', anomaly_note: '測試補登舊單（Sprint 9 異常確認）', items: [{ product_id: pid, qty: 1, price_unit: 'pcs', unit_price_twd: unit }] }),
       });
       await mkSale('2026-11-01', 100);
       await mkSale('2026-11-02', 300);

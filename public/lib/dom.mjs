@@ -427,3 +427,82 @@ export function fmtTaipeiTime(iso) {
   const get = (type) => parts.find((part) => part.type === type)?.value ?? '';
   return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`;
 }
+
+/**
+ * L1 異常單據警示：列明異常項，備註必填才可確認。
+ * 回傳備註字串；取消回 null。
+ */
+export function anomalyDialog(anomalies = []) {
+  return new Promise((resolve) => {
+    const previousFocus = document.activeElement;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
+      overlay.remove();
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        try { previousFocus.focus(); } catch { /* ignore */ }
+      }
+      resolve(result);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(null);
+      }
+    };
+    const noteInput = el('textarea', {
+      rows: '3',
+      placeholder: '請填寫確認原因（必填，將寫入稽核紀錄）',
+      'aria-label': '異常確認備註',
+      style: { width: '100%' },
+    });
+    const errorText = el('div', { class: 'field-error', style: { display: 'none' } }, '備註必填，請填寫後再確認。');
+    const cancelBtn = el('button', {
+      type: 'button', class: 'btn btn-ghost', onclick: () => finish(null),
+    }, '取消，不儲存');
+    const confirmBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      onclick: () => {
+        const note = noteInput.value.trim();
+        if (!note) {
+          errorText.style.display = 'block';
+          noteInput.focus();
+          return;
+        }
+        finish(note);
+      },
+    }, '確認並儲存');
+    const titleId = `dlg-title-${Math.random().toString(36).slice(2)}`;
+    const overlay = el('div', {
+      class: 'modal-overlay',
+      role: 'presentation',
+      onclick: (e) => { if (e.target === overlay) finish(null); },
+    },
+      el('div', {
+        class: 'modal modal-dialog',
+        role: 'alertdialog',
+        'aria-modal': 'true',
+        'aria-labelledby': titleId,
+      },
+        el('div', { class: 'modal-header' },
+          el('h3', { id: titleId, class: 'modal-title' }, '異常單據警示'),
+        ),
+        el('div', { class: 'modal-body' },
+          el('p', { class: 'modal-message' }, '偵測到以下異常，確認無誤並填寫備註後才會儲存：'),
+          el('ul', { style: { margin: '8px 0 12px', paddingLeft: '20px', lineHeight: '1.7' } },
+            ...anomalies.map((a) => el('li', {}, `${a.label}：${a.message}`))),
+          noteInput,
+          errorText,
+        ),
+        el('div', { class: 'modal-footer' }, cancelBtn, confirmBtn),
+      ),
+    );
+    document.addEventListener('keydown', onKeyDown, true);
+    document.body.appendChild(overlay);
+    noteInput.focus();
+  });
+}

@@ -5,6 +5,7 @@ import { decimalPlaces } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { rebuildInventory } from './inventory.mjs';
 import { assertAdjustmentPeriodUnlocked } from './statements.mjs';
+import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 
 const REASONS = new Set(['opening', 'count', 'correction', 'damage', 'loss', 'other']);
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -139,6 +140,7 @@ export function createInventoryAdjustment(db, payload = {}) {
       }
       // D5：交易內、寫入前檢查調整日期期間（不論是否改變平均成本，負調整亦同）。
       assertAdjustmentPeriodUnlocked(db, data.date);
+      assertNotClosed(db, data.date, '庫存調整單');
       const docNo = nextDocNo(db, 'adjustment', data.date);
     const at = nowIso();
     const result = db.prepare(`
@@ -148,7 +150,7 @@ export function createInventoryAdjustment(db, payload = {}) {
     `).run(docNo, data.product_id, data.date, data.qty_delta, data.unit_cost_twd, data.reason, data.note, at, at);
       const id = Number(result.lastInsertRowid);
       rebuildInventory(db, [data.product_id]);
-      writeAudit(db, { action: 'create', table: 'inventory_adjustments', recordId: id, after: getInventoryAdjustment(db, id) });
+      writeAudit(db, { action: 'create', table: 'inventory_adjustments', recordId: id, after: getInventoryAdjustment(db, id), note: anomalyAuditNote(payload ?? {}) });
       return { id, doc_no: docNo };
     });
   } catch (err) {
@@ -176,6 +178,8 @@ export function updateInventoryAdjustment(db, id, payload = {}) {
       // D5：雙向檢查原日期與新日期的期間。
       assertAdjustmentPeriodUnlocked(db, before.date);
       assertAdjustmentPeriodUnlocked(db, next.date);
+      assertNotClosed(db, before.date, '庫存調整單');
+      assertNotClosed(db, next.date, '庫存調整單');
       const nextProduct = getProduct(db, next.product_id);
       if (nextProduct.product_type === 'set') {
         throw new AppError(`set 套件「${nextProduct.name}」不建庫存，不可庫存調整；請調整其組成零件`, 'BAD_REQUEST', { product_id: next.product_id });
@@ -186,7 +190,7 @@ export function updateInventoryAdjustment(db, id, payload = {}) {
        where id = ?
     `).run(next.product_id, next.date, next.qty_delta, next.unit_cost_twd, next.reason, next.note, nowIso(), id);
       rebuildInventory(db, [before.product_id, next.product_id]);
-      writeAudit(db, { action: 'update', table: 'inventory_adjustments', recordId: id, before, after: getInventoryAdjustment(db, id) });
+      writeAudit(db, { action: 'update', table: 'inventory_adjustments', recordId: id, before, after: getInventoryAdjustment(db, id), note: anomalyAuditNote(payload ?? {}) });
       return getInventoryAdjustment(db, id);
     });
   } catch (err) {
@@ -204,6 +208,7 @@ export function deleteInventoryAdjustment(db, id) {
       before = getInventoryAdjustment(db, id);
       // D5：刪除前檢查調整日期期間。
       assertAdjustmentPeriodUnlocked(db, before.date);
+      assertNotClosed(db, before.date, '庫存調整單');
       db.prepare('delete from inventory_adjustments where id = ?').run(id);
       rebuildInventory(db, [before.product_id]);
       writeAudit(db, { action: 'delete', table: 'inventory_adjustments', recordId: id, before, after: null });

@@ -24,6 +24,7 @@ import { addPayment, assertNoPayments, assertTotalCoversPaid, hasPayments, syncD
 import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 import { assertInvoiceNoUnique, normalizePurchaseInvoice } from './invoice.mjs';
 import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
+import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 
 const PRICE_UNITS = new Set(['pcs']);
 
@@ -311,6 +312,8 @@ export function createPurchase(db, payload = {}) {
 
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
     assertPeriodUnlocked(db, 'supplier', supplier.id, date);
+    // F1：期間關帳（與對帳單鎖定並存，取較嚴者）。
+    assertNotClosed(db, date, '進貨單');
 
     const totals = computeTotals(items, {
       tax_rate: taxRate,
@@ -365,11 +368,12 @@ export function createPurchase(db, payload = {}) {
     if ((supplier.payment_type === 'prepaid' || data.paid === 1 || data.paid === true) && totals.total_twd > 0) {
       addPayment(db, 'purchase', id, {
         amount_twd: totals.total_twd, paid_date: date,
+        method: data.payment_method ?? data.method ?? null,
         note: data.payment_note ?? (supplier.payment_type === 'prepaid' ? '預付供應商自動付款' : '建立時已付款'),
       });
     }
     rebuildInventory(db, items.map((item) => item.product_id));
-    writeAudit(db, { action: 'create', table: 'purchases', recordId: id, after: getPurchase(db, id) });
+    writeAudit(db, { action: 'create', table: 'purchases', recordId: id, after: getPurchase(db, id), note: anomalyAuditNote(data) });
 
     return { id, doc_no: docNo };
   });
@@ -489,6 +493,9 @@ export function updatePurchase(db, id, payload = {}) {
     ) {
       assertPeriodUnlocked(db, 'supplier', merged.supplier_id, date);
     }
+    // F1：原日期與新日期都在關帳日之後才可編輯。
+    assertNotClosed(db, header.date, '進貨單');
+    assertNotClosed(db, date, '進貨單');
 
     const nextCostShape = purchaseCostShape({
       import_mode: importMode,
@@ -595,10 +602,10 @@ export function updatePurchase(db, id, payload = {}) {
       const balance = totals.total_twd - Number(header.paid_amount_twd ?? 0);
       if (balance > 0) {
         const payDate = data.paid_at ? String(data.paid_at).slice(0, 10) : date;
-        addPayment(db, 'purchase', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, note: data.payment_note ?? '標記已付款' });
+        addPayment(db, 'purchase', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, method: data.payment_method ?? data.method ?? null, note: data.payment_note ?? '標記已付款' });
       } else syncDocPayment(db, 'purchase', id);
     } else syncDocPayment(db, 'purchase', id);
-    writeAudit(db, { action: 'update', table: 'purchases', recordId: id, before, after: getPurchase(db, id) });
+    writeAudit(db, { action: 'update', table: 'purchases', recordId: id, before, after: getPurchase(db, id), note: anomalyAuditNote(data) });
   });
 }
 
@@ -614,6 +621,7 @@ export function updatePurchase(db, id, payload = {}) {
 export function deletePurchase(db, id) {
   return tx(db, () => {
     const before = getPurchase(db, id);
+    assertNotClosed(db, before.header.date, '進貨單');
 
     if (before.header.supplier_invoice_no) {
       throw new AppError(

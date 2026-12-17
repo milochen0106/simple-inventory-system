@@ -12,6 +12,7 @@ import { pagedQuery } from './pagination.mjs';
 import { addPayment, deletePayment } from './payments.mjs';
 import { normalizeTaxRate } from './tax-rate.mjs';
 import { normalizeInvoiceDate } from './invoice.mjs';
+import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 
 const TYPES = {
   sales_return: { partyKind: 'customer', docTable: 'sales', itemTable: 'sale_items', partyColumn: 'customer_id', paymentType: 'sale', label: '銷貨退貨' },
@@ -328,6 +329,7 @@ export function createReturn(db, payload = {}) {
     const date = normalizeDate(data.date);
     const party = getParty(db, cfg.partyKind, data.party_id);
     assertPeriodUnlocked(db, cfg.partyKind, party.id, date);
+    assertNotClosed(db, date, '退貨單');
     const original = originalDoc(db, cfg, data.original_doc_id, party.id, date);
 
     const settlement = data.settlement ?? (original ? 'offset' : 'pending');
@@ -415,7 +417,7 @@ export function createReturn(db, payload = {}) {
       }
     }
 
-    writeAudit(db, { action: 'create', table: 'returns', recordId: id, after: getReturn(db, id) });
+    writeAudit(db, { action: 'create', table: 'returns', recordId: id, after: getReturn(db, id), note: anomalyAuditNote(data) });
     const created = getReturn(db, id);
     // E5：退貨單價與原單價不同時回警示（不阻擋，詳情亦標示價差）。
     const priceWarnings = items
@@ -535,6 +537,7 @@ export function updateReturn(db, id, payload = {}) {
   const data = payload ?? {};
   return tx(db, () => {
     const before = getReturn(db, id);
+    assertNotClosed(db, before.header.date, '退貨單');
     const sets = [];
     const params = [];
     if (Object.hasOwn(data, 'allowance_no')) {
@@ -567,6 +570,7 @@ export function deleteReturn(db, id) {
   return tx(db, () => {
     const before = getReturn(db, id);
     const { header } = before;
+    assertNotClosed(db, header.date, '退貨單');
     if (header.allowance_no) {
       throw new AppError(
         `退貨單 ${header.doc_no} 已回填折讓單號 ${header.allowance_no}，不可直接刪除；請先清空折讓單號並於備註註明原因。`,

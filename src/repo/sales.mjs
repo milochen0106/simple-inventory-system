@@ -25,6 +25,7 @@ import { addPayment, assertNoPayments, assertTotalCoversPaid, hasPayments, syncD
 import { normalizeTaxRate as normalizeTaxRateWhitelist } from './tax-rate.mjs';
 import { assertInvoiceNoUnique, normalizeSaleInvoice } from './invoice.mjs';
 import { assertNoLinkedReturns, assertReturnsWithinItems } from './returns.mjs';
+import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set']);
 
@@ -305,6 +306,7 @@ export function createSale(db, payload = {}) {
 
     // Task 8：期間鎖定（同類型＋同對象，issued/paid 皆鎖定）。
     assertPeriodUnlocked(db, 'customer', customer.id, date);
+    assertNotClosed(db, date, '銷貨單');
 
     const invoice = normalizeSaleInvoice(data);
     assertInvoiceNoUnique(db, 'sales', 'invoice_no', invoice.invoice_no);
@@ -340,10 +342,10 @@ export function createSale(db, payload = {}) {
     const id = Number(result.lastInsertRowid);
     issueItems(db, id, items);
     if ((data.paid === 1 || data.paid === true) && total > 0) {
-      addPayment(db, 'sale', id, { amount_twd: total, paid_date: date, note: data.payment_note ?? '建立時已收款' });
+      addPayment(db, 'sale', id, { amount_twd: total, paid_date: date, method: data.payment_method ?? data.method ?? null, note: data.payment_note ?? '建立時已收款' });
     }
     rebuildInventory(db, saleItemStockProductIds(items));
-    writeAudit(db, { action: 'create', table: 'sales', recordId: id, after: getSale(db, id) });
+    writeAudit(db, { action: 'create', table: 'sales', recordId: id, after: getSale(db, id), note: anomalyAuditNote(data) });
 
     return { id, doc_no: docNo };
   });
@@ -412,6 +414,8 @@ export function updateSale(db, id, payload = {}) {
     if (customer.id !== header.customer_id || date !== header.date) {
       assertPeriodUnlocked(db, 'customer', customer.id, date);
     }
+    assertNotClosed(db, header.date, '銷貨單');
+    assertNotClosed(db, date, '銷貨單');
 
     const paid = normalizePaid(pickValue(data, 'paid', header.paid));
     const note = optionalText(pickValue(data, 'note', header.note));
@@ -493,7 +497,7 @@ export function updateSale(db, id, payload = {}) {
       const balance = total - Number(header.paid_amount_twd ?? 0);
       if (balance > 0) {
         const payDate = data.paid_at ? String(data.paid_at).slice(0, 10) : date;
-        addPayment(db, 'sale', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, note: data.payment_note ?? '標記已收款' });
+        addPayment(db, 'sale', id, { amount_twd: balance, paid_date: payDate >= date ? payDate : date, method: data.payment_method ?? data.method ?? null, note: data.payment_note ?? '標記已收款' });
       } else syncDocPayment(db, 'sale', id);
     } else syncDocPayment(db, 'sale', id);
     if (itemsProvided || date !== header.date) {
@@ -502,7 +506,7 @@ export function updateSale(db, id, payload = {}) {
         ...saleItemStockProductIds(replacement ?? current.items),
       ]);
     }
-    writeAudit(db, { action: 'update', table: 'sales', recordId: id, before, after: getSale(db, id) });
+    writeAudit(db, { action: 'update', table: 'sales', recordId: id, before, after: getSale(db, id), note: anomalyAuditNote(data) });
   });
 }
 
@@ -515,6 +519,7 @@ export function updateSale(db, id, payload = {}) {
 export function deleteSale(db, id) {
   return tx(db, () => {
     const before = getSale(db, id);
+    assertNotClosed(db, before.header.date, '銷貨單');
 
     // L7：有發票號碼（含已作廢）的銷貨單不可刪除，保留號碼連續性稽核軌跡。
     if (before.header.invoice_no) {
