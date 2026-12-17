@@ -18,6 +18,7 @@ import { createSale, getSale, listSales, updateSale } from '../src/repo/sales.mj
 import { addPayment, aging, listPayments } from '../src/repo/payments.mjs';
 import { createReturn, deleteReturn, getReturn, listReturns, updateReturn } from '../src/repo/returns.mjs';
 import { invoiceSummaryCsv } from '../src/repo/reports.mjs';
+import { downgradeUnitCostColumns } from './auth-helper.mjs';
 import { isValidTaxId } from '../src/repo/tax-id.mjs';
 import { previewStatement, createStatement, setStatementStatus } from '../src/repo/statements.mjs';
 import { dashboard } from '../src/repo/stats.mjs';
@@ -71,7 +72,7 @@ test('D9-T1 sales return offsets balance and restores stock at original cost', (
   // 庫存回補 20 個，成本以原銷貨快照 500 分/個。
   assert.equal(getProduct(db, productId).stock_qty, 920);
   const detail = getReturn(db, ret.id);
-  assert.equal(detail.items[0].unit_cost_twd, 500);
+  assert.equal(detail.items[0].unit_cost_milli, 500000); // 500 分
   assert.equal(detail.items[0].cost_twd, 10000);
   assert.equal(detail.header.cost_twd, 10000);
   assert.equal(detail.header.tax_rate, 0.05);
@@ -396,10 +397,11 @@ test('migration v9 to current adds returns and invoice columns idempotently', ()
       ALTER TABLE purchases DROP COLUMN supplier_invoice_date;
       PRAGMA user_version = 9;
     `);
+    downgradeUnitCostColumns(raw); // v14 前單位成本為分（*_twd）
     raw.close();
 
     const migrated = openDb(file);
-    assert.equal(Number(migrated.prepare('PRAGMA user_version').get().user_version), 13);
+    assert.equal(Number(migrated.prepare('PRAGMA user_version').get().user_version), 14);
     assert.equal(Number(migrated.prepare('select count(*) as c from purchases').get().c), 1);
     assert.ok(migrated.prepare("select name from sqlite_master where type = 'table' and name = 'returns'").get());
     const saleCols = migrated.prepare('PRAGMA table_info(sales)').all().map((row) => row.name);
@@ -407,7 +409,7 @@ test('migration v9 to current adds returns and invoice columns idempotently', ()
     migrated.close();
 
     const again = openDb(file);
-    assert.equal(Number(again.prepare('PRAGMA user_version').get().user_version), 13);
+    assert.equal(Number(again.prepare('PRAGMA user_version').get().user_version), 14);
     again.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

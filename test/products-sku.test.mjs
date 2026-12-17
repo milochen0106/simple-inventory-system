@@ -18,6 +18,7 @@ import { normalizeProductKey } from '../shared/domain.mjs';
 import { createParty } from '../src/repo/parties.mjs';
 import { createPurchase } from '../src/repo/purchases.mjs';
 import { startServer } from '../server.mjs';
+import { downgradeUnitCostColumns } from './auth-helper.mjs';
 import { setupAdmin, authedFetch } from './auth-helper.mjs';
 
 function purchase(db, supplierId, productId, qty, unitPriceTwd) {
@@ -116,7 +117,7 @@ test('D7-T7: merge repoints items, deactivates duplicates with a note, conserves
   // 需先卸下 v5 的 norm_key 唯一索引，否則連直接寫入都會被最後防線擋下。
   db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   const dupId = db.prepare(`
-    insert into products (name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_twd, note, is_active, sku, barcode, norm_key)
+    insert into products (name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_milli, note, is_active, sku, barcode, norm_key)
     values ('O-Ring', '20*2.4', 'NBR', 'pcs', 0, 0, 0, null, 1, 'OR-DUP', null, ?)
   `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR')).lastInsertRowid;
   purchase(db, supplierId, Number(dupId), 6, 20000); // 庫存 6，平均成本 20000 分
@@ -128,8 +129,8 @@ test('D7-T7: merge repoints items, deactivates duplicates with a note, conserves
   const report = mergeProducts(db, master, [Number(dupId)]);
   assert.equal(report.total_qty_before, 16000);
   assert.equal(report.total_qty_after, 16000);
-  assert.equal(report.avg_cost_before, 10000);
-  assert.notEqual(report.avg_cost_after, 10000); // 平均成本差異列入報告，不默默接受
+  assert.equal(report.avg_cost_milli_before, 10000000); // 10000 分
+  assert.notEqual(report.avg_cost_milli_after, 10000000); // 平均成本差異列入報告，不默默接受
   assert.equal(report.merged.length, 1);
   assert.equal(report.merged[0].sku, 'OR-DUP');
 
@@ -162,11 +163,12 @@ test('D7-T9: migration defers the norm_key unique index while duplicates exist, 
   db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
   db.exec('PRAGMA user_version = 4');
   db.prepare(`
-    insert into products (name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_twd, note, is_active, sku, barcode, norm_key)
+    insert into products (name, spec, material, price_unit, safety_stock, stock_qty, avg_cost_milli, note, is_active, sku, barcode, norm_key)
     values ('O-Ring', '20*2.4', 'NBR', 'pcs', 0, 0, 0, null, 1, 'OR-002', null, ?)
   `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR'));
+  downgradeUnitCostColumns(db); // v14 前單位成本為分（*_twd）
   assert.doesNotThrow(() => migrate(db));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14);
   assert.equal(db.prepare("select name from sqlite_master where type='index' and name='idx_products_norm_key'").get(), undefined);
   assert.ok(db.prepare("select value from settings where key='duplicate_products_pending'").get());
 

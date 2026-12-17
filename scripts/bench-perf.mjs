@@ -24,7 +24,7 @@ export function seedBenchDb(db, {
     }
     const insProduct = db.prepare(
       `insert into products (name, spec, material, product_type, price_unit,
-         safety_stock, stock_qty, avg_cost_twd, sku, barcode, norm_key)
+         safety_stock, stock_qty, avg_cost_milli, sku, barcode, norm_key)
        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (let i = 1; i <= productCount; i++) {
@@ -45,7 +45,7 @@ export function seedBenchDb(db, {
     );
     const insPurchaseItem = db.prepare(
       `insert into purchase_items (purchase_id, product_id, qty, price_unit,
-         unit_price_twd, amount_twd, landed_unit_cost_twd)
+         unit_price_twd, amount_twd, landed_unit_cost_milli)
        values (?, ?, 100, 'pcs', 35, 3500, 35)`,
     );
     for (let i = 1; i <= purchaseCount; i++) {

@@ -20,7 +20,7 @@ test('migrate creates all tables and is idempotent', () => {
 
   const productCols = db.prepare("PRAGMA table_info(products)").all().map(r => r.name);
   assert.ok(productCols.includes('stock_qty'), 'missing products.stock_qty');
-  assert.ok(productCols.includes('avg_cost_twd'), 'missing products.avg_cost_twd');
+  assert.ok(productCols.includes('avg_cost_milli'), 'missing products.avg_cost_milli');
 
   const supplierCols = db.prepare("PRAGMA table_info(suppliers)").all().map(r => r.name);
   for (const col of ['mobile', 'fax', 'address']) {
@@ -87,7 +87,7 @@ test('v2 to current migration preserves documents and adds replay features with 
   `);
 
   assert.doesNotThrow(() => migrate(db));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14);
   // v5（D7）：既有商品回填 SKU 與正規化鍵，並建立唯一索引
   const migrated = db.prepare('select sku, norm_key from products where id = 1').get();
   assert.equal(migrated.sku, 'SKU-000001');
@@ -112,7 +112,7 @@ test('v2 to current migration preserves documents and adds replay features with 
 test('foreign keys are enforced', () => {
   const db = openDb();
   assert.throws(() => {
-    db.prepare("insert into purchase_items (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_twd) values (999, 999, 1, 'pcs', 1, 1, 1)").run();
+    db.prepare("insert into purchase_items (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_milli) values (999, 999, 1, 'pcs', 1, 1, 1)").run();
   });
 });
 

@@ -51,9 +51,9 @@ function receiveLot(db, supplierId, productId, {
 
 /**
  * 兩筆進貨建立移動平均庫存：
- * A 2026-10-08 500 個 landed 612
- * B 2026-11-18 300 個 landed 655
- * => stock 800, avg roundHalfUp((500*612 + 300*655) / 800) = 628
+ * A 2026-10-08 500 個 landed 612 分
+ * B 2026-11-18 300 個 landed 655 分
+ * => stock 800, avg (500*612000 + 300*655000) / 800 = 628125 毫分（628.125 分，M4 精確保留）
  */
 function seedMovingAverageStock(db, supplierId, productId) {
   receiveLot(db, supplierId, productId, {
@@ -70,7 +70,7 @@ function seedMovingAverageStock(db, supplierId, productId) {
   });
   const p = getProduct(db, productId);
   assert.equal(p.stock_qty, 800);
-  assert.equal(p.avg_cost_twd, 628);
+  assert.equal(p.avg_cost_milli, 628125);
   return p;
 }
 
@@ -132,17 +132,17 @@ test('sale cost uses current avg cost; stock decreases; avg unchanged', () => {
   assert.equal(header.subtotal_twd, 96000);
   assert.equal(header.tax_twd, 4800);
   assert.equal(header.total_twd, 100800);
-  // moving average: roundHalfUp(120 * 628) = 75360
-  assert.equal(header.cost_twd, 75360);
+  // moving average 彙總至分: 120 × 628125 毫分 ÷ 1000 = 75375 分
+  assert.equal(header.cost_twd, 75375);
 
   assert.equal(items.length, 1);
   assert.equal(items[0].amount_twd, 96000);
-  assert.equal(items[0].cost_twd, 75360);
+  assert.equal(items[0].cost_twd, 75375);
   assert.equal(items[0].allocations, undefined);
 
   const after = getProduct(db, productId);
   assert.equal(after.stock_qty, 680);
-  assert.equal(after.avg_cost_twd, 628); // avg unchanged by sale
+  assert.equal(after.avg_cost_milli, 628125); // avg unchanged by sale
 
   assert.deepEqual(availableStock(db, productId), { total: 680 });
 
@@ -165,13 +165,13 @@ test('multiple sale lines same product use avg cost per line and decrement stock
 
   const { header, items } = getSale(db, created.id);
   assert.equal(items.length, 2);
-  assert.equal(items[0].cost_twd, 62800); // roundHalfUp(100*628)
-  assert.equal(items[1].cost_twd, 31400); // roundHalfUp(50*628)
-  assert.equal(header.cost_twd, 94200);
+  assert.equal(items[0].cost_twd, 62813); // 100 × 628.125 分 = 62812.5 → half-up 62813
+  assert.equal(items[1].cost_twd, 31406); // 50 × 628.125 分 = 31406.25 → 31406
+  assert.equal(header.cost_twd, 94219); // 62813 + 31406
 
   const after = getProduct(db, productId);
   assert.equal(after.stock_qty, 650);
-  assert.equal(after.avg_cost_twd, 628);
+  assert.equal(after.avg_cost_milli, 628125);
 });
 
 test('insufficient stock blocked with CONFLICT; no partial writes (same product multiple lines aggregate check)', () => {
@@ -259,7 +259,7 @@ test('computes tax on the document total (avg cost model)', () => {
   assert.equal(header.subtotal_twd, 96000);
   assert.equal(header.tax_twd, 4800);
   assert.equal(header.total_twd, 100800);
-  assert.equal(header.cost_twd, 75360); // roundHalfUp(120*628)
+  assert.equal(header.cost_twd, 75375); // 120 × 628.125 分
 });
 
 test('rejects empty items, zero qty, negative price and bad price unit', () => {
@@ -311,9 +311,9 @@ test('a rejected sale leaves no rows and product stock/avg untouched (multi-prod
   const after = getProduct(db, productId);
   const afterOther = getProduct(db, otherProductId);
   assert.equal(after.stock_qty, before.stock_qty);
-  assert.equal(after.avg_cost_twd, before.avg_cost_twd);
+  assert.equal(after.avg_cost_milli, before.avg_cost_milli);
   assert.equal(afterOther.stock_qty, beforeOther.stock_qty);
-  assert.equal(afterOther.avg_cost_twd, beforeOther.avg_cost_twd);
+  assert.equal(afterOther.avg_cost_milli, beforeOther.avg_cost_milli);
 });
 
 test('listSales filters by exact date (date/on) and date range', () => {

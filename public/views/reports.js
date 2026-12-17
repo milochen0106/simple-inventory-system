@@ -1,6 +1,6 @@
 // Sprint 9 結帳報表：F2 收付款彙總、F3 存貨評價＋進銷存彙總。
 import { api } from '../lib/api.mjs';
-import { el, alertDialog, costTwd, twdMoney } from '../lib/dom.mjs';
+import { el, alertDialog, twdMoney, unitCost } from '../lib/dom.mjs';
 import { periodFor } from '../../shared/domain.mjs';
 
 function todayYmd() {
@@ -148,7 +148,7 @@ export async function render(element) {
           el('td', {}, r.name),
           el('td', {}, r.spec ?? '—'),
           el('td', { class: 'numeric' }, qtyFmt(r.stock_qty)),
-          el('td', { class: 'numeric' }, costTwd(r.avg_cost_twd)),
+          el('td', { class: 'numeric' }, unitCost(r.avg_cost_milli)),
           el('td', { class: 'numeric' }, fmt(r.value_twd))))),
       el('h3', { style: { fontSize: '14px', margin: '12px 0 6px' } }, 'set 套件（參考）'),
       data.sets.length
@@ -158,7 +158,7 @@ export async function render(element) {
             el('td', {}, r.name),
             el('td', {}, r.spec ?? '—'),
             el('td', { class: 'numeric' }, qtyFmt(r.buildable_qty)),
-            el('td', { class: 'numeric' }, costTwd(r.set_cost_twd)))))
+            el('td', { class: 'numeric' }, unitCost(r.set_cost_milli)))))
         : el('p', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無 set 套件'),
     );
   }

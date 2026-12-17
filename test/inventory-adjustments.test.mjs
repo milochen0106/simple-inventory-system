@@ -40,7 +40,7 @@ function adjustment(db, productId, date, qtyDelta, unitCost, reason = 'count') {
     product_id: productId,
     date,
     qty_delta: qtyDelta,
-    unit_cost_twd: unitCost,
+    unit_cost_milli: unitCost,
     reason,
     note: '盤點調整',
   });
@@ -48,11 +48,11 @@ function adjustment(db, productId, date, qtyDelta, unitCost, reason = 'count') {
 
 test('opening adjustment adds stock at a supplied unit cost and is listed in history', () => {
   const { db, productId } = setup();
-  const created = adjustment(db, productId, '2026-12-01', 10, 15000, 'opening');
+  const created = adjustment(db, productId, '2026-12-01', 10, 15000000, 'opening'); // 單位成本 15000 分 = 15000000 毫分
   assert.equal(created.doc_no, 'A20261201-001');
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 10, avg_cost_twd: 15000 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 10, avg_cost_milli: 15000000 },
   );
   assert.equal(getInventoryAdjustment(db, created.id).reason, 'opening');
   assert.equal(listInventoryAdjustments(db, { product_id: productId }).length, 1);
@@ -63,10 +63,10 @@ test('positive and negative adjustments replay chronologically without changing 
   const { db, productId } = setup();
   purchase(db, setupSupplier(db), productId, '2026-12-01', 10, 10000);
   const negative = adjustment(db, productId, '2026-12-02', -2, null);
-  adjustment(db, productId, '2026-12-03', 10, 20000);
+  adjustment(db, productId, '2026-12-03', 10, 20000000); // 20000 分 = 20000000 毫分
   assert.deepEqual(
-    ((p) => ({ stock_qty: p.stock_qty, avg_cost_twd: p.avg_cost_twd }))(getProduct(db, productId)),
-    { stock_qty: 18, avg_cost_twd: 15556 },
+    ((p) => ({ stock_qty: p.stock_qty, avg_cost_milli: p.avg_cost_milli }))(getProduct(db, productId)),
+    { stock_qty: 18, avg_cost_milli: 15555556 }, // (8×10000000+10×20000000)÷18=15555.556 分→15555556 毫分
   );
   assert.equal(getInventoryAdjustment(db, negative.id).qty_delta, -2);
 });
@@ -98,15 +98,15 @@ test('adjustment edit and delete replay later sale costs and audit before/after'
     tax_rate: 0,
     items: [{ product_id: productId, qty: 2, price_unit: 'pcs', unit_price_twd: 20000 }],
   });
-  const adj = adjustment(db, productId, '2026-12-02', 10, 20000);
+  const adj = adjustment(db, productId, '2026-12-02', 10, 20000000);
   assert.equal(db.prepare('select cost_twd from sales where id=?').get(sale.id).cost_twd, 30000);
-  updateInventoryAdjustment(db, adj.id, { qty_delta: 10, unit_cost_twd: 30000 });
+  updateInventoryAdjustment(db, adj.id, { qty_delta: 10, unit_cost_milli: 30000000 });
   assert.equal(db.prepare('select cost_twd from sales where id=?').get(sale.id).cost_twd, 40000);
   deleteInventoryAdjustment(db, adj.id);
   assert.equal(db.prepare('select cost_twd from sales where id=?').get(sale.id).cost_twd, 20000);
   const updates = db.prepare("select before_json, after_json from audit_log where action='update' and table_name='inventory_adjustments'").get();
-  assert.equal(JSON.parse(updates.before_json).unit_cost_twd, 20000);
-  assert.equal(JSON.parse(updates.after_json).unit_cost_twd, 30000);
+  assert.equal(JSON.parse(updates.before_json).unit_cost_milli, 20000000);
+  assert.equal(JSON.parse(updates.after_json).unit_cost_milli, 30000000);
 });
 
 test('adjustment in a locked period is rejected 409 PERIOD_LOCKED with period and statement', () => {
@@ -123,7 +123,7 @@ test('adjustment in a locked period is rejected 409 PERIOD_LOCKED with period an
     period_start: '2026-12-01', period_end: '2026-12-31',
   });
   setStatementStatus(db, statementId, 'issued');
-  assert.throws(() => adjustment(db, productId, '2026-12-02', 10, 20000), (err) => {
+  assert.throws(() => adjustment(db, productId, '2026-12-02', 10, 20000000), (err) => {
     assert.equal(err.code, 'PERIOD_LOCKED');
     assert.equal(err.details.period_start, '2026-12-01');
     assert.equal(err.details.period_end, '2026-12-31');

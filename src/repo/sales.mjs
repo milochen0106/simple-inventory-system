@@ -5,7 +5,7 @@
 //   subtotal      = Σ amount_twd
 //   tax_twd       = taxOf(subtotal, tax_rate)
 //   total_twd     = subtotal + tax_twd
-//   line_cost_twd = halfUp(qtyMilli × 平均成本 ÷ 1000)（BigInt）
+//   line_cost_twd = halfUp(qtyMilli × 平均成本毫分 ÷ 10^6)（BigInt，彙總至分）
 //   cost_twd      = Σ line_cost_twd
 //
 // 成本以進銷貨有效日期重播計算；補登或更正較早單據時會更新後續銷貨成本。
@@ -273,7 +273,7 @@ function issueItems(db, saleId, items) {
   );
   const insertComponent = db.prepare(
     `insert into sale_item_components
-       (sale_item_id, component_product_id, qty_per_set, unit_cost_twd, cost_twd)
+       (sale_item_id, component_product_id, qty_per_set, unit_cost_milli, cost_twd)
      values (?, ?, ?, 0, 0)`,
   );
   for (const item of items) {

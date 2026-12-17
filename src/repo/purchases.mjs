@@ -1,20 +1,20 @@
 // 進貨單：建立、查詢、成本分攤與移動平均入庫。
 //
-// 核心規則：一筆進貨明細更新商品 stock_qty / avg_cost_twd（加權移動平均）。
+// 核心規則：一筆進貨明細更新商品 stock_qty / avg_cost_milli（加權移動平均，毫分/個）。
 //   subtotal_twd = Σ amount_twd
 //   tax_twd      = taxOf(subtotal_twd, tax_rate)            （BigInt 有理數）
 //   total_twd    = subtotal_twd + tax_twd
 //   overhead     = 關稅 + 運費 + (tax_in_cost ? tax_twd : 0)
 //   share        = apportion(各列 amount_twd 權重, overhead)
-//   landed_unit_cost_twd = divHalfUp(amount_twd + share, qty)
+//   landed_unit_cost_milli = (amount_twd + share) × 1000 ÷ qty（毫分，half-up 至毫分）
 //
-// 全台幣計價（Sprint 3）：金額整數分；原幣別僅備註欄記錄，不參與計算。
+// 全台幣計價（Sprint 3）：金額整數分、單位成本整數毫分（M4）；原幣別僅備註欄記錄，不參與計算。
 // 海外模式（import_mode='overseas'）後端強制 tax_rate=0、tax_in_cost=0（D4）。
 import { AppError } from '../errors.mjs';
 import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
-  apportion, decimalPlaces, divHalfUp, lineAmount, taxOf,
+  apportion, decimalPlaces, lineAmount, taxOf, unitCostMilliFromTotal,
 } from '../../shared/domain.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
@@ -267,11 +267,11 @@ function computeTotals(items, {
 function insertItemsAndApplyStock(db, purchaseId, items, shares) {
   const insertItem = db.prepare(
     `insert into purchase_items
-       (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_twd, note)
+       (purchase_id, product_id, qty, price_unit, unit_price_twd, amount_twd, landed_unit_cost_milli, note)
      values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   items.forEach((item, index) => {
-    const landedUnitCost = divHalfUp(item.amount_twd + shares[index], item.qty);
+    const landedUnitCost = unitCostMilliFromTotal(item.amount_twd + shares[index], item.qty);
 
     insertItem.run(
       purchaseId,

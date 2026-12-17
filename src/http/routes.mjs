@@ -510,12 +510,13 @@ export function parseQuery(queryString) {
 
 /** D1：唯讀角色遮蔽的成本欄位（平均成本、進貨價、毛利相關）。 */
 const COST_FIELDS = new Set([
-  'avg_cost_twd', 'unit_price_twd', 'amount_twd', 'landed_unit_cost_twd',
+  'avg_cost_milli', 'unit_price_twd', 'amount_twd', 'landed_unit_cost_milli',
   'customs_duty_twd', 'freight_twd', 'total_cost_twd',
   'cost_twd', 'recent_purchase_price', 'profit_cents',
-  'unit_cost_twd', 'component_avg_cost_twd',
+  'unit_cost_milli', 'component_avg_cost_milli', 'cost_milli',
+  'avg_cost_milli_before', 'avg_cost_milli_after',
   // F3 存貨評價（reader 遮蔽成本與存貨金額）。
-  'value_twd', 'set_cost_twd', 'total_value_twd',
+  'value_twd', 'set_cost_milli', 'total_value_twd',
 ]);
 
 /**

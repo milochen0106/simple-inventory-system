@@ -1,13 +1,13 @@
 // 進貨紀錄頁與進貨單表單（spec §8.4；Sprint 3 全台幣化）。
-// buildPurchaseTotals 呼叫 shared/domain.mjs 的 lineAmount/taxOf/apportion/divHalfUp，
-// 不得自行寫一套金額演算法。金額一律台幣整數分；原幣別備註欄不參與計算。
+// buildPurchaseTotals 呼叫 shared/domain.mjs 的 lineAmount/taxOf/apportion/unitCostMilliFromTotal，
+// 不得自行寫一套金額演算法。金額台幣整數分、到岸單位成本整數毫分（M4）；原幣別備註欄不參與計算。
 import { api } from '../lib/api.mjs';
 import {
   el, twdMoney, lineItemCell, confirmDialog, alertDialog, partyOptionLabel,
 } from '../lib/dom.mjs';
 import { canWrite } from '../lib/role.mjs';
 import {
-  lineAmount, taxOf, apportion, divHalfUp, decimalPlaces, parseAmountOrThrow,
+  lineAmount, taxOf, apportion, decimalPlaces, parseAmountOrThrow, unitCostMilliFromTotal,
 } from '../../shared/domain.mjs';
 import { createPager } from '../lib/pager.mjs';
 import { createProductPicker } from '../lib/product-picker.mjs';
@@ -52,7 +52,7 @@ export function purchaseRowClass() {
  * 輸入：{ import_mode, tax_rate, tax_in_cost, customs_duty_twd, freight_twd,
  *         items: [{ qty, price_unit: 'pcs', unit_price_twd }] }
  * 輸出：{ subtotal_twd, tax_twd, total_twd, total_cost_twd, lines }
- *       lines[i] 含 amount_twd 與 landed_unit_cost_twd（每「個」到岸成本）。
+ *       lines[i] 含 amount_twd 與 landed_unit_cost_milli（每「個」到岸成本，毫分）。
  * 海外模式強制 tax_rate = 0、tax_in_cost = 0（比照後端 D4-2 正規化）。
  * 進貨只能進零件（pcs），金額 = qty × unit_price_twd（lineAmount half-up）。
  */
@@ -81,8 +81,8 @@ export function buildPurchaseTotals(form) {
 
   const lines = lineItems.map((item, i) => ({
     ...item,
-    landed_unit_cost_twd: Number(item.qty) > 0
-      ? divHalfUp(item.amount_twd + shares[i], item.qty)
+    landed_unit_cost_milli: Number(item.qty) > 0
+      ? unitCostMilliFromTotal(item.amount_twd + shares[i], item.qty)
       : 0,
   }));
 

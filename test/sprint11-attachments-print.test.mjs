@@ -27,7 +27,7 @@ import {
   MAX_ATTACHMENT_BYTES, sanitizeOriginalName, sha256Hex, validateAttachmentUpload,
 } from '../src/attachment-store.mjs';
 import { startServer } from '../server.mjs';
-import { login, setupAdmin } from './auth-helper.mjs';
+import { login, setupAdmin, downgradeUnitCostColumns } from './auth-helper.mjs';
 
 const PDF = Buffer.from('%PDF-1.4\n%test invoice scan\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
 const PNG = Buffer.concat([
@@ -205,7 +205,7 @@ test('F5-T3: backup zip contains attachments; restore drill SHA256 identical', (
   assert.equal(verifyBackupFile(file), true);
   const bundle = readBackupBundle(readFileSync(file));
   assert.equal(bundle.manifest.attachments.length, 3);
-  assert.equal(bundle.manifest.schema_version, 13);
+  assert.equal(bundle.manifest.schema_version, 14);
   for (const item of bundle.manifest.attachments) {
     assert.equal(sha256Hex(bundle.attachments.get(item.stored_name)), item.sha256);
   }
@@ -432,15 +432,16 @@ test('F5-T8: schema v12 -> v13 migration adds attachments, pre-migration zip bac
   const seed = openDb(file);
   seed.prepare("insert into products (name) values ('既有商品')").run();
   seed.exec('drop table attachments');
+  downgradeUnitCostColumns(seed); // v14 前單位成本為分（*_twd）
   seed.exec('PRAGMA user_version = 12');
   seed.close();
 
   const db = openDb(file);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 13);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 14);
   assert.ok(db.prepare("select name from sqlite_master where name = 'attachments'").get());
   assert.deepEqual(db.prepare('select name from products').all().map((r) => r.name), ['既有商品']);
   const audit = db.prepare(
-    "select note from audit_log where action = 'migrate' order by id desc",
+    "select note from audit_log where action = 'migrate' and note like '%v12→v13%' order by id desc",
   ).get();
   assert.match(audit.note, /v12→v13/);
   db.close();

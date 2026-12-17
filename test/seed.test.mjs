@@ -233,12 +233,12 @@ test('demo data includes products with moving average cost from multiple purchas
 
   // O-Ring 有兩筆進貨（台幣單價 34800 與 38080 分/個，備註匯率 4.35／4.48），驗證移動平均成本
   const product = db.prepare(
-    'select id, name, stock_qty, avg_cost_twd from products where name = ?',
+    'select id, name, stock_qty, avg_cost_milli from products where name = ?',
   ).get('O-Ring');
   assert.ok(product, '應有 O-Ring 商品');
 
   const landedCosts = db.prepare(`
-    select distinct pi.landed_unit_cost_twd as cost
+    select distinct pi.landed_unit_cost_milli as cost
       from purchase_items pi
       join purchases p on p.id = pi.purchase_id
      where pi.product_id = ?
@@ -247,11 +247,11 @@ test('demo data includes products with moving average cost from multiple purchas
 
   const costs = landedCosts.map((r) => r.cost);
   // 到岸成本：P1 (17400000+15000)÷500=34830；P6 (1904000+3000)÷50=38140（台幣分/個）。
-  assert.deepEqual(costs, [34830, 38140]);
+  assert.deepEqual(costs, [34830000, 38140000]); // 毫分
   // 庫存：500 −200(S1) +50(P6) −80(S6) = 270。
-  // 平均成本：P6 後 (300×34830 + 50×38140)÷350 = 35302.857… → halfUp 35303，銷貨不改平均。
+  // 平均成本：P6 後 (300×34830000 + 50×38140000)÷350 = 35302857.14… → 35302857 毫分，銷貨不改平均。
   assert.equal(Number(product.stock_qty), 270);
-  assert.equal(Number(product.avg_cost_twd), 35303);
+  assert.equal(Number(product.avg_cost_milli), 35302857);
 });
 
 test('demo data includes one prepaid supplier whose purchases are paid', () => {

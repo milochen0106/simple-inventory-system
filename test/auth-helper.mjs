@@ -39,3 +39,28 @@ export function authedFetch(cookie) {
     headers: { ...(opts.headers || {}), Cookie: cookie },
   });
 }
+// 測試輔助：把目前 schema（v14，單位成本毫分）降回 v13 以前形狀，
+// 供「建庫→降版號→重跑遷移」型舊版模擬測試忠實模擬遷移前資料庫：
+// 單位成本欄位改名 *_milli → *_twd 且值 half-up 至分（毫分→分），
+// 即 v14 前程式實際儲存的整數分值（例：平均成本快取 35302857 毫分 → 35303 分）。
+const COLUMNS = [
+  ['products', 'avg_cost_milli', 'avg_cost_twd'],
+  ['purchase_items', 'landed_unit_cost_milli', 'landed_unit_cost_twd'],
+  ['return_items', 'unit_cost_milli', 'unit_cost_twd'],
+  ['sale_item_components', 'unit_cost_milli', 'unit_cost_twd'],
+  ['return_item_components', 'unit_cost_milli', 'unit_cost_twd'],
+  ['inventory_adjustments', 'unit_cost_milli', 'unit_cost_twd'],
+];
+
+export function downgradeUnitCostColumns(db) {
+  const tables = new Set(
+    db.prepare("select name from sqlite_master where type = 'table'").all().map((r) => r.name),
+  );
+  for (const [table, milli, cents] of COLUMNS) {
+    if (!tables.has(table)) continue;
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name);
+    if (!cols.includes(milli)) continue;
+    db.exec(`UPDATE ${table} SET ${milli} = (${milli} + 500) / 1000 WHERE ${milli} IS NOT NULL`);
+    db.exec(`ALTER TABLE ${table} RENAME COLUMN ${milli} TO ${cents}`);
+  }
+}

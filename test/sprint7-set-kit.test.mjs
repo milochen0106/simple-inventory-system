@@ -82,8 +82,8 @@ test('SET-T2: selling 3 sets deducts components, cost 84000, amount 150000', () 
   assert.equal(doc.items[0].amount_twd, 150000);
   assert.equal(doc.items[0].cost_twd, 84000);
   assert.deepEqual(
-    doc.items[0].components.map((x) => [x.component_product_id, x.qty_per_set, x.unit_cost_twd, x.cost_twd]),
-    [[a, 1, 10000, 30000], [b, 2, 5000, 30000], [c, 1, 8000, 24000]],
+    doc.items[0].components.map((x) => [x.component_product_id, x.qty_per_set, x.unit_cost_milli, x.cost_twd]),
+    [[a, 1, 10000000, 30000], [b, 2, 5000000, 30000], [c, 1, 8000000, 24000]], // unit_cost 為毫分
   );
   assert.equal(getProduct(db, setId).buildable_qty, 4); // min(7, 4, 5)
   // 主檔組成事後修改不影響舊單快照
@@ -163,8 +163,8 @@ test('SET-T5: returning 1 set restores components at snapshot cost', () => {
   assert.equal(doc.header.subtotal_twd, 50000);
   assert.equal(doc.header.cost_twd, 28000); // 10000+2×5000+8000
   assert.deepEqual(
-    doc.items[0].components.map((x) => [x.component_product_id, x.qty_per_set, x.unit_cost_twd]),
-    [[a, 1, 10000], [b, 2, 5000], [c, 1, 8000]],
+    doc.items[0].components.map((x) => [x.component_product_id, x.qty_per_set, x.unit_cost_milli]),
+    [[a, 1, 10000000], [b, 2, 5000000], [c, 1, 8000000]], // 毫分
   );
   db.close();
 });
@@ -280,7 +280,7 @@ test('SET-T6: v11 migration deletes 100pcs docs with list, converts old set to p
     raw.close();
 
     const db = openDb(file);
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 13);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 14);
     // 100pcs 單據與連結退貨/付款刪除
     assert.deepEqual(db.prepare('select doc_no from purchases order by id').all().map((r) => r.doc_no),
       ['P20261201-002', 'P20261201-003']);
@@ -308,7 +308,7 @@ test('SET-T6: v11 migration deletes 100pcs docs with list, converts old set to p
     const oldSet = getProduct(db, 2);
     assert.equal(oldSet.product_type, 'part');
     assert.equal(oldSet.stock_qty, 400);
-    assert.equal(oldSet.avg_cost_twd, 40);
+    assert.equal(oldSet.avg_cost_milli, 40000); // 遷移前 40 分 ×1000
     assert.equal(getProduct(db, 3).stock_qty, 7);
     assert.equal(getProduct(db, 1).product_type, 'part');
     // 刪除清單：settings + 檔案 + 備份

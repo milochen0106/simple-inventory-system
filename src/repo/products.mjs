@@ -1,6 +1,6 @@
 // 商品主檔 CRUD（D7：SKU 編號與主檔去重）。
 //
-// 庫存與移動平均成本存於 products.stock_qty / products.avg_cost_twd，
+// 庫存與移動平均成本存於 products.stock_qty / products.avg_cost_milli，
 // 由進銷貨交易即時維護；商品主檔不提供任意直接改庫存/平均成本的公開 API。
 //
 // SKU 規則（D7）：
@@ -223,7 +223,7 @@ export function getSetComponents(db, setProductId) {
   return db.prepare(`
     select sc.id, sc.set_product_id, sc.component_product_id, sc.qty_per_set,
            p.name as component_name, p.spec as component_spec, p.sku as component_sku,
-           p.stock_qty as component_stock_qty, p.avg_cost_twd as component_avg_cost_twd,
+           p.stock_qty as component_stock_qty, p.avg_cost_milli as component_avg_cost_milli,
            p.is_active as component_is_active
       from set_components sc
       join products p on p.id = sc.component_product_id
@@ -233,7 +233,7 @@ export function getSetComponents(db, setProductId) {
     ...row,
     qty_per_set: Number(row.qty_per_set),
     component_stock_qty: Number(row.component_stock_qty),
-    component_avg_cost_twd: Number(row.component_avg_cost_twd),
+    component_avg_cost_milli: Number(row.component_avg_cost_milli),
     // 該零件單獨可支應組數（千分位整數除法，向下取整）
     buildable_by_component: Math.floor(
       qtyToMilli(Number(row.component_stock_qty), '庫存') / qtyToMilli(Number(row.qty_per_set), '每組用量'),
@@ -574,7 +574,7 @@ export function updateProduct(db, id, data = {}) {
     }
     sets.push('product_type = ?', 'price_unit = ?');
     params.push(nextType, priceUnitForType(nextType));
-    if (nextType === 'set') { sets.push('safety_stock = 0', 'stock_qty = 0', 'avg_cost_twd = 0'); }
+    if (nextType === 'set') { sets.push('safety_stock = 0', 'stock_qty = 0', 'avg_cost_milli = 0'); }
   }
   if (Object.hasOwn(data, 'components')) {
     if (nextType !== 'set') {
@@ -717,7 +717,7 @@ function totalQtyMilli(db) {
  * @param {number[]} duplicateIds 要合併進主檔的商品 id
  * @returns {{ master_id: number, master_sku: string, merged: Array,
  *   total_qty_before: number, total_qty_after: number,
- *   avg_cost_before: number, avg_cost_after: number }}
+ *   avg_cost_milli_before: number, avg_cost_milli_after: number }}
  */
 export function mergeProducts(db, masterId, duplicateIds = []) {
   if (!Array.isArray(duplicateIds) || duplicateIds.length === 0) {
@@ -780,10 +780,10 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
     }
 
     const totalBefore = totalQtyMilli(db);
-    const avgCostBefore = Number(master.avg_cost_twd);
+    const avgCostBefore = Number(master.avg_cost_milli);
     const mergedInfo = merged.map((dup) => ({
       id: dup.id, sku: dup.sku, name: dup.name,
-      stock_qty: Number(dup.stock_qty), avg_cost_twd: Number(dup.avg_cost_twd),
+      stock_qty: Number(dup.stock_qty), avg_cost_milli: Number(dup.avg_cost_milli),
     }));
 
     const sumQtyPerSet = (a, b) => (
@@ -818,7 +818,7 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
         ).get(row.sale_item_id, masterId);
         if (existing) {
           db.prepare(
-            'update sale_item_components set qty_per_set = ?, unit_cost_twd = 0, cost_twd = 0 where id = ?',
+            'update sale_item_components set qty_per_set = ?, unit_cost_milli = 0, cost_twd = 0 where id = ?',
           ).run(sumQtyPerSet(existing.qty_per_set, row.qty_per_set), existing.id);
           db.prepare('delete from sale_item_components where id = ?').run(row.id);
         } else {
@@ -827,9 +827,9 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
         }
       }
       // return_item_components：同退貨明細已有主檔成分時合併用量並保留原成本總額。
-      // unit_cost_twd 為「分/個」：成本總額 ÷（退貨組數 × 合併後每組用量總和），
+      // unit_cost_milli 為「毫分/個」：成本總額（分）×1000 ÷（退貨組數 × 合併後每組用量總和），
       // 不可只除每組用量（退貨組數 ≠ 1 時會放大單位成本、污染重播平均成本）。
-      // 以千分位整數精確計算：unit = cost × 10^6 ÷（退貨組數千分位 × 每組用量千分位）。
+      // 以千分位整數精確計算：unit（毫分）= cost × 10^9 ÷（退貨組數千分位 × 每組用量千分位）。
       const returnRows = db.prepare(`
         select ric.id, ric.return_item_id, ric.qty_per_set, ric.cost_twd, ri.qty as return_qty
           from return_item_components ric
@@ -845,11 +845,11 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
           const cost = Number(existing.cost_twd) + Number(row.cost_twd);
           const unitCost = mulDivHalfUp(
             cost,
-            1000000,
+            1000000000,
             qtyToMilli(Number(row.return_qty), '退貨組數') * qtyToMilli(qty, '每組用量'),
           );
           db.prepare(
-            'update return_item_components set qty_per_set = ?, unit_cost_twd = ?, cost_twd = ? where id = ?',
+            'update return_item_components set qty_per_set = ?, unit_cost_milli = ?, cost_twd = ? where id = ?',
           ).run(qty, unitCost, cost, existing.id);
           db.prepare('delete from return_item_components where id = ?').run(row.id);
         } else {
@@ -923,8 +923,8 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
       merged: mergedInfo,
       total_qty_before: totalBefore,
       total_qty_after: totalAfter,
-      avg_cost_before: avgCostBefore,
-      avg_cost_after: Number(after.avg_cost_twd),
+      avg_cost_milli_before: avgCostBefore,
+      avg_cost_milli_after: Number(after.avg_cost_milli),
     };
     writeAudit(db, {
       action: 'merge', table: 'products', recordId: masterId,
