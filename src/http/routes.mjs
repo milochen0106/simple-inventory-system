@@ -825,11 +825,24 @@ function maskReturnsForReader(req, data) {
     }
     return node;
   };
-  return maskCosts(maskOne(data));
+  // v1.18.4：退貨詳情 header.party_tax_id 為往來對象統編別名欄位，
+  // 比照主檔 tax_id 遮蔽；深層掃描確保 GET/PUT/列表任何形狀都不外洩。
+  const stripPartyTaxId = (node) => {
+    if (Array.isArray(node)) return node.map(stripPartyTaxId);
+    if (node && typeof node === 'object') {
+      const out = {};
+      for (const [key, value] of Object.entries(node)) {
+        out[key] = key === 'party_tax_id' ? null : stripPartyTaxId(value);
+      }
+      return out;
+    }
+    return node;
+  };
+  return stripPartyTaxId(maskCosts(maskOne(data)));
 }
 
 /** reader 主檔個資遮蔽：聯絡人/電話/手機/傳真/地址/統編/email 設 null（名稱與營運數字保留）。 */
-const PARTY_PII_FIELDS = ['contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'email'];
+const PARTY_PII_FIELDS = ['contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'party_tax_id', 'email'];
 function maskPartyPiiForReader(req, data) {
   if (req.user?.role !== 'reader') return data;
   const maskOne = (row) => {
