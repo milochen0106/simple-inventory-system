@@ -168,7 +168,7 @@ test('D7-T9: migration defers the norm_key unique index while duplicates exist, 
   `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR'));
   downgradeUnitCostColumns(db); // v14 前單位成本為分（*_twd）
   assert.doesNotThrow(() => migrate(db));
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 15);
   assert.equal(db.prepare("select name from sqlite_master where type='index' and name='idx_products_norm_key'").get(), undefined);
   assert.ok(db.prepare("select value from settings where key='duplicate_products_pending'").get());
 

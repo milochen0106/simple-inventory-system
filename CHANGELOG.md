@@ -3,6 +3,23 @@
 本專案採用 [語意化版本](https://semver.org/lang/zh-TW/)：`MAJOR.MINOR.PATCH`。
 每次更新都必須升版並在此新增條目（規則見 `AGENTS.md`）。
 
+## [1.18.1] - 2026-12-17
+
+穩定性審查第一批修復（上線前必修 9 項＋安全性，schema v15）。
+
+### Fixed
+
+- Crash 防護：畸形 URL/cookie、壞 JSON、守門段錯誤不再使程序退出；全域 rejection/exception 記錄不退出。
+- Reader 遮蔽全端點補齊（供應商、供應商對帳單、settings、CSV 匯出限 admin/operator、原幣與退貨金額等）。
+- 無原單退貨：須填備註留痕，operator 限歷史交易量/單價上限，超限僅 admin。
+- 備份還原同步 sqlite_sequence 並抬升至孤兒指向之上，防單號重用串帳；還原附件切換 marker 對帳。
+- 對帳單作廢改以 payments.statement_id 精確移除（schema v15），不誤刪手動付款；刪付款擋沖抵/結清。
+- 總覽與報表毛利/進銷存彙總/對帳單 totals 扣退貨，set 組成扣料回補可勾稽。
+- 銷退成本快照隨成本重播更新；退貨量千分位加總防浮點誤擋。
+- 冪等擴及收付款、退貨、庫存調整；警示確認不影響冪等 hash。
+- 備份附件上限對齊（9998）寫入前檢查＋建立後驗證；附件遺失降級備份明示且不擋遷移；自動備份失敗約 1 小時重試。
+- 安全：CSV 注入補 `|`、LIKE 跳脫、靜態檔 symlink 檢查、session 時序/鎖定、DoS timeouts 與 body 上限、Host loopback 守門與安全標頭。
+
 ## [1.18.0] - 2026-12-17
 
 Sprint 12：成本毫分精度（M4，schema v14，最高回歸風險單獨一期）。

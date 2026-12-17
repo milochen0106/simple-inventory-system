@@ -304,10 +304,13 @@ CREATE TABLE IF NOT EXISTS payments (
   check_due_date TEXT,  -- 支票到期日
   check_cleared INTEGER NOT NULL DEFAULT 0 CHECK (check_cleared IN (0, 1)),  -- 支票已兌現標記
   note        TEXT,
+  statement_id INTEGER,  -- SCHEMA v15：對帳單結清自動付款的來源對帳單 id（手動付款為 NULL，作廢只刪此欄位指向者，不以備註文字比對）
   created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   created_by  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_payments_doc ON payments (doc_type, doc_id);
+-- idx_payments_statement 由 migrateV15 建立（舊版 payments 表尚無 statement_id 欄，
+-- schema.sql 先行執行時在此建索引會失敗）。
 CREATE UNIQUE INDEX IF NOT EXISTS idx_statements_doc_no
   ON statements (doc_no) WHERE doc_no IS NOT NULL;
 

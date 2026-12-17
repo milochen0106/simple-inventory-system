@@ -375,6 +375,8 @@ export async function renderReturnForm(element) {
   }, '帶入原單明細');
 
   let submitting = false;
+  // 冪等鍵：表單開啟時產生，失敗重試沿用，防連點/重送重複建退貨單。
+  const idempotencyKey = crypto.randomUUID();
   const submitBtn = el('button', { class: 'btn btn-primary', type: 'submit' }, '新增退貨單');
   const formEl = el('form', {
     onsubmit: async (e) => {
@@ -428,7 +430,7 @@ export async function renderReturnForm(element) {
       submitting = true;
       submitBtn.disabled = true;
       try {
-        const created = await api.post('/api/returns', payload);
+        const created = await api.post('/api/returns', payload, { 'Idempotency-Key': idempotencyKey });
         if (created?.warnings?.length) {
           await alertDialog({ title: '草稿對帳單提示', message: created.warnings.join('\n') });
         }

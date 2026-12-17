@@ -205,7 +205,7 @@ test('F5-T3: backup zip contains attachments; restore drill SHA256 identical', (
   assert.equal(verifyBackupFile(file), true);
   const bundle = readBackupBundle(readFileSync(file));
   assert.equal(bundle.manifest.attachments.length, 3);
-  assert.equal(bundle.manifest.schema_version, 14);
+  assert.equal(bundle.manifest.schema_version, 15);
   for (const item of bundle.manifest.attachments) {
     assert.equal(sha256Hex(bundle.attachments.get(item.stored_name)), item.sha256);
   }
@@ -334,12 +334,15 @@ test('F5-T5: tampered bundle / traversal entries rejected, current data untouche
   })();
   assert.throws(() => readZip(evil), /不安全的檔案路徑/);
 
-  // 附件實體檔遺失時備份中止（不產生缺檔備份）
+  // 附件實體檔遺失時改降級備份（Batch1 C組 M3）：不擋備份，manifest 明示缺檔，
+  // 且降級包通過驗證、可還原（詳見 backup-batch1.test.mjs）。
   rmSync(join(attDir, readdirSync(attDir)[0]));
-  assert.throws(
-    () => backupDb(db, join(dir, 'backups'), { attachmentsDir: attDir }),
-    /檔案遺失/,
-  );
+  const degradedFile = backupDb(db, join(dir, 'backups'), { attachmentsDir: attDir });
+  const degraded = readBackupBundle(readFileSync(degradedFile));
+  assert.equal(degraded.manifest.degraded, true);
+  assert.equal(degraded.manifest.missing_attachments.length, 1);
+  assert.equal(degraded.manifest.missing_attachments[0].original_name, 'a.pdf');
+  assert.equal(verifyBackupFile(degradedFile), true);
   target.close();
   db.close();
   rmSync(dir, { recursive: true, force: true });
@@ -355,12 +358,14 @@ test('F5-T5b: restore proceeds when current attachment files are missing', () =>
     user: { username: 'op' }, attachmentsDir: attDir,
   });
   const good = backupDb(db, join(dir, 'backups'), { attachmentsDir: attDir });
-  // 模擬附件實體檔遺失：還原不可被還原前備份擋住，回復點改純 DB 並警示。
+  // 模擬附件實體檔遺失：還原不可被還原前備份擋住，回復點為降級 zip 並警示缺檔。
   rmSync(join(attDir, readdirSync(attDir)[0]));
   const result = restoreDb(db, good, join(dir, 'backups'), { attachmentsDir: attDir });
   assert.equal(result.attachments_restored, 1);
-  assert.match(result.pre_restore_backup_warning, /僅備份資料庫/);
-  assert.match(result.backupPath, /\.db$/);
+  assert.match(result.pre_restore_backup_warning, /降級備份/);
+  assert.match(result.pre_restore_backup_warning, /a\.pdf/);
+  assert.match(result.backupPath, /\.zip$/);
+  assert.equal(verifyBackupFile(result.backupPath), true);
   const rows = db.prepare('select * from attachments').all();
   assert.equal(sha256Hex(readFileSync(join(attDir, rows[0].stored_name))), rows[0].sha256);
   db.close();
@@ -437,7 +442,7 @@ test('F5-T8: schema v12 -> v13 migration adds attachments, pre-migration zip bac
   seed.close();
 
   const db = openDb(file);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 14);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
   assert.ok(db.prepare("select name from sqlite_master where name = 'attachments'").get());
   assert.deepEqual(db.prepare('select name from products').all().map((r) => r.name), ['既有商品']);
   const audit = db.prepare(

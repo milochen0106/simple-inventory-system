@@ -60,6 +60,8 @@ export function paymentSection({ docType, docId, kind }) {
         checkDueInput.style.display = isCheck ? '' : 'none';
       });
       const msg = el('div', { class: 'field-error', style: { display: 'none' } });
+      // 冪等鍵：表單開啟時產生，失敗重試沿用，防連點/重送重複入帳。
+      const idempotencyKey = crypto.randomUUID();
       const addBtn = el('button', {
         type: 'button', class: 'btn btn-primary btn-sm', disabled: balance <= 0,
         onclick: async () => {
@@ -69,15 +71,17 @@ export function paymentSection({ docType, docId, kind }) {
               && (!checkNoInput.value.trim() || !checkDueInput.value)) {
               throw new Error('付款方式為支票時，票號與支票到期日必填。');
             }
+            addBtn.disabled = true;
             await api.post(`/api/${endpoint}/${docId}/payments`, {
               amount_twd: parseAmountOrThrow(amountInput.value, '付款金額'),
               paid_date: dateInput.value,
               method: methodSelect.value || null,
               check_no: methodSelect.value === 'check' ? checkNoInput.value.trim() : null,
               check_due_date: methodSelect.value === 'check' ? checkDueInput.value : null,
-            });
+            }, { 'Idempotency-Key': idempotencyKey });
             await load();
           } catch (err) {
+            addBtn.disabled = false;
             msg.textContent = err.message || '新增付款失敗';
             msg.style.display = 'block';
           }

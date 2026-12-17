@@ -193,6 +193,8 @@ export async function render(element) {
       el('p', { style: { color: 'var(--muted)', fontSize: '12px' } },
         '調整未稅金額僅含入庫調整（數量 × 單位成本）；出庫調整成本未存快照，不列金額。'),
       el('h3', { style: { fontSize: '14px', margin: '12px 0 6px' } }, '逐商品'),
+      el('p', { style: { color: 'var(--muted)', fontSize: '12px' } },
+        '零件銷貨量含 set 組成扣料、銷退量含 set 回補，可與庫存勾稽；零件金額僅直接交易，不分攤 set 售價。'),
       data.by_product.length
         ? table(['SKU', '品名', '進貨量', '進貨未稅', '銷貨量', '銷貨未稅', '銷退量', '銷退未稅', '進退量', '進退未稅', '調整量'],
           data.by_product.map((r) => el('tr', {},

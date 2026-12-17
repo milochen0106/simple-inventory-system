@@ -259,8 +259,8 @@ test('M4 migration v13->v14: x1000 exact, stock and valuation unchanged, idempot
     seed.close();
 
     const db = openDb(file);
-    assert.equal(SCHEMA_VERSION, 14);
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 14);
+    assert.equal(SCHEMA_VERSION, 15); // v14 毫分後 Batch1 B組再升 v15（payments.statement_id）
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
     assert.equal(getProduct(db, lowId).avg_cost_milli, 30000); // 30 分 ×1000
     assert.equal(getProduct(db, partId).avg_cost_milli, 5000000);
     const landed = db.prepare(
@@ -285,8 +285,9 @@ test('M4 migration v13->v14: x1000 exact, stock and valuation unchanged, idempot
       before.parts.map((r) => [r.product_id, r.stock_qty, r.value_twd]),
     );
     assert.equal(after.total_value_twd, before.total_value_twd);
+    // 遷移鏈 v13→v14→v15：稽核含 v13→v14 毫分紀錄（最新一筆為 v15）。
     const audit = db.prepare(
-      "select note from audit_log where action = 'migrate' order by id desc",
+      "select note from audit_log where action = 'migrate' and note like '%v13→v14%' order by id desc",
     ).get();
     assert.match(audit.note, /v13→v14/);
     // 冪等：再次 migrate 不重複 ×1000。

@@ -73,8 +73,13 @@ export async function render(element, params) {
     },
   }, '⚠ 尚未設定次要（異地）備份目錄：電腦損壞或被勒索時備份會一起遺失。請設定外接硬碟或雲端同步資料夾路徑，並按「儲存設定」。');
   const lastBackupDisplay = el('span', { class: 'text-muted', style: { fontSize: '13px' } },
-    settings.last_auto_backup_at
-      ? `${settings.last_auto_backup_at}（${settings.last_auto_backup_status || ''}${settings.last_auto_backup_error ? '：' + settings.last_auto_backup_error : ''}）`
+    settings.last_auto_backup_at || settings.last_auto_backup_attempt_at
+      ? `${settings.last_auto_backup_at || '尚無成功備份'}（${settings.last_auto_backup_status || ''}`
+        + `${settings.last_auto_backup_error ? '：' + settings.last_auto_backup_error : ''}）`
+        + (settings.last_auto_backup_attempt_at
+          && settings.last_auto_backup_attempt_at !== settings.last_auto_backup_at
+          ? `；最近嘗試 ${settings.last_auto_backup_attempt_at}，失敗約 1 小時後自動重試`
+          : '')
       : '尚未自動備份');
   const saveMsg = el('span', { style: { fontSize: '13px', color: 'var(--primary)', display: 'none' } }, '已儲存');
 
@@ -308,7 +313,11 @@ export async function render(element, params) {
               lastBackupDisplay.textContent = new Date().toLocaleString('zh-TW');
               lastBackupDisplay.style.color = 'var(--ink-soft)';
               backupDirDisplay.textContent = data?.path || 'backups/';
-              await alertDialog({ title: '備份完成', message: `已備份至：${data?.path || 'backups/'}` });
+              await alertDialog({
+                title: data?.degraded ? '備份完成（降級）' : '備份完成',
+                message: `已備份至：${data?.path || 'backups/'}`
+                  + (data?.warning ? `\n警示：${data.warning}` : ''),
+              });
             } catch (err) {
               await alertDialog({ title: '備份失敗', message: err.message || '備份失敗', tone: 'error' });
             }
@@ -333,6 +342,13 @@ export async function render(element, params) {
               a.click();
               document.body.removeChild(a);
               URL.revokeObjectURL(url);
+              const backupWarning = res.headers.get('x-backup-warning');
+              if (backupWarning) {
+                await alertDialog({
+                  title: '下載完成（降級備份）',
+                  message: `警示：${decodeURIComponent(backupWarning)}`,
+                });
+              }
             } catch (err) {
               await alertDialog({ title: '下載失敗', message: err.message || '備份下載失敗', tone: 'error' });
             }
@@ -361,7 +377,11 @@ export async function render(element, params) {
                     dlg.remove();
                     try {
                       const result = await api.post('/api/settings/reset', { confirm: rebuildConfirm.value.trim() });
-                      await alertDialog({ title: '重建完成', message: `已清空營運資料。重設前備份：${result.backupPath}` });
+                      await alertDialog({
+                        title: '重建完成',
+                        message: `已清空營運資料。重設前備份：${result.backupPath}`
+                          + (result.backup_warning ? `\n警示：${result.backup_warning}` : ''),
+                      });
                       location.hash = '#/dashboard';
                     } catch (err) {
                       await alertDialog({ title: '重建失敗', message: err.message || '重建失敗', tone: 'error' });
@@ -392,6 +412,7 @@ export async function render(element, params) {
             await alertDialog({ title: '還原完成', message: result.data.legacy
               ? `已還原舊版 .db 備份，原有 ${result.data.attachments_cleared ?? 0} 份附件已清除。原資料備份：${result.data.backupPath}`
               : `還原完成，含 ${result.data.attachments_restored ?? 0} 份附件（SHA256 已驗證）。原資料備份：${result.data.backupPath}`
+                + (result.data.restore_warning ? `\n警示：${result.data.restore_warning}` : '')
                 + (result.data.pre_restore_backup_warning ? `\n警示：${result.data.pre_restore_backup_warning}` : '') });
             location.hash = '#/dashboard';
             location.reload();
@@ -437,7 +458,8 @@ export async function render(element, params) {
         ),
       ),
       el('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-        el('button', {
+        // 全量匯出（含個資）限 admin/operator，reader 不顯示（後端亦 403）。
+        ...(canWrite() ? [el('button', {
           class: 'btn btn-primary',
           onclick: async () => {
             const type = document.getElementById('csv-type').value;
@@ -457,7 +479,7 @@ export async function render(element, params) {
               await alertDialog({ title: '匯出失敗', message: err.message || '匯出失敗', tone: 'error' });
             }
           },
-        }, '匯出 CSV'),
+        }, '匯出 CSV')] : []),
         ...(canWrite() ? [el('button', {
           class: 'btn btn-ghost',
           onclick: async () => {

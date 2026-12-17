@@ -43,10 +43,24 @@ export function assertSafeZipEntryName(name) {
 }
 
 /**
+ * 條目數上限：寫入端與讀取端（還原）必須一致，否則會產生「備份成功、
+ * 還原才發現不可用」的檔案（part3 M1）。備份包條目 = 附件數 + 2
+ * （manifest + DB），故附件上限為 MAX_ZIP_ENTRIES - 2。
+ */
+export const MAX_ZIP_ENTRIES = 10000;
+
+/**
  * 建立 ZIP Buffer。entries: [{ name, data: Buffer }]。
  * 單檔與總量須小於 4 GiB（不支援 ZIP64；本系統備份規模遠低於此）。
+ * 條目數超過 MAX_ZIP_ENTRIES 直接丟錯（與 readZip 還原上限對齊）。
  */
 export function createZip(entries, { now = new Date() } = {}) {
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new AppError(
+      `備份包條目數 ${entries.length} 超過上限 ${MAX_ZIP_ENTRIES}，無法建立可還原的備份。`,
+      'BAD_REQUEST',
+    );
+  }
   const { dosDate, dosTime } = dosDateTime(now);
   const locals = [];
   const centrals = [];
@@ -123,7 +137,7 @@ export function isZipBuffer(buffer) {
  * 路徑安全、無重複、方法僅 store/deflate、未加密、CRC32 與宣告大小一致。
  */
 export function readZip(buffer, {
-  maxEntries = 10000,
+  maxEntries = MAX_ZIP_ENTRIES,
   maxTotalBytes = 2 * 1024 * 1024 * 1024,
   maxEntryBytes = 512 * 1024 * 1024,
 } = {}) {

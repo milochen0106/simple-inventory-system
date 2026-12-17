@@ -166,13 +166,14 @@ test('RF-03: mergeProducts remaps set components, sale/return snapshots and cust
   assert.equal(saleAfter.items[0].components[0].cost_twd, 400);
   assert.equal(saleAfter.header.cost_twd, 400);
 
-  // 退貨快照合併，原成本總額保留（100 + 400 = 500）
+  // Batch1 B組：連結原單銷退成本隨重播與原銷貨同步（合併後平均 133333 毫分，
+  // 退貨成本＝銷貨成本 400，不再保留合併前快照 500；存貨總值不因此灌水）。
   const retAfter = getReturn(db, ret.id);
   assert.equal(retAfter.items[0].components.length, 1);
   assert.equal(retAfter.items[0].components[0].component_product_id, master);
   assert.equal(retAfter.items[0].components[0].qty_per_set, 3);
-  assert.equal(retAfter.items[0].components[0].cost_twd, 500);
-  assert.equal(retAfter.header.cost_twd, 500);
+  assert.equal(retAfter.items[0].components[0].cost_twd, 400);
+  assert.equal(retAfter.header.cost_twd, 400);
 
   // 客戶價：主檔已有者保留主檔，否則搬移
   const prices = listCustomerPrices(db, { product_id: master });
@@ -228,10 +229,10 @@ test('RF-04: mergeProducts merges duplicate set with identical composition witho
 test('RF-12: part merge after selling/returning 3 sets keeps return unit cost per piece', () => {
   // v1.13.1 審查重大 1 重現案例。手算：
   // 主檔進 20@100 分、重複進 20@200 分；set 組成主檔×1＋重複×2；賣 3 組、退 3 組。
-  // 退貨快照成本 = 3組×1×100 + 3組×2×200 = 1500 分，總個數 3組×3個/組 = 9 個，
-  // 合併後單位成本 = 1500÷9 = 166.667 分 = 166667 毫分/個（舊公式漏除組數得 500 分）。
-  // 重播：進貨後平均 (20×100+20×200)/40 = 150 分、庫存 40；銷貨 9 個平均不變、庫存 31；
-  // 退貨 9 個@166667 毫分回補 → 平均 (31×150000+9×166667)/40 = 153750 毫分（153.75 分，約 150），庫存 40。
+  // 合併前退貨快照成本 = 3組×1×100 + 3組×2×200 = 1500 分。
+  // Batch1 B組：連結原單銷退成本隨重播與原銷貨同步。重播：進貨後平均
+  // (20×100+20×200)/40 = 150 分、庫存 40；銷貨 9 個@150、退貨 9 個@150 回補
+  // → 平均維持 150000 毫分、庫存 40，存貨總值 6000 分與合併前一致。
   const db = openDb();
   const supplierId = createParty(db, 'supplier', { name: '供應商' });
   const customerId = createParty(db, 'customer', { name: '客戶' });
@@ -269,7 +270,7 @@ test('RF-12: part merge after selling/returning 3 sets keeps return unit cost pe
   assert.equal(report.total_qty_before, report.total_qty_after);
   const masterAfter = getProduct(db, master);
   assert.equal(masterAfter.stock_qty, 40);
-  assert.equal(masterAfter.avg_cost_milli, 153750);
+  assert.equal(masterAfter.avg_cost_milli, 150000);
   assert.ok(Math.abs(masterAfter.avg_cost_milli - 150000) <= 5000, '平均成本應約 150 分');
 
   // 零件合併時 set 內同零件相加保留：主檔×1＋重複×2 = 主檔×3
@@ -288,9 +289,9 @@ test('RF-12: part merge after selling/returning 3 sets keeps return unit cost pe
   assert.equal(retAfter.items[0].components.length, 1);
   assert.equal(retAfter.items[0].components[0].component_product_id, master);
   assert.equal(retAfter.items[0].components[0].qty_per_set, 3);
-  assert.equal(retAfter.items[0].components[0].unit_cost_milli, 166667);
-  assert.equal(retAfter.items[0].components[0].cost_twd, 1500);
-  assert.equal(retAfter.header.cost_twd, 1500);
+  assert.equal(retAfter.items[0].components[0].unit_cost_milli, 150000);
+  assert.equal(retAfter.items[0].components[0].cost_twd, 1350);
+  assert.equal(retAfter.header.cost_twd, 1350);
   db.close();
 });
 

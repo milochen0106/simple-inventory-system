@@ -12,7 +12,7 @@ const INVOICE_STATUS_LABELS = { not_issued: '未開立', issued: '已開立', vo
 function csvField(value) {
   let s = value == null ? '' : String(value);
   // E4：CSV 公式注入防護（同 routes.mjs csvField）。
-  if (typeof value === 'string' && /^\s*[=+\-@]/.test(s) && !/^\s*[-+]\d+(\.\d+)?\s*$/.test(s)) {
+  if (typeof value === 'string' && /^\s*[=+\-@|]/.test(s) && !/^\s*[-+]\d+(\.\d+)?\s*$/.test(s)) {
     s = `'${s}`;
   }
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -421,7 +421,9 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
   };
   const itemQty = (itemTable, docTable, extraWhere = '', params = []) => {
     const rows = db.prepare(`
-      select i.price_unit, coalesce(sum(i.qty), 0) as qty, coalesce(sum(i.amount_twd), 0) as amount_twd
+      select i.price_unit,
+             coalesce(sum(cast(round(i.qty * 1000) as integer)), 0) as qty_milli,
+             coalesce(sum(i.amount_twd), 0) as amount_twd
         from ${itemTable} i join ${docTable} d on d.id = i.${docTable === 'purchases' ? 'purchase_id' : docTable === 'sales' ? 'sale_id' : 'return_id'}
        where d.date >= ? and d.date <= ? ${extraWhere}
        group by i.price_unit
@@ -429,7 +431,7 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
     const byUnit = { pcs: 0, set: 0 };
     let amount = 0;
     for (const row of rows) {
-      byUnit[row.price_unit] = Number(row.qty);
+      byUnit[row.price_unit] = Number(row.qty_milli) / 1000;
       amount += Number(row.amount_twd);
     }
     return { qty_pcs: byUnit.pcs, qty_set: byUnit.set, items_amount_twd: amount };
@@ -451,10 +453,10 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
   const adjustments = {
     count: adjRows.length,
     qty_in: adjRows.filter((r) => Number(r.qty_delta) > 0)
-      .reduce((sum, r) => sum + Number(r.qty_delta), 0),
+      .reduce((sum, r) => sum + qtyToMilli(Number(r.qty_delta), '數量'), 0) / 1000,
     qty_out: adjRows.filter((r) => Number(r.qty_delta) < 0)
-      .reduce((sum, r) => sum + Number(r.qty_delta), 0),
-    qty_delta: adjRows.reduce((sum, r) => sum + Number(r.qty_delta), 0),
+      .reduce((sum, r) => sum + qtyToMilli(Number(r.qty_delta), '數量'), 0) / 1000,
+    qty_delta: adjRows.reduce((sum, r) => sum + qtyToMilli(Number(r.qty_delta), '數量'), 0) / 1000,
     amount_in_twd: adjRows.filter((r) => Number(r.qty_delta) > 0)
       .reduce((sum, r) => sum + costCentsFromMilli(Number(r.qty_delta), Number(r.unit_cost_milli ?? 0)), 0),
     amount_out_twd: null,
@@ -468,8 +470,8 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
         product_id: Number(row.product_id), sku: row.sku, name: row.name,
         spec: row.spec, product_type: row.product_type,
         purchase_qty: 0, purchase_amount_twd: 0,
-        sales_qty: 0, sales_amount_twd: 0,
-        sales_return_qty: 0, sales_return_amount_twd: 0,
+        sales_qty: 0, sales_amount_twd: 0, sales_component_qty: 0,
+        sales_return_qty: 0, sales_return_amount_twd: 0, sales_return_component_qty: 0,
         purchase_return_qty: 0, purchase_return_amount_twd: 0,
         adjustment_qty_delta: 0,
       });
@@ -480,7 +482,8 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
     const fk = docTable === 'purchases' ? 'purchase_id' : docTable === 'sales' ? 'sale_id' : 'return_id';
     const rows = db.prepare(`
       select p.id as product_id, p.sku, p.name, p.spec, p.product_type,
-             coalesce(sum(i.qty), 0) as qty, coalesce(sum(i.amount_twd), 0) as amount_twd
+             coalesce(sum(cast(round(i.qty * 1000) as integer)), 0) as qty_milli,
+             coalesce(sum(i.amount_twd), 0) as amount_twd
         from ${itemTable} i
         join ${docTable} d on d.id = i.${fk}
         join products p on p.id = i.product_id
@@ -489,7 +492,7 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
     `).all(period.from, period.to);
     for (const row of rows) {
       const entry = ensure(row);
-      entry[qtyKey] += Number(row.qty);
+      entry[qtyKey] += Number(row.qty_milli) / 1000;
       entry[amountKey] += Number(row.amount_twd);
     }
   };
@@ -497,13 +500,44 @@ export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
   productItems('sale_items', 'sales', 'sales_qty', 'sales_amount_twd');
   productItems('return_items', 'returns', 'sales_return_qty', 'sales_return_amount_twd', "and d.type = 'sales_return'");
   productItems('return_items', 'returns', 'purchase_return_qty', 'purchase_return_amount_twd', "and d.type = 'purchase_return'");
+  // set 零件扣料/回補（Batch1 B組）：零件列銷貨量含 set 組成扣料、銷退量含
+  // set 回補，逐商品量才能與庫存勾稽（進−銷＋銷退−進退±調整＝期末變化）。
+  // 金額不分攤 set 售價至零件（避免與 set 列重複計），零件金額僅直接交易；
+  // 扣料/回補量另列 sales_component_qty / sales_return_component_qty 揭露。
+  const componentQty = (componentTable, itemTable, docTable, fk, qtyKey, componentKey, extraWhere = '') => {
+    const rows = db.prepare(`
+      select p.id as product_id, p.sku, p.name, p.spec, p.product_type,
+             coalesce(sum(
+               (cast(round(i.qty * 1000) as integer)
+                * cast(round(c.qty_per_set * 1000) as integer)) / 1000
+             ), 0) as qty_milli
+        from ${componentTable} c
+        join ${itemTable} i on i.id = c.${itemTable === 'sale_items' ? 'sale_item_id' : 'return_item_id'}
+        join ${docTable} d on d.id = i.${fk}
+        join products p on p.id = c.component_product_id
+       where d.date >= ? and d.date <= ? ${extraWhere}
+       group by p.id
+    `).all(period.from, period.to);
+    for (const row of rows) {
+      const entry = ensure(row);
+      entry[qtyKey] += Number(row.qty_milli) / 1000;
+      entry[componentKey] += Number(row.qty_milli) / 1000;
+    }
+  };
+  componentQty('sale_item_components', 'sale_items', 'sales', 'sale_id',
+    'sales_qty', 'sales_component_qty');
+  componentQty('return_item_components', 'return_items', 'returns', 'return_id',
+    'sales_return_qty', 'sales_return_component_qty', "and d.type = 'sales_return'");
+
   const adjByProduct = db.prepare(`
     select p.id as product_id, p.sku, p.name, p.spec, p.product_type,
-           coalesce(sum(a.qty_delta), 0) as qty_delta
+           coalesce(sum(cast(round(a.qty_delta * 1000) as integer)), 0) as qty_delta_milli
       from inventory_adjustments a join products p on p.id = a.product_id
      where a.date >= ? and a.date <= ? group by p.id
   `).all(period.from, period.to);
-  for (const row of adjByProduct) ensure(row).adjustment_qty_delta += Number(row.qty_delta);
+  for (const row of adjByProduct) {
+    ensure(row).adjustment_qty_delta += Number(row.qty_delta_milli) / 1000;
+  }
 
   return {
     period,
@@ -540,9 +574,10 @@ export function inventoryFlowCsv(db, { from = '', to = '', maskPurchases = false
       purchaseMoney(flow.adjustments.amount_in_twd), '', '',
     ]),
     '# 調整未稅金額僅含入庫調整（qty>0 × 單位成本）；出庫調整成本未存快照，不列金額。',
+    '# 零件銷貨量含 set 組成扣料、銷退量含 set 回補（另列兩欄揭露）；零件金額僅直接交易，不分攤 set 售價。',
     '[逐商品]',
     csvLine(['SKU', '品名', '規格', '類型', '進貨量', '進貨未稅', '銷貨量', '銷貨未稅',
-      '銷退量', '銷退未稅', '進退量', '進退未稅', '調整量']),
+      '銷退量', '銷退未稅', '進退量', '進退未稅', '調整量', '銷貨含set扣料量', '銷退含set回補量']),
     ...flow.by_product.map((r) => csvLine([
       r.sku ?? '', r.name, r.spec ?? '', r.product_type,
       r.purchase_qty, purchaseMoney(r.purchase_amount_twd),
@@ -550,6 +585,7 @@ export function inventoryFlowCsv(db, { from = '', to = '', maskPurchases = false
       r.sales_return_qty, yuan(r.sales_return_amount_twd),
       r.purchase_return_qty, purchaseMoney(r.purchase_return_amount_twd),
       r.adjustment_qty_delta,
+      r.sales_component_qty ?? 0, r.sales_return_component_qty ?? 0,
     ])),
   ];
   return lines.join('\r\n');

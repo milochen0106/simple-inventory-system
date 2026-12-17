@@ -63,7 +63,12 @@ export function listPayments(db, docType, docId) {
     .map((row) => ({ ...row, method_label: paymentMethodLabel(row.method) }));
 }
 
-export function addPayment(db, docType, docId, data = {}) {
+/**
+ * 建立收付款。statement_id（對帳單結清來源）僅供系統內部路徑以第三參數
+ * opts 傳入，刻意不讀 data.statement_id，避免 API 呼叫端偽造來源標記
+ * 使手動付款在對帳單作廢時被誤刪（或反之逃避刪除守衛）。
+ */
+export function addPayment(db, docType, docId, data = {}, { statement_id = null } = {}) {
   return tx(db, () => {
     const doc = docRow(db, docType, docId);
     const amount = data.amount_twd;
@@ -81,14 +86,19 @@ export function addPayment(db, docType, docId, data = {}) {
       methodInfo.original_method ? `方式（原始）：${methodInfo.original_method}` : null,
       data.note ? String(data.note) : null,
     ].filter(Boolean);
+    if (statement_id != null
+      && !db.prepare('select id from statements where id = ?').get(statement_id)) {
+      throw new AppError(`找不到來源對帳單（id：${statement_id}）`, 'NOT_FOUND', { statement_id });
+    }
     const result = db.prepare(
       `insert into payments (doc_type, doc_id, amount_twd, paid_date, method,
-              check_no, check_due_date, check_cleared, note, created_at, created_by)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              check_no, check_due_date, check_cleared, note, statement_id, created_at, created_by)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(docType, docId, amount, paidDate,
       methodInfo.method, methodInfo.check_no, methodInfo.check_due_date,
       methodInfo.check_cleared,
       noteParts.length ? noteParts.join('；') : null,
+      statement_id ?? null,
       nowIso(), data.created_by ?? getAuthUserId() ?? null);
     const id = Number(result.lastInsertRowid);
     const summary = syncDocPayment(db, docType, docId);
@@ -98,10 +108,36 @@ export function addPayment(db, docType, docId, data = {}) {
   });
 }
 
-export function deletePayment(db, paymentId) {
+/**
+ * 刪除收付款。系統建立的連結付款不可單獨刪除，否則與來源單據脫鉤：
+ * - 退貨沖抵付款（returns.offset_payment_id 指向）：請改刪退貨單連帶移除。
+ * - 對帳單結清付款（payments.statement_id 非空）：請改作廢對帳單連帶撤銷。
+ * 內部連帶刪除路徑（刪退貨單）以 opts.allowLinked 明確放行。
+ */
+export function deletePayment(db, paymentId, { allowLinked = false } = {}) {
   return tx(db, () => {
     const payment = db.prepare('select * from payments where id = ?').get(paymentId);
     if (!payment) throw new AppError(`找不到付款紀錄（id：${paymentId}）`, 'NOT_FOUND', { id: paymentId });
+    if (!allowLinked) {
+      const offsetReturn = db.prepare(
+        'select doc_no from returns where offset_payment_id = ? order by id limit 1',
+      ).get(paymentId);
+      if (offsetReturn) {
+        throw new AppError(
+          `此筆為退貨沖抵付款（退貨單 ${offsetReturn.doc_no}），不可單獨刪除；如需撤銷請由管理者刪除該退貨單，沖抵將連帶移除。`,
+          'CONFLICT',
+          { id: paymentId, return_doc_no: offsetReturn.doc_no },
+        );
+      }
+      if (payment.statement_id != null) {
+        const stmt = db.prepare('select doc_no from statements where id = ?').get(payment.statement_id);
+        throw new AppError(
+          `此筆為對帳單結清付款（對帳單 ${stmt?.doc_no ?? payment.statement_id}），不可單獨刪除；如需撤銷請作廢該對帳單，結清付款將連帶移除。`,
+          'CONFLICT',
+          { id: paymentId, statement_id: payment.statement_id, statement_doc_no: stmt?.doc_no ?? null },
+        );
+      }
+    }
     assertNotClosed(db, payment.paid_date, payment.doc_type === 'purchase' ? '付款' : '收款');
     db.prepare('delete from payments where id = ?').run(paymentId);
     const summary = syncDocPayment(db, payment.doc_type, payment.doc_id);

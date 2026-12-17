@@ -14,6 +14,7 @@ import { addPayment, deletePayment } from './payments.mjs';
 import { normalizeTaxRate } from './tax-rate.mjs';
 import { normalizeInvoiceDate } from './invoice.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
+import { getAuthUser } from '../auth-context.mjs';
 
 const TYPES = {
   sales_return: { partyKind: 'customer', docTable: 'sales', itemTable: 'sale_items', partyColumn: 'customer_id', paymentType: 'sale', label: '銷貨退貨' },
@@ -284,12 +285,14 @@ function assertReturnQtyWithinOriginal(db, type, original, items) {
         { product_id: item.product_id, original_doc_no: original.doc_no },
       );
     }
+    // 數量以千分位整數加總（cast(round(qty*1000))），避免 REAL 浮點
+    // 0.1+0.2=0.30000000000000004 被 qtyToMilli 誤判超過 3 位小數。
     const already = db.prepare(`
-      select coalesce(sum(ri.qty), 0) as qty
+      select coalesce(sum(cast(round(ri.qty * 1000) as integer)), 0) as qty_milli
         from returns r join return_items ri on ri.return_id = r.id
        where r.type = ? and r.original_doc_id = ? and ri.product_id = ?
     `).get(type, original.id, item.product_id);
-    const alreadyMilli = qtyToMilli(Number(already.qty), '數量');
+    const alreadyMilli = Number(already.qty_milli);
     const returnableMilli = item.original_qty_milli - alreadyMilli;
     if (item.qty_milli > returnableMilli) {
       throw new AppError(
@@ -328,6 +331,98 @@ function assertPurchaseReturnStock(db, items) {
   }
 }
 
+/**
+ * 無原單退貨護欄（Batch1 B組，審查 B-02）。
+ *
+ * 預設規則（銷退與進退皆同）：
+ * - 一律須填 anomaly_note 說明原因（警示留痕，寫入稽核），無備註回
+ *   409 ANOMALY_CONFIRM_REQUIRED，前端跳警示確認後帶備註重送。
+ * - operator 僅可在「歷史上限」內建立：累計退貨量（同對象同商品，
+ *   含已連結原單者）不得超過退貨日（含）前與該對象的歷史交易量，
+ *   且退貨單價不得超過歷史最高交易單價。金額上限由數量×單價上限自然形成。
+ * - 超過歷史上限（例：系統上線前歷史單據補登、原單不在系統內）僅限
+ *   admin，且仍須備註；稽核標記 admin_override。
+ * - 無登入上下文（CLI/種子/測試等內部路徑）視為受信任的 admin 等級；
+ *   API 路徑恆有登入使用者，reader 另由路由擋下寫入。
+ */
+function assertNoOriginalReturnAllowed(db, cfg, data, party, items, date) {
+  const anomaly = {
+    code: 'NO_ORIGINAL_RETURN',
+    label: '無原單退貨',
+    message: `${cfg.label}未連結原單據，無法自動核對可退數量與單價`,
+  };
+  const note = typeof data.anomaly_note === 'string' ? data.anomaly_note.trim() : '';
+  if (!note) {
+    throw new AppError(
+      '偵測到需確認事項（無原單退貨），請確認並填寫備註後再送出。',
+      'ANOMALY_CONFIRM_REQUIRED',
+      { code: 'ANOMALY_CONFIRM_REQUIRED', anomalies: [anomaly] },
+    );
+  }
+  const fk = cfg.docTable === 'sales' ? 'sale_id' : 'purchase_id';
+  const byProduct = new Map();
+  for (const item of items) {
+    const entry = byProduct.get(item.product_id) ?? {
+      product_id: item.product_id, product_name: item.product_name,
+      qty_milli: 0, max_unit_price_twd: 0,
+    };
+    entry.qty_milli += item.qty_milli;
+    entry.max_unit_price_twd = Math.max(entry.max_unit_price_twd, item.unit_price_twd);
+    byProduct.set(item.product_id, entry);
+  }
+  const caps = [];
+  const exceeded = [];
+  for (const entry of byProduct.values()) {
+    const traded = db.prepare(`
+      select coalesce(sum(cast(round(i.qty * 1000) as integer)), 0) as qty_milli,
+             max(i.unit_price_twd) as max_unit_price_twd
+        from ${cfg.itemTable} i
+        join ${cfg.docTable} d on d.id = i.${fk}
+       where d.${cfg.partyColumn} = ? and i.product_id = ? and d.date <= ?
+    `).get(party.id, entry.product_id, date);
+    const prior = db.prepare(`
+      select coalesce(sum(cast(round(ri.qty * 1000) as integer)), 0) as qty_milli
+        from returns r join return_items ri on ri.return_id = r.id
+       where r.type = ? and r.party_id = ? and ri.product_id = ?
+    `).get(data.type, party.id, entry.product_id);
+    const historyReturnableMilli = Number(traded.qty_milli) - Number(prior.qty_milli);
+    const historyMaxPrice = traded.max_unit_price_twd == null
+      ? null : Number(traded.max_unit_price_twd);
+    const cap = {
+      product_id: entry.product_id,
+      product_name: entry.product_name,
+      requested_qty: entry.qty_milli / 1000,
+      history_returnable_qty: Math.max(historyReturnableMilli, 0) / 1000,
+      unit_price_twd: entry.max_unit_price_twd,
+      history_max_unit_price_twd: historyMaxPrice,
+    };
+    caps.push(cap);
+    const reasons = [];
+    if (entry.qty_milli > historyReturnableMilli) reasons.push('qty');
+    if (historyMaxPrice == null || entry.max_unit_price_twd > historyMaxPrice) reasons.push('price');
+    if (reasons.length) exceeded.push({ ...cap, reasons });
+  }
+  const role = getAuthUser()?.role ?? 'admin';
+  if (exceeded.length && role !== 'admin') {
+    const detail = exceeded.map((e) => {
+      const parts = [];
+      if (e.reasons.includes('qty')) {
+        parts.push(`退貨量 ${e.requested_qty} 超過與該對象歷史可退量 ${e.history_returnable_qty}`);
+      }
+      if (e.reasons.includes('price')) {
+        parts.push(`單價 ${e.unit_price_twd} 分超過歷史最高交易單價 ${e.history_max_unit_price_twd ?? '（無歷史交易）'} 分`);
+      }
+      return `商品「${e.product_name}」${parts.join('、')}`;
+    }).join('；');
+    throw new AppError(
+      `無原單退貨超過歷史上限，僅管理者可建立：${detail}。請連結原單據，或請管理者核對後建立。`,
+      'FORBIDDEN',
+      { code: 'NO_ORIGINAL_RETURN_LIMIT', exceeded },
+    );
+  }
+  return { anomaly, note, caps, exceeded, admin_override: exceeded.length > 0 };
+}
+
 export function createReturn(db, payload = {}) {
   const data = payload ?? {};
   return tx(db, () => {
@@ -358,6 +453,10 @@ export function createReturn(db, payload = {}) {
     // 進貨退貨先查現有庫存（D9-T3 訊息列現有庫存），再查累計可退數量。
     if (data.type === 'purchase_return') assertPurchaseReturnStock(db, items);
     assertReturnQtyWithinOriginal(db, data.type, original, items);
+    // 無原單退貨護欄：警示備註必填＋歷史量/價上限（超限僅 admin）。
+    const noOriginal = original
+      ? null
+      : assertNoOriginalReturnAllowed(db, cfg, data, party, items, date);
 
     const subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
     const tax = taxOf(subtotal, taxRate);
@@ -423,7 +522,26 @@ export function createReturn(db, payload = {}) {
       }
     }
 
-    writeAudit(db, { action: 'create', table: 'returns', recordId: id, after: getReturn(db, id), note: anomalyAuditNote(data) });
+    const auditNotes = [];
+    if (noOriginal) {
+      const capText = noOriginal.caps.map((c) => `「${c.product_name}」退 ${c.requested_qty}`
+        + `（歷史可退 ${c.history_returnable_qty}、單價 ${c.unit_price_twd} 分`
+        + `／歷史最高 ${c.history_max_unit_price_twd ?? '無'} 分）`).join('；');
+      auditNotes.push(
+        `無原單退貨警示確認${noOriginal.admin_override ? '（管理者超歷史上限放行）' : ''}：${capText}；備註：${noOriginal.note}`,
+      );
+    }
+    // 路由層異常清單若已含 NO_ORIGINAL_RETURN，避免與上方留痕重複。
+    const otherAnomalyNote = anomalyAuditNote({
+      ...data,
+      anomalies: (Array.isArray(data.anomalies) ? data.anomalies : [])
+        .filter((a) => a.code !== 'NO_ORIGINAL_RETURN'),
+    });
+    if (otherAnomalyNote) auditNotes.push(otherAnomalyNote);
+    writeAudit(db, {
+      action: 'create', table: 'returns', recordId: id, after: getReturn(db, id),
+      note: auditNotes.length ? auditNotes.join('；') : null,
+    });
     const created = getReturn(db, id);
     // E5：退貨單價與原單價不同時回警示（不阻擋，詳情亦標示價差）。
     const priceWarnings = items
@@ -443,6 +561,12 @@ export function createReturn(db, payload = {}) {
       offset_amount_twd: offsetAmount,
       pending_amount_twd: Number(created.header.pending_amount_twd),
       price_warnings: priceWarnings,
+      ...(noOriginal ? {
+        no_original_return: {
+          history_caps: noOriginal.caps,
+          admin_override: noOriginal.admin_override,
+        },
+      } : {}),
     };
   });
 }
@@ -590,7 +714,8 @@ export function deleteReturn(db, id) {
 
     if (header.offset_payment_id) {
       const payment = db.prepare('select id from payments where id = ?').get(header.offset_payment_id);
-      if (payment) deletePayment(db, payment.id);
+      // 連帶刪除：沖抵付款單獨刪除被 deletePayment 守衛擋下，刪退貨單時明確放行。
+      if (payment) deletePayment(db, payment.id, { allowLinked: true });
     }
     writeAudit(db, { action: 'delete', table: 'returns', recordId: id, before, after: null });
     const productIds = returnItemStockProductIds(before.items);
@@ -619,7 +744,9 @@ export function assertNoLinkedReturns(db, type, originalDocId, actionLabel = '�
 /** 編輯原單明細後，累計退貨數量不得超過新明細數量。 */
 export function assertReturnsWithinItems(db, type, originalDocId, items) {
   const returned = db.prepare(`
-    select ri.product_id, coalesce(sum(ri.qty), 0) as qty, p.name as product_name
+    select ri.product_id,
+           coalesce(sum(cast(round(ri.qty * 1000) as integer)), 0) as qty_milli,
+           p.name as product_name
       from returns r
       join return_items ri on ri.return_id = r.id
       join products p on p.id = ri.product_id
@@ -632,7 +759,7 @@ export function assertReturnsWithinItems(db, type, originalDocId, items) {
     newQty.set(item.product_id, (newQty.get(item.product_id) ?? 0) + qtyToMilli(Number(item.qty), '數量'));
   }
   for (const row of returned) {
-    const returnedMilli = qtyToMilli(Number(row.qty), '數量');
+    const returnedMilli = Number(row.qty_milli);
     if (returnedMilli > (newQty.get(row.product_id) ?? 0)) {
       throw new AppError(
         `商品「${row.product_name}」已退貨 ${returnedMilli / 1000} 個，修改後原單數量不足，請先處理退貨單。`,
