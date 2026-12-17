@@ -7,7 +7,10 @@
 
 import { AppError } from '../errors.mjs';
 import { tx, writeAudit } from '../db.mjs';
-import { backupDbWithReport, getBackupSettings, pruneBackups, resetDb, resolveBackupDir, restoreDb, runAutoBackup } from '../backup.mjs';
+import {
+  MAX_RESTORE_BYTES, RESTORE_LIMIT_MESSAGE, backupDbWithReport, getBackupSettings,
+  pruneBackups, resetDb, resolveBackupDir, restoreDb, runAutoBackup,
+} from '../backup.mjs';
 import { normalizeTaxRate } from '../repo/tax-rate.mjs';
 import { isValidTaxId } from '../repo/tax-id.mjs';
 import { normalizeInvoiceNo } from '../repo/invoice.mjs';
@@ -19,7 +22,7 @@ import { decimalPlaces } from '../../shared/domain.mjs';
 import { MAX_ATTACHMENT_BYTES } from '../attachment-store.mjs';
 import {
   assertAnomaliesConfirmed, assertSaleConfirmed, closePeriod, defaultCloseThrough,
-  getPeriodClose, reopenPeriod,
+  detectAnomalies, getPeriodClose, reopenPeriod,
 } from '../repo/controls.mjs';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
@@ -154,11 +157,41 @@ function csvRows(db, r, type, parsed) {
         : ['doc_no', 'date', 'customer_name', 'tax_rate', 'product_name', 'qty', 'unit_price_twd'];
   const missing = required.filter((header) => !parsed.headers.includes(header));
   if (missing.length) throw new AppError(`CSV 缺少必要欄位：${missing.join(', ')}`, 'BAD_REQUEST');
+  // B-11：預覽即標示超限文字欄位（與後端建立上限一致，避免預覽 ready、匯入才 error）。
+  const assertCsvText = (value, label, max) => {
+    if (value != null && String(value).length > max) {
+      throw new Error(`${label}不可超過 ${max} 字元（目前 ${String(value).length} 字元）`);
+    }
+  };
   if (['products', 'suppliers', 'customers'].includes(type)) {
+    // B-10：預載既有鍵集合，逐列 O(1) 查表（原 upper(sku)=?/norm_key=? 逐列全表掃描）。
+    const existingSkus = new Set();
+    const existingNormKeys = new Set();
+    const existingNames = new Set();
+    if (type === 'products') {
+      for (const p of db.prepare('select sku, norm_key from products').all()) {
+        if (p.sku) existingSkus.add(String(p.sku).toUpperCase());
+        if (p.norm_key) existingNormKeys.add(p.norm_key);
+      }
+    } else {
+      for (const p of db.prepare(`select name from ${type}`).all()) existingNames.add(p.name);
+    }
     const seen = new Set();
     for (const [index, row] of parsed.rows.entries()) {
       try {
         if (!row.name?.trim()) throw new Error('名稱不可空白');
+        assertCsvText(row.name.trim(), '名稱', 200);
+        assertCsvText(row.note, '備註', 2000);
+        if (type === 'products') {
+          assertCsvText(row.spec, '規格', 200);
+          assertCsvText(row.material, '材質', 200);
+        } else {
+          assertCsvText(row.contact, '聯絡人', 100);
+          assertCsvText(row.phone, '電話', 50);
+          assertCsvText(row.mobile, '手機', 50);
+          assertCsvText(row.fax, '傳真', 50);
+          assertCsvText(row.address, '地址', 500);
+        }
         if ((type === 'suppliers' || type === 'customers') && row.tax_id?.trim() && !isValidTaxId(row.tax_id.trim())) {
           throw new Error(`統一編號「${row.tax_id.trim()}」檢核不通過，請確認`);
         }
@@ -182,10 +215,10 @@ function csvRows(db, r, type, parsed) {
           // D7：CSV 匯入以 SKU 為主鍵；SKU 缺失時才以正規化鍵 (name, spec, material) 判斷。
           const sku = typeof row.sku === 'string' && row.sku.trim() ? row.sku.trim().toUpperCase() : '';
           duplicate = sku
-            ? db.prepare('select id from products where upper(sku) = ?').get(sku)
-            : db.prepare('select id from products where norm_key = ?').get(r.normalizeProductKey(row.name.trim(), row.spec ?? '', row.material ?? ''));
+            ? existingSkus.has(sku)
+            : existingNormKeys.has(r.normalizeProductKey(row.name.trim(), row.spec ?? '', row.material ?? ''));
         }
-        else duplicate = db.prepare(`select id from ${type} where name=?`).get(row.name.trim());
+        else duplicate = existingNames.has(row.name.trim());
         const key = type === 'products' ? (row.sku?.trim() ? `sku:${row.sku.trim().toUpperCase()}` : `key:${r.normalizeProductKey(row.name.trim(), row.spec ?? '', row.material ?? '')}`) : row.name.trim();
         const repeatedInFile = seen.has(key);
         seen.add(key);
@@ -238,6 +271,43 @@ function csvRows(db, r, type, parsed) {
     }
     return out;
   }
+  // 交易單（進貨/銷貨）：B-10 預載來源單號、往來對象、發票號、商品鍵與 set 組成數。
+  const table = type;
+  const partyTable = type === 'purchases' ? 'suppliers' : 'customers';
+  const existingSources = new Set();
+  const invoiceColumn = type === 'purchases' ? 'supplier_invoice_no' : 'invoice_no';
+  const existingInvoices = new Map();
+  for (const doc of db.prepare(`select doc_no, source_doc_no, ${invoiceColumn} as invoice_no from ${table}`).all()) {
+    if (doc.doc_no) existingSources.add(doc.doc_no);
+    if (doc.source_doc_no) existingSources.add(doc.source_doc_no);
+    if (doc.invoice_no && !existingInvoices.has(doc.invoice_no)) {
+      existingInvoices.set(doc.invoice_no, doc.doc_no);
+    }
+  }
+  const partiesByName = new Map();
+  for (const party of db.prepare(`select id, name from ${partyTable}`).all()) {
+    if (!partiesByName.has(party.name)) partiesByName.set(party.name, []);
+    partiesByName.get(party.name).push(party);
+  }
+  const productsBySku = new Map();
+  const productsByNormKey = new Map();
+  for (const product of db.prepare('select id, name, sku, norm_key, product_type from products order by id').all()) {
+    if (product.sku) {
+      const skuKey = String(product.sku).toUpperCase();
+      if (!productsBySku.has(skuKey)) productsBySku.set(skuKey, []);
+      productsBySku.get(skuKey).push(product);
+    }
+    if (product.norm_key) {
+      if (!productsByNormKey.has(product.norm_key)) productsByNormKey.set(product.norm_key, []);
+      productsByNormKey.get(product.norm_key).push(product);
+    }
+  }
+  const setComponentCounts = new Map();
+  for (const row of db.prepare(
+    'select set_product_id, count(*) as c from set_components group by set_product_id',
+  ).all()) {
+    setComponentCounts.set(Number(row.set_product_id), Number(row.c));
+  }
   const groups = new Map();
   parsed.rows.forEach((row, index) => {
     const source = String(row.source_doc_no || row.doc_no || '').trim();
@@ -247,32 +317,31 @@ function csvRows(db, r, type, parsed) {
   });
   for (const [source, rows] of groups) {
     try {
-      const table = type;
-      const existing = db.prepare(`select id from ${table} where doc_no=? or source_doc_no=?`).get(source, source);
-      if (existing) { rows.forEach((row) => out.push({ row: row._row, status: 'skip', reason: '來源單號已匯入', source_doc_no: source })); continue; }
+      if (existingSources.has(source)) { rows.forEach((row) => out.push({ row: row._row, status: 'skip', reason: '來源單號已匯入', source_doc_no: source })); continue; }
       if (rows.some((row) => !row.product_name?.trim() || !(Number(row.qty) > 0))) throw new Error('品項名稱與正數數量為必填');
       const partyName = type === 'purchases' ? rows[0].supplier_name : rows[0].customer_name;
-      const partyTable = type === 'purchases' ? 'suppliers' : 'customers';
-      const party = db.prepare(`select id from ${partyTable} where name=?`).get(partyName);
+      const partyRows = partiesByName.get(partyName) ?? [];
+      const party = partyRows[0];
       if (!party) throw new Error(`找不到${type === 'purchases' ? '供應商' : '客戶'}「${partyName}」`);
-      if (Number(db.prepare(`select count(*) c from ${partyTable} where name=?`).get(partyName)?.c) !== 1) throw new Error('往來對象名稱不唯一，請先清理重複主檔');
+      if (partyRows.length !== 1) throw new Error('往來對象名稱不唯一，請先清理重複主檔');
       const invoiceRaw = type === 'purchases' ? rows[0].supplier_invoice_no : rows[0].invoice_no;
       if (invoiceRaw?.trim()) {
         const invoiceNo = normalizeInvoiceNo(invoiceRaw, type === 'purchases' ? '供應商發票號碼' : '發票號碼');
-        const column = type === 'purchases' ? 'supplier_invoice_no' : 'invoice_no';
-        const dup = db.prepare(`select doc_no from ${table} where ${column} = ?`).get(invoiceNo);
-        if (dup) throw new Error(`發票號碼 ${invoiceNo} 已登錄於單據 ${dup.doc_no}，不可重複登錄`);
+        const dupDocNo = existingInvoices.get(invoiceNo);
+        if (dupDocNo) throw new Error(`發票號碼 ${invoiceNo} 已登錄於單據 ${dupDocNo}，不可重複登錄`);
       }
       if (type === 'sales' && rows[0].invoice_status?.trim()
         && !['not_issued', 'issued', 'void'].includes(rows[0].invoice_status.trim())) {
         throw new Error('發票狀態 invoice_status 須為 not_issued、issued 或 void');
       }
+      assertCsvText(rows[0].note, '備註', 2000);
+      const anomalyItems = [];
       for (const row of rows) {
         // D7：有 product_sku 欄位時以 SKU 為主鍵；否則以正規化鍵 (name, spec, material) 查找。
         const rowSku = typeof row.product_sku === 'string' && row.product_sku.trim() ? row.product_sku.trim().toUpperCase() : '';
         const productRows = rowSku
-          ? db.prepare('select id from products where upper(sku) = ?').all(rowSku)
-          : db.prepare('select id from products where norm_key = ?').all(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? ''));
+          ? (productsBySku.get(rowSku) ?? [])
+          : (productsByNormKey.get(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? '')) ?? []);
         const product = productRows[0];
         if (!product) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」（規格/材質需完全相同）`);
         if (productRows.length !== 1) throw new Error(`商品「${row.product_name}」規格/材質有重複主檔`);
@@ -280,22 +349,51 @@ function csvRows(db, r, type, parsed) {
         if (type === 'purchases' && row.import_mode && !['overseas', 'local'].includes(row.import_mode)) throw new Error('進貨模式 import_mode 須為 overseas 或 local');
         const unit = row.price_unit || 'pcs';
         if (!['pcs', 'set'].includes(unit)) throw new Error(`第 ${row._row} 列計價單位「${unit}」不正確，僅 pcs 或 set（100pcs 已移除）`);
-        const prod = db.prepare('select name, product_type from products where id = ?').get(product.id);
+        const prod = product;
         if (type === 'purchases' && (unit !== 'pcs' || prod?.product_type === 'set')) {
           throw new Error(`商品「${prod?.name ?? row.product_name}」是 set 套件或非 pcs，進貨只能進零件（pcs）`);
         }
         if (type === 'sales') {
           const expected = prod?.product_type === 'set' ? 'set' : 'pcs';
           if (unit !== expected) throw new Error(`商品「${prod?.name ?? row.product_name}」計價單位應為 ${expected}`);
-          if (prod?.product_type === 'set') {
-            const count = Number(db.prepare('select count(*) as c from set_components where set_product_id = ?').get(product.id).c);
-            if (count === 0) throw new Error(`set「${prod.name}」未定義組成零件，請先於商品主檔維護組成`);
+          if (prod?.product_type === 'set' && (setComponentCounts.get(Number(product.id)) ?? 0) === 0) {
+            throw new Error(`set「${prod.name}」未定義組成零件，請先於商品主檔維護組成`);
           }
         }
         const num = Number(row.unit_price_twd);
         if (!Number.isInteger(num) || num < 0) throw new Error(`第 ${row._row} 列單價須為非負整數分`);
+        assertCsvText(row.item_note, '明細備註', 2000);
+        anomalyItems.push({
+          product_id: product.id, qty: Number(row.qty),
+          price_unit: unit, unit_price_twd: num,
+        });
       }
-      rows.forEach((row) => out.push({ row: row._row, status: 'ready', reason: '', source_doc_no: source }));
+      // B-09：預覽標示異常（補登舊單/未來日期/0 元/低於成本），比照手動建單偵測；
+      // confirm 時有異常列須填匯入備註並寫稽核（見 import 路由）。
+      const anomalies = detectAnomalies(db, type === 'purchases' ? 'purchase' : 'sale', {
+        date: rows[0].date,
+        customer_id: type === 'sales' ? party.id : null,
+        import_mode: rows[0].import_mode,
+        customs_duty_twd: Number(rows[0].customs_duty_twd || 0),
+        items: anomalyItems,
+      });
+      if (type === 'purchases') {
+        anomalyItems.forEach((item, index) => {
+          if (item.unit_price_twd === 0) {
+            anomalies.push({
+              code: 'ZERO_AMOUNT_PURCHASE',
+              label: '0 元進貨',
+              message: `第 ${index + 1} 列商品單價為 0 元`,
+              index: index + 1,
+              product_id: item.product_id,
+            });
+          }
+        });
+      }
+      rows.forEach((row) => out.push({
+        row: row._row, status: 'ready', reason: '', source_doc_no: source,
+        ...(anomalies.length ? { anomalies } : {}),
+      }));
     } catch (err) { rows.forEach((row) => out.push({ row: row._row, status: 'error', reason: err.message, source_doc_no: source })); }
   }
   return out.sort((a, b) => a.row - b.row);
@@ -667,10 +765,24 @@ function maskReturnsForReader(req, data) {
   return maskCosts(maskOne(data));
 }
 
+/** reader 主檔個資遮蔽：聯絡人/電話/手機/傳真/地址/統編/email 設 null（名稱與營運數字保留）。 */
+const PARTY_PII_FIELDS = ['contact', 'phone', 'mobile', 'fax', 'address', 'tax_id', 'email'];
+function maskPartyPiiForReader(req, data) {
+  if (req.user?.role !== 'reader') return data;
+  const maskOne = (row) => {
+    if (!row || typeof row !== 'object') return row;
+    const out = { ...row };
+    for (const field of PARTY_PII_FIELDS) if (field in out) out[field] = null;
+    return out;
+  };
+  return Array.isArray(data) ? data.map(maskOne) : maskOne(data);
+}
+
 /** B-01/M-2：reader 遮蔽供應商金額統計（累計應付/本月進貨/逾期），筆數保留。 */
 const SUPPLIER_AMOUNT_FIELDS = [
   'total_cents', 'unpaid_cents', 'this_month_total',
   'last_month_unreceived', 'this_month_received', 'overdue_cents',
+  'notes_cents', 'notes_overdue_cents', 'exposure_cents',
 ];
 function maskSupplierForReader(req, data) {
   if (req.user?.role !== 'reader') return data;
@@ -692,7 +804,13 @@ function maskStatementForReader(req, data, knownType = null) {
   if (req.user?.role !== 'reader' || !data || typeof data !== 'object') return data;
   // preview 的 header 無 type，由呼叫端傳入查詢的 type。
   const type = knownType ?? data.header?.type ?? data.type;
-  if (type !== 'supplier') return data;
+  if (type !== 'supplier') {
+    // 客戶對帳單金額 reader 本可見，但 party 個資比照主檔遮蔽。
+    return {
+      ...data,
+      header: { ...data.header, party: maskPartyPiiForReader(req, data.header?.party) },
+    };
+  }
   const nullFields = (row, fields) => {
     if (!row || typeof row !== 'object') return row;
     const out = { ...row };
@@ -703,7 +821,7 @@ function maskStatementForReader(req, data, knownType = null) {
     ...data,
     header: {
       ...data.header,
-      party: maskSupplierForReader(req, data.header?.party),
+      party: maskPartyPiiForReader(req, maskSupplierForReader(req, data.header?.party)),
     },
     rows: (data.rows ?? []).map((row) => nullFields(row, ['unit_price', 'net', 'tax', 'gross', 'twd'])),
     returns: (data.returns ?? []).map((row) => nullFields(
@@ -818,7 +936,7 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/products/:id', async (req, res, params) => {
     r.deleteProduct(db, Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] }); // B-06：主檔刪除限 admin
 
   router.add('GET', '/api/products/:id/history', async (req, res, params) => {
     const history = r.productHistory(db, Number(params.id));
@@ -850,12 +968,12 @@ export function createRoutes({ router, repo, db }) {
     const current = r.getInventoryAdjustment(db, Number(params.id));
     body.anomalies = assertAnomaliesConfirmed(db, 'adjustment', { date: body.date ?? current.date, anomaly_note: body.anomaly_note });
     sendJson(res, 200, { data: r.updateInventoryAdjustment(db, Number(params.id), body) });
-  });
+  }, { roles: ['admin'] }); // B-06：調整編輯（改寫庫存歷史）限 admin
 
   router.add('DELETE', '/api/inventory-adjustments/:id', async (req, res, params) => {
     r.deleteInventoryAdjustment(db, Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] }); // B-06：調整刪除限 admin
 
   // ---------- 供應商 ----------
   router.add('GET', '/api/suppliers', async (req, res, params) => {
@@ -867,8 +985,9 @@ export function createRoutes({ router, repo, db }) {
       status: q.status ?? '',
       sort: q.sort ?? '',
       dir: q.dir ?? '',
+      excludePiiSearch: req.user?.role === 'reader',
     });
-    sendJson(res, 200, { data: maskSupplierForReader(req, suppliers) });
+    sendJson(res, 200, { data: maskPartyPiiForReader(req, maskSupplierForReader(req, suppliers)) });
   });
 
   router.add('POST', '/api/suppliers', async (req, res) => {
@@ -895,7 +1014,7 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/suppliers/:id', async (req, res, params) => {
     const party = r.getParty(db, 'supplier', Number(params.id));
-    sendJson(res, 200, { data: maskSupplierForReader(req, party) });
+    sendJson(res, 200, { data: maskPartyPiiForReader(req, maskSupplierForReader(req, party)) });
   });
 
   router.add('PUT', '/api/suppliers/:id', async (req, res, params) => {
@@ -907,7 +1026,7 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/suppliers/:id', async (req, res, params) => {
     r.deleteParty(db, 'supplier', Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] }); // B-06：主檔刪除限 admin
 
   // ---------- 客戶 ----------
   router.add('GET', '/api/customers', async (req, res, params) => {
@@ -919,8 +1038,9 @@ export function createRoutes({ router, repo, db }) {
       status: q.status ?? '',
       sort: q.sort ?? '',
       dir: q.dir ?? '',
+      excludePiiSearch: req.user?.role === 'reader',
     });
-    sendJson(res, 200, { data: maskCreditForReader(req, customers) });
+    sendJson(res, 200, { data: maskPartyPiiForReader(req, maskCreditForReader(req, customers)) });
   });
 
   router.add('POST', '/api/customers', async (req, res) => {
@@ -947,7 +1067,7 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('GET', '/api/customers/:id', async (req, res, params) => {
     const party = r.getParty(db, 'customer', Number(params.id));
-    sendJson(res, 200, { data: maskCreditForReader(req, party) });
+    sendJson(res, 200, { data: maskPartyPiiForReader(req, maskCreditForReader(req, party)) });
   });
 
   router.add('PUT', '/api/customers/:id', async (req, res, params) => {
@@ -959,7 +1079,7 @@ export function createRoutes({ router, repo, db }) {
   router.add('DELETE', '/api/customers/:id', async (req, res, params) => {
     r.deleteParty(db, 'customer', Number(params.id));
     sendJson(res, 200, { data: { ok: true } });
-  });
+  }, { roles: ['admin'] }); // B-06：主檔刪除限 admin
 
   // ---------- 客戶別價格（Sprint 7 SET-9） ----------
   router.add('GET', '/api/customer-prices', async (req, res) => {
@@ -1001,7 +1121,7 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('DELETE', '/api/customer-prices/:id', async (req, res, params) => {
     sendJson(res, 200, { data: r.deleteCustomerPrice(db, Number(params.id)) });
-  });
+  }, { roles: ['admin'] }); // B-06：客價刪除限 admin
 
   // ---------- 遷移刪除清單（Sprint 7 SET-11，供核對） ----------
   router.add('GET', '/api/migrations/v11/deletions', async (req, res) => {
@@ -1097,8 +1217,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('DELETE', '/api/purchases/:id', async (req, res, params) => {
-    r.deletePurchase(db, Number(params.id));
-    sendJson(res, 200, { data: { ok: true } });
+    sendJson(res, 200, { data: r.deletePurchase(db, Number(params.id)) });
   }, { roles: ['admin'] });
 
   router.add('GET', '/api/purchases/:id/payments', async (req, res, params) => {
@@ -1142,6 +1261,15 @@ export function createRoutes({ router, repo, db }) {
     const body = await readJsonBody(req);
     sendJson(res, 200, { data: r.setCheckCleared(db, Number(params.id), body.cleared) });
   });
+  // N-1：跳票/退票標記與取消限管理者（回沖應收、留痕）。
+  router.add('POST', '/api/payments/:id/check-bounced', async (req, res, params) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, {
+      data: r.setCheckBounced(db, Number(params.id), {
+        bounced: body.bounced, note: body.note ?? null, date: body.date ?? null,
+      }),
+    });
+  }, { roles: ['admin'] });
   router.add('GET', '/api/aging', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
     const result = r.aging(db, q.type ?? 'customer', q.today, { basis: q.basis ?? 'due' });
@@ -1151,6 +1279,7 @@ export function createRoutes({ router, repo, db }) {
         not_due: null, overdue_1_30: null, overdue_31_60: null,
         overdue_61_90: null, overdue_90_plus: null,
         total: null, pending_returns: null,
+        notes_twd: null, notes_overdue_twd: null, exposure_twd: null,
       });
       sendJson(res, 200, {
         data: {
@@ -1245,8 +1374,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('DELETE', '/api/sales/:id', async (req, res, params) => {
-    r.deleteSale(db, Number(params.id));
-    sendJson(res, 200, { data: { ok: true } });
+    sendJson(res, 200, { data: r.deleteSale(db, Number(params.id)) });
   }, { roles: ['admin'] });
 
   // ---------- 退貨折讓（D9） ----------
@@ -1290,8 +1418,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('DELETE', '/api/returns/:id', async (req, res, params) => {
-    r.deleteReturn(db, Number(params.id));
-    sendJson(res, 200, { data: { ok: true } });
+    sendJson(res, 200, { data: r.deleteReturn(db, Number(params.id)) });
   }, { roles: ['admin'] });
 
   // ---------- 單據附件（Sprint 11 F5） ----------
@@ -1306,15 +1433,27 @@ export function createRoutes({ router, repo, db }) {
       const data = await readRawBody(req, MAX_ATTACHMENT_BYTES);
       let filename = '';
       try { filename = decodeURIComponent(req.headers['x-filename'] ?? ''); } catch { filename = ''; }
-      const created = r.createAttachment(db, {
-        docType,
-        docId: Number(params.id),
-        filename,
-        contentType: req.headers['content-type'] ?? '',
-        data,
-        user: req.user,
-      });
-      sendJson(res, 201, { data: created });
+      // 冪等：hash 以檔名＋內容 SHA256 為準，同鍵同檔 replay 原附件、同鍵異檔 409。
+      const outcome = idempotentCreate(
+        db, req, `POST /api/${segment}/${params.id}/attachments`,
+        {
+          filename,
+          content_type: req.headers['content-type'] ?? '',
+          size_bytes: data.length,
+          sha256: createHash('sha256').update(data).digest('hex'),
+        },
+        () => r.createAttachment(db, {
+          docType,
+          docId: Number(params.id),
+          filename,
+          contentType: req.headers['content-type'] ?? '',
+          data,
+          user: req.user,
+        }),
+        { status: 201 },
+      );
+      sendJson(res, outcome.status, outcome.payload,
+        outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
     }, { roles: ['admin', 'operator'] });
   }
 
@@ -1338,11 +1477,13 @@ export function createRoutes({ router, repo, db }) {
   // 出貨單金額 reader 本可見，全角色可列印。expand=1 展開 set 組成（不含零件成本）。
   router.add('GET', '/api/sales/:id/print', async (req, res, params) => {
     const q = parseQuery(req.url.split('?')[1] || '');
-    sendJson(res, 200, {
-      data: r.salePrintDocument(db, Number(params.id), {
-        expandComponents: q.expand === '1' || q.expand === 'true',
-      }),
+    const doc = r.salePrintDocument(db, Number(params.id), {
+      expandComponents: q.expand === '1' || q.expand === 'true',
     });
+    if (req.user?.role === 'reader' && doc.party) {
+      doc.party = { ...doc.party, tax_id: '', phone: '', address: '', contact: '' };
+    }
+    sendJson(res, 200, { data: doc });
   });
 
   router.add('GET', '/api/purchases/:id/print', async (req, res, params) => {
@@ -1356,6 +1497,7 @@ export function createRoutes({ router, repo, db }) {
       from: q.from ?? '',
       to: q.to ?? '',
       includePurchases: req.user?.role !== 'reader',
+      maskTaxId: req.user?.role === 'reader',
     });
     const bom = '\uFEFF';
     const filename = '進銷存-發票彙總.csv';
@@ -1380,6 +1522,7 @@ export function createRoutes({ router, repo, db }) {
     const summary = r.paymentsSummary(db, {
       from: q.from ?? '', to: q.to ?? '',
       uncleared_checks: q.uncleared_checks === 'true' || q.uncleared_checks === '1',
+      include_overdue_checks: q.include_overdue_checks === 'true' || q.include_overdue_checks === '1',
       today: q.today || null,
     });
     if (req.user?.role === 'reader') {
@@ -1388,7 +1531,12 @@ export function createRoutes({ router, repo, db }) {
         ...g,
         by_party: g.by_party.map((row) => ({ ...row, amount_twd: null })),
         by_method: g.by_method.map((row) => ({ ...row, amount_twd: null })),
-        total_twd: null,
+        total_twd: null, cash_total: null, offset_total: null,
+        breakdown: {
+          cash_twd: null, check_twd: null, check_uncleared_twd: null,
+          statement_twd: null, offset_twd: null,
+        },
+        bounced_total_twd: null,
       });
       summary.payments_out = maskGroup(summary.payments_out);
       summary.entries = summary.entries.map((row) => (
@@ -1402,6 +1550,7 @@ export function createRoutes({ router, repo, db }) {
           )),
           payments_twd: null,
           total_twd: null,
+          overdue_twd: null,
         };
       }
     }
@@ -1452,15 +1601,29 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('POST', '/api/statements', async (req, res) => {
     const body = await readJsonBody(req);
-    const id = r.createStatement(db, {
-      type: body.type,
-      party_id: body.party_id,
-      period_start: body.period_start,
-      period_end: body.period_end,
-      label: body.label,
-      note: body.note,
+    // 建對帳單為日常作業（operator 可），但冪等防重送；涵蓋關帳期間者限 admin（B-08）。
+    const outcome = idempotentCreate(db, req, 'POST /api/statements', body, () => {
+      const { closed_through: through } = getPeriodClose(db);
+      if (through && typeof body.period_start === 'string' && body.period_start <= through
+        && req.user?.role !== 'admin') {
+        throw new AppError(
+          `對帳期間涵蓋關帳期間（關帳至 ${through}），建立對帳單限管理者操作。`,
+          'FORBIDDEN',
+          { closed_through: through, period_start: body.period_start },
+        );
+      }
+      const id = r.createStatement(db, {
+        type: body.type,
+        party_id: body.party_id,
+        period_start: body.period_start,
+        period_end: body.period_end,
+        label: body.label,
+        note: body.note,
+      });
+      return { id };
     });
-    sendJson(res, 200, { data: { id } });
+    sendJson(res, outcome.status, outcome.payload,
+      outcome.replay ? { 'Idempotent-Replay': 'true' } : {});
   });
 
   router.add('GET', '/api/statements/preview', async (req, res, params) => {
@@ -1490,7 +1653,12 @@ export function createRoutes({ router, repo, db }) {
     if (body.status === 'void' && req.user?.role !== 'admin') {
       throw new AppError('對帳單作廢限管理者操作。', 'FORBIDDEN', { status: body.status });
     }
-    r.setStatementStatus(db, Number(params.id), body.status);
+    r.setStatementStatus(db, Number(params.id), body.status, {
+      paid_date: body.paid_date ?? null,
+      method: body.method ?? null,
+      check_no: body.check_no ?? null,
+      check_due_date: body.check_due_date ?? null,
+    });
     sendJson(res, 200, { data: { ok: true } });
   });
 
@@ -1510,6 +1678,7 @@ export function createRoutes({ router, repo, db }) {
         dashboard.credit = {
           ...dashboard.credit,
           overdue_total_twd: null,
+          overdue_notes_total_twd: null,
           customers: dashboard.credit.customers.map((c) => ({
             ...c, credit_limit_twd: null, usage_ratio: null, over_twd: null,
           })),
@@ -1543,6 +1712,7 @@ export function createRoutes({ router, repo, db }) {
             ...ledger.totals, net: null, tax: null, gross: null, paid: null, balance: null,
             opening_balance: null, closing_balance: null,
             payments_total: null, returns_gross: null, refunds_total: null,
+            notes_twd: null, notes_overdue_twd: null, exposure_twd: null,
           },
         },
       });
@@ -1577,7 +1747,18 @@ export function createRoutes({ router, repo, db }) {
     const body = await readJsonBody(req);
     const allowed = new Set(['company_name', 'company_tax_id', 'company_phone', 'company_address', 'default_tax_rate', 'auto_backup_enabled', 'backup_dir', 'backup_secondary_dir', 'backup_keep']);
     const entries = Object.entries(body).filter(([key]) => allowed.has(key));
+    const SETTINGS_TEXT_CAPS = {
+      company_name: ['公司名稱', 200], company_phone: ['公司電話', 50],
+      company_address: ['公司地址', 500], backup_dir: ['備份目錄', 500],
+      backup_secondary_dir: ['次要備份目錄', 500],
+    };
     for (const [key, value] of entries) {
+      if (SETTINGS_TEXT_CAPS[key] && String(value).length > SETTINGS_TEXT_CAPS[key][1]) {
+        throw new AppError(
+          `${SETTINGS_TEXT_CAPS[key][0]}不可超過 ${SETTINGS_TEXT_CAPS[key][1]} 字元。`,
+          'BAD_REQUEST', { [key]: value },
+        );
+      }
       if (key === 'default_tax_rate') normalizeTaxRate(Number(value), { defaultRate: 0.05 });
       if (key === 'backup_keep' && (!Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 365)) {
         throw new AppError('備份保留份數須為 1–365 的整數。', 'BAD_REQUEST', { backup_keep: value });
@@ -1618,13 +1799,13 @@ export function createRoutes({ router, repo, db }) {
     const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
     // 附件缺檔時為降級備份，結果明示缺檔清單與警示（不靜默缺檔）。
     const report = backupDbWithReport(db, dir);
-    pruneBackups(dir, 7);
+    pruneBackups(dir, 7, { excludePaths: [report.path] });
     sendJson(res, 200, {
       data: {
         path: report.path,
         degraded: report.degraded,
         missing_attachments: report.missing_attachments,
-        warning: report.warning,
+        warning: [report.warning, report.restore_limit_warning].filter(Boolean).join('；') || null,
       },
     });
   }, { roles: ['admin'] });
@@ -1641,13 +1822,13 @@ export function createRoutes({ router, repo, db }) {
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/restore', async (req, res) => {
-    // Sprint 11：備份包含附件，改串流寫入暫存檔（不佔記憶體），上限 1 GiB；
+    // 備份包含附件，串流寫入暫存檔（不佔記憶體）；上限與 restoreDb 共用
+    // MAX_RESTORE_BYTES（2 GiB，與 zip 解壓總量上限一致，N8）。
     // 接受 zip 備份包與舊版純 .db（restoreDb 依檔頭判斷並驗證）。
-    const MAX_RESTORE_BYTES = 1024 * 1024 * 1024;
     const declared = Number(req.headers?.['content-length']);
     if (Number.isFinite(declared) && declared > MAX_RESTORE_BYTES) {
       req.resume?.();
-      throw new AppError('備份檔不可超過 1 GiB。', 'PAYLOAD_TOO_LARGE');
+      throw new AppError(RESTORE_LIMIT_MESSAGE, 'PAYLOAD_TOO_LARGE');
     }
     const dir = mkdtempSync(join(tmpdir(), 'inventory-restore-'));
     const file = join(dir, 'upload.bin');
@@ -1658,7 +1839,7 @@ export function createRoutes({ router, repo, db }) {
         for await (const chunk of req) {
           size += chunk.length;
           if (size > MAX_RESTORE_BYTES) {
-            throw new AppError('備份檔不可超過 1 GiB。', 'PAYLOAD_TOO_LARGE');
+            throw new AppError(RESTORE_LIMIT_MESSAGE, 'PAYLOAD_TOO_LARGE');
           }
           if (!out.write(chunk)) await new Promise((resolve) => out.once('drain', resolve));
         }
@@ -1679,14 +1860,19 @@ export function createRoutes({ router, repo, db }) {
     const dir = resolveBackupDir(getBackupSettings(db).backup_dir);
     const report = backupDbWithReport(db, dir);
     const filePath = report.path;
-    pruneBackups(dir, 7);
+    pruneBackups(dir, 7, { excludePaths: [filePath] });
     const latest = filePath.split(/[\\/]/).pop();
     res.writeHead(200, {
       'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename="${encodeURIComponent(latest)}"`,
-      // 降級備份（附件缺檔）以標頭明示，前端下載後警示使用者。
-      ...(report.degraded
-        ? { 'X-Backup-Degraded': '1', 'X-Backup-Warning': encodeURIComponent(report.warning ?? '') }
+      // 降級備份（附件缺檔）/超過還原上限以標頭明示，前端下載後警示使用者。
+      ...(report.degraded ? { 'X-Backup-Degraded': '1' } : {}),
+      ...([report.warning, report.restore_limit_warning].filter(Boolean).length
+        ? {
+          'X-Backup-Warning': encodeURIComponent(
+            [report.warning, report.restore_limit_warning].filter(Boolean).join('；'),
+          ),
+        }
         : {}),
     });
     const stream = createReadStream(filePath);
@@ -1768,15 +1954,29 @@ export function createRoutes({ router, repo, db }) {
     const rawBody = await readTextBody(req);
     const parsed = parseCsvText(rawBody);
     const rows = csvRows(db, r, type, parsed);
-    sendJson(res, 200, { data: { rows: rows.map(({ data, ...item }) => item), ready: rows.filter((x) => x.status === 'ready').length, skipped: rows.filter((x) => x.status === 'skip').length, errors: rows.filter((x) => x.status === 'error').length } });
-  });
+    sendJson(res, 200, { data: { rows: rows.map(({ data, ...item }) => item), ready: rows.filter((x) => x.status === 'ready').length, skipped: rows.filter((x) => x.status === 'skip').length, errors: rows.filter((x) => x.status === 'error').length, anomaly_rows: rows.filter((x) => x.status === 'ready' && x.anomalies?.length).length } });
+  }, { roles: ['admin'] }); // B-06：CSV 匯入（含預覽）限 admin
 
   router.add('POST', '/api/settings/csv/import', async (req, res) => {
     const q = parseQuery(req.url.split('?')[1] || '');
     const type = q.type ?? '';
     const parsed = parseCsvText(await readTextBody(req));
     if (q.confirm !== '1') throw new AppError('請先預覽並確認 CSV 匯入內容。', 'BAD_REQUEST');
+    const importNote = typeof q.note === 'string' ? q.note.trim() : '';
+    if (importNote.length > 2000) {
+      throw new AppError('匯入備註不可超過 2000 字元。', 'BAD_REQUEST', { note_length: importNote.length });
+    }
     const plan = csvRows(db, r, type, parsed);
+    // B-09：有異常列（補登/未來/0 元/低於成本等）時匯入備註必填，確認後寫入稽核。
+    const anomalyRows = plan.filter((x) => x.status === 'ready' && x.anomalies?.length);
+    if (anomalyRows.length && !importNote) {
+      const labels = [...new Set(anomalyRows.flatMap((x) => x.anomalies.map((a) => a.label)))];
+      throw new AppError(
+        `匯入內容含需確認異常（${labels.join('、')}，共 ${anomalyRows.length} 列），請填寫匯入備註說明後再確認匯入。`,
+        'BAD_REQUEST',
+        { code: 'CSV_ANOMALY_NOTE_REQUIRED', anomaly_rows: anomalyRows.length, labels },
+      );
+    }
     const imported = [];
     const errors = plan.filter((x) => x.status === 'error');
     const readyRows = plan.filter((x) => x.status === 'ready');
@@ -1797,23 +1997,32 @@ export function createRoutes({ router, repo, db }) {
           ...readyRows.filter((item) => rowTypeOf(parsed.rows[item.row - 2]) !== 'set'),
           ...readyRows.filter((item) => rowTypeOf(parsed.rows[item.row - 2]) === 'set'),
         ];
+        // B-10：組成 SKU 預載對照表（大小寫不敏感），新建商品即時補入。
+        const idBySkuUpper = new Map();
+        for (const prod of db.prepare('select id, sku from products where sku is not null order by id').all()) {
+          const key = String(prod.sku).toUpperCase();
+          if (!idBySkuUpper.has(key)) idBySkuUpper.set(key, prod.id);
+        }
         for (const item of orderedRows) {
           const row = parsed.rows[item.row - 2];
           try {
-            tx(db, () => {
+            // createProduct 自帶交易（失敗整列回滾），不需再包一層 savepoint。
+            {
               let components;
               if (rowTypeOf(row) === 'set') {
                 const parsedComponents = parseCsvComponents(row.components);
                 if (parsedComponents.error) throw new Error(parsedComponents.error);
                 components = parsedComponents.entries.map((c) => {
-                  const found = db.prepare('select id from products where upper(sku) = ?').get(c.sku);
-                  if (!found) throw new Error(`找不到組成零件 SKU「${c.sku}」`);
-                  return { component_product_id: found.id, qty_per_set: c.qty_per_set };
+                  const componentId = idBySkuUpper.get(c.sku);
+                  if (!componentId) throw new Error(`找不到組成零件 SKU「${c.sku}」`);
+                  return { component_product_id: componentId, qty_per_set: c.qty_per_set };
                 });
               }
               const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, product_type: row.product_type || undefined, price_unit: row.price_unit || undefined, default_sale_price_twd: row.default_sale_price_twd ? Number(row.default_sale_price_twd) : null, safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null, components });
-              if (row.is_active != null && row.is_active !== '') r.updateProduct(db, id, { is_active: Number(row.is_active) });
-            });
+              if (row.sku?.trim()) idBySkuUpper.set(row.sku.trim().toUpperCase(), id);
+              // 新建預設 is_active=1，僅停用列需再更新（避免每列多一次寫入＋稽核）。
+              if (row.is_active != null && row.is_active !== '' && Number(row.is_active) !== 1) r.updateProduct(db, id, { is_active: Number(row.is_active) });
+            }
             imported.push(item.row);
           } catch (err) { errors.push({ row: item.row, status: 'error', reason: err.message }); }
         }
@@ -1821,31 +2030,45 @@ export function createRoutes({ router, repo, db }) {
         for (const item of readyRows) {
           const row = parsed.rows[item.row - 2];
           try {
-            tx(db, () => {
-              const kind = type === 'suppliers' ? 'supplier' : 'customer';
-              const id = r.createParty(db, kind, { ...row, name: row.name, payment_type: row.payment_type || 'monthly' });
-              if (row.is_active != null && row.is_active !== '') r.updateParty(db, kind, id, { is_active: Number(row.is_active) });
-            });
+            const kind = type === 'suppliers' ? 'supplier' : 'customer';
+            const id = r.createParty(db, kind, { ...row, name: row.name, payment_type: row.payment_type || 'monthly' });
+            if (row.is_active != null && row.is_active !== '' && Number(row.is_active) !== 1) r.updateParty(db, kind, id, { is_active: Number(row.is_active) });
             imported.push(item.row);
           } catch (err) { errors.push({ row: item.row, status: 'error', reason: err.message }); }
         }
       } else {
+        // B-10：往來對象與商品預載對照表，避免逐單逐列全表掃描。
+        const partyTable0 = type === 'purchases' ? 'suppliers' : 'customers';
+        const partyIdByName = new Map();
+        for (const party of db.prepare(`select id, name from ${partyTable0} order by id`).all()) {
+          if (!partyIdByName.has(party.name)) partyIdByName.set(party.name, party.id);
+        }
+        const productIdBySkuUpper = new Map();
+        const productIdByNormKey = new Map();
+        for (const prod of db.prepare('select id, sku, norm_key from products order by id').all()) {
+          if (prod.sku) {
+            const key = String(prod.sku).toUpperCase();
+            if (!productIdBySkuUpper.has(key)) productIdBySkuUpper.set(key, prod.id);
+          }
+          if (prod.norm_key && !productIdByNormKey.has(prod.norm_key)) {
+            productIdByNormKey.set(prod.norm_key, prod.id);
+          }
+        }
         const sources = [...new Set(readyRows.map((x) => x.source_doc_no))];
         for (const source of sources) {
           const rows = sourceMap.get(source) ?? [];
           try {
             tx(db, () => {
             const first = rows[0];
-            const partyTable = type === 'purchases' ? 'suppliers' : 'customers';
             const partyName = type === 'purchases' ? first.supplier_name : first.customer_name;
-            const party = db.prepare(`select id from ${partyTable} where name=?`).get(partyName);
+            const party = { id: partyIdByName.get(partyName) };
             const items = rows.map((row) => {
               const rowSku = typeof row.product_sku === 'string' && row.product_sku.trim() ? row.product_sku.trim().toUpperCase() : '';
-              const found = rowSku
-                ? db.prepare('select id from products where upper(sku) = ?').get(rowSku)
-                : db.prepare('select id from products where norm_key = ?').get(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? ''));
-              if (!found) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」`);
-              return { product_id: found.id, qty: Number(row.qty), price_unit: row.price_unit || 'pcs', unit_price_twd: Number(row.unit_price_twd), note: row.item_note || null };
+              const productId = rowSku
+                ? productIdBySkuUpper.get(rowSku)
+                : productIdByNormKey.get(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? ''));
+              if (!productId) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」`);
+              return { product_id: productId, qty: Number(row.qty), price_unit: row.price_unit || 'pcs', unit_price_twd: Number(row.unit_price_twd), note: row.item_note || null };
             });
             if (type === 'purchases') {
               const purchase = r.createPurchase(db, { source_doc_no: source, supplier_id: party.id, date: first.date, import_mode: first.import_mode || 'overseas', tax_rate: Number(first.tax_rate || 0), tax_in_cost: Number(first.tax_in_cost || 0), customs_duty_twd: Number(first.customs_duty_twd || 0), freight_twd: Number(first.freight_twd || 0), source_currency: first.source_currency || null, source_amount: first.source_amount || null, source_exchange_rate: first.source_exchange_rate || null, supplier_invoice_no: first.supplier_invoice_no || null, supplier_invoice_date: first.supplier_invoice_date || null, note: first.note || null, items });
@@ -1862,9 +2085,24 @@ export function createRoutes({ router, repo, db }) {
           } catch (err) { errors.push({ source_doc_no: source, status: 'error', reason: err.message }); }
         }
       }
+      // B-09：每次確認匯入寫一筆稽核；異常清單與匯入備註一併留痕。
+      const skippedCount = plan.filter((x) => x.status === 'skip').length;
+      const anomalySummary = anomalyRows.length
+        ? `異常確認：${[...new Set(anomalyRows.flatMap((x) => x.anomalies.map((a) => `${a.code}（${a.label}）`)))].join('、')}，共 ${anomalyRows.length} 列`
+        : '無異常列';
+      writeAudit(db, {
+        action: 'import',
+        table: 'csv_import',
+        after: {
+          type, imported: imported.length, skipped: skippedCount,
+          errors: errors.length, anomaly_rows: anomalyRows.length,
+        },
+        note: `CSV 匯入（${type}）：新增 ${imported.length}、略過 ${skippedCount}、錯誤 ${errors.length}；${anomalySummary}`
+          + `${importNote ? `；匯入備註：${importNote}` : ''}`,
+      });
     });
-    sendJson(res, 200, { data: { imported: imported.length, skipped: plan.filter((x) => x.status === 'skip').length, errors, total: plan.length } });
-  });
+    sendJson(res, 200, { data: { imported: imported.length, skipped: plan.filter((x) => x.status === 'skip').length, errors, total: plan.length, anomaly_rows: anomalyRows.length } });
+  }, { roles: ['admin'] }); // B-06：CSV 匯入限 admin
 
   return r;
 }

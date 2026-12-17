@@ -74,6 +74,31 @@ export async function renderStatements(element, params) {
   const printBtn = el('button', { class: 'btn btn-ghost', onclick: () => window.print(), style: { display: 'none' } }, '列印');
   const createBtn = el('button', { class: 'btn btn-primary', onclick: () => createDraft() }, '產生對帳單');
 
+  // N-4：結清可指定收款日期與方式（預設今天／未指定方式）。
+  // 日期落入關帳期間時後端擋下並提示改日期，不必解鎖。
+  const settleDateInput = el('input', { type: 'date', value: today, style: { width: '150px' }, 'aria-label': '結清收款日期' });
+  const settleMethodSelect = el('select', { style: { width: '170px' }, 'aria-label': '結清方式' },
+    el('option', { value: '' }, '方式（未指定）'),
+    el('option', { value: 'transfer' }, '匯款'),
+    el('option', { value: 'cash' }, '現金'),
+    el('option', { value: 'check' }, '支票'),
+    el('option', { value: 'other' }, '其他'));
+  const settleCheckNoInput = el('input', { type: 'text', placeholder: '票號（支票必填）', style: { width: '150px', display: 'none' } });
+  const settleCheckDueInput = el('input', { type: 'date', 'aria-label': '支票到期日', style: { width: '150px', display: 'none' } });
+  settleMethodSelect.addEventListener('change', () => {
+    const isCheck = settleMethodSelect.value === 'check';
+    settleCheckNoInput.style.display = isCheck ? '' : 'none';
+    settleCheckDueInput.style.display = isCheck ? '' : 'none';
+  });
+  function settleOpts() {
+    return {
+      paid_date: settleDateInput.value || null,
+      method: settleMethodSelect.value || null,
+      check_no: settleMethodSelect.value === 'check' ? settleCheckNoInput.value.trim() || null : null,
+      check_due_date: settleMethodSelect.value === 'check' ? settleCheckDueInput.value || null : null,
+    };
+  }
+
   element.replaceChildren(
     el('div', { class: 'toolbar no-print' },
       toolbarGroup('類型', typeSelect),
@@ -86,6 +111,14 @@ export async function renderStatements(element, params) {
       ...(canWrite() ? [createBtn] : []),
       printBtn,
     ),
+    ...(canWrite() ? [el('div', { class: 'toolbar no-print' },
+      toolbarGroup('結清收款日期', settleDateInput),
+      toolbarGroup('結清方式', settleMethodSelect),
+      settleCheckNoInput,
+      settleCheckDueInput,
+      el('span', { style: { fontSize: '12px', color: 'var(--muted)' } },
+        '標記已收/付款時依此日期與方式入帳；日期在關帳期間內會提示改日期，不必解鎖。'),
+    )] : []),
     errorBox,
     previewWrap,
     listWrap,
@@ -199,30 +232,50 @@ export async function renderStatements(element, params) {
     }
   }
 
+  // 冪等鍵：同一組建立參數重送沿用同鍵（逾時重試回原對帳單），參數改變才換鍵。
+  let createKey = null;
+  let createKeyParams = '';
+  let creating = false;
   async function createDraft() {
+    if (creating) return;
     clearError();
     const partyId = Number(partySelect.value);
     if (!partyId) return showError('請先選擇對象');
+    const label = `${endInput.value.slice(0, 7)} 月結`;
+    const payload = {
+      type: typeSelect.value,
+      party_id: partyId,
+      period_start: startInput.value,
+      period_end: endInput.value,
+      label,
+    };
+    const paramsKey = JSON.stringify(payload);
+    if (paramsKey !== createKeyParams) {
+      createKey = crypto.randomUUID();
+      createKeyParams = paramsKey;
+    }
+    creating = true;
+    createBtn.disabled = true;
     try {
-      const label = `${endInput.value.slice(0, 7)} 月結`;
-      await api.post('/api/statements', {
-        type: typeSelect.value,
-        party_id: partyId,
-        period_start: startInput.value,
-        period_end: endInput.value,
-        label,
-      });
+      await api.post('/api/statements', payload, { 'Idempotency-Key': createKey });
+      createKey = null;
+      createKeyParams = '';
       await loadList();
       await loadPreview();
     } catch (err) {
       showError(err.message || '產生對帳單失敗');
+    } finally {
+      creating = false;
+      createBtn.disabled = false;
     }
   }
 
   async function changeStatus(id, status) {
     clearError();
     try {
-      await api.post(`/api/statements/${id}/status`, { status });
+      await api.post(`/api/statements/${id}/status`, {
+        status, ...(status === 'paid' ? settleOpts() : {}),
+      });
       await loadList();
       await loadPreview();
     } catch (err) {

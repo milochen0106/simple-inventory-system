@@ -236,8 +236,10 @@ test('E6 draft statement warnings and L6 dashboard all-unpaid', () => {
   assert.equal(dash.receivable, 0);
   assert.equal(dash.receivable_all, 10000);
   const cards = buildDashboardCards(dash);
-  assert.equal(cards[3].label, '本期銷貨未收');
-  assert.match(cards[3].subtitle, /全部未收 NT\$100\.00/);
+  // N-1：卡片改總曝險，應收帳款/應收票據分列於副標。
+  assert.equal(cards[3].label, '本期總曝險');
+  assert.match(cards[3].subtitle, /應收帳款 NT\$0\.00＋應收票據（未兌現）NT\$0\.00/);
+  assert.match(cards[3].subtitle, /全部曝險 NT\$100\.00（帳款 NT\$100\.00＋票據 NT\$0\.00）/);
   db.close();
 });
 

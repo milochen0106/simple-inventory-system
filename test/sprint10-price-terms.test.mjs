@@ -389,7 +389,7 @@ test('v11→v12 migration: terms defaults, due backfill estimated, price history
     `);
     downgradeUnitCostColumns(db); // v14 前單位成本為分（*_twd）
     migrate(db);
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
     const migratedSale = getSale(db, sale.id).header;
     assert.equal(migratedSale.due_date, '2027-01-31'); // 月結25/次月月底推算
     assert.equal(migratedSale.due_date_estimated, 1);
@@ -399,7 +399,7 @@ test('v11→v12 migration: terms defaults, due backfill estimated, price history
     assert.equal(purchase.due_date_estimated, 1);
     // 再次 migrate 冪等（版本已 12，不重複回填/歷史）
     migrate(db);
-    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
+    assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
     db.close();
     // 檔案重開不重跑遷移
     const reopened = openDb(file);
@@ -496,7 +496,7 @@ test('v12 migration from raw v11 tables: customer_prices rebuild + history start
     PRAGMA user_version = 11;
   `);
   migrate(db);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
   const price = db.prepare('select * from customer_prices').get();
   assert.equal(price.price_twd, 45000);
   assert.equal(price.effective_from, todayTaipei());

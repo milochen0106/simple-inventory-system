@@ -18,6 +18,10 @@ import { decimalPlaces, mulDivHalfUp, normalizeProductKey, qtyToMilli } from '..
 // 供 HTTP 層（CSV 匯入）經 repo 物件取用。
 export { normalizeProductKey };
 import { rebuildInventory } from './inventory.mjs';
+import {
+  assertItemCount, assertTextLength,
+  MAX_CODE_LENGTH, MAX_NAME_LENGTH, MAX_NOTE_LENGTH, MAX_SPEC_LENGTH,
+} from './text-limits.mjs';
 import { pagedQuery } from './pagination.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set']);
@@ -44,6 +48,7 @@ export function normalizeSku(value) {
 /** 條碼正規化：留空回傳 null（允許多個 NULL），否則去頭尾空白。 */
 export function normalizeBarcode(value) {
   if (value == null || String(value).trim() === '') return null;
+  assertTextLength(String(value).trim(), '條碼', MAX_CODE_LENGTH);
   return String(value).trim();
 }
 
@@ -118,6 +123,7 @@ function requireName(value) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new AppError('品名不可空白', 'BAD_REQUEST');
   }
+  assertTextLength(value.trim(), '品名', MAX_NAME_LENGTH);
   return value.trim();
 }
 
@@ -181,6 +187,7 @@ export function normalizeComponents(db, components, { setProductId = null } = {}
   if (!Array.isArray(components)) {
     throw new AppError('set 組成必須是陣列（零件＋每組用量）', 'BAD_REQUEST', { components });
   }
+  assertItemCount(components, 'set 組成明細');
   const seen = new Set();
   return components.map((raw, index) => {
     const item = raw ?? {};
@@ -293,8 +300,9 @@ function normalizeIsActive(value) {
   return value;
 }
 
-function optionalText(value) {
+function optionalText(value, label = '備註', max = MAX_NOTE_LENGTH) {
   if (value == null || value === '') return null;
+  assertTextLength(value, label, max);
   return String(value);
 }
 
@@ -434,8 +442,8 @@ export function getProductBySku(db, sku) {
  */
 export function createProduct(db, data = {}) {
   const name = requireName(data.name);
-  const spec = optionalText(data.spec);
-  const material = optionalText(data.material);
+  const spec = optionalText(data.spec, '規格', MAX_SPEC_LENGTH);
+  const material = optionalText(data.material, '材質', MAX_SPEC_LENGTH);
   const productType = normalizeProductType(data);
   const defaultSalePrice = normalizeDefaultSalePrice(data.default_sale_price_twd);
   const safetyStock = productType === 'set' ? 0 : normalizeSafetyStock(data.safety_stock);
@@ -491,8 +499,8 @@ export function updateProduct(db, id, data = {}) {
   let componentsChanged = false;
 
   const nextName = Object.hasOwn(data, 'name') ? requireName(data.name) : before.name;
-  const nextSpec = Object.hasOwn(data, 'spec') ? optionalText(data.spec) : before.spec;
-  const nextMaterial = Object.hasOwn(data, 'material') ? optionalText(data.material) : before.material;
+  const nextSpec = Object.hasOwn(data, 'spec') ? optionalText(data.spec, '規格', MAX_SPEC_LENGTH) : before.spec;
+  const nextMaterial = Object.hasOwn(data, 'material') ? optionalText(data.material, '材質', MAX_SPEC_LENGTH) : before.material;
   const nextNormKey = normalizeProductKey(nextName, nextSpec, nextMaterial);
 
   if (Object.hasOwn(data, 'name')) {
@@ -868,21 +876,44 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
       db.prepare('delete from set_components where set_product_id = ?').run(dupId);
     }
 
-    /** 客戶別價格：主檔已有該客戶價格時保留主檔，否則搬移。 */
+    // M-7：客戶別價格逐 effective_from 比對——同客戶同生效日才保留主檔
+    // （重複商品該筆刪除並列入報告 conflicts），不同生效日（含未來預告調價）
+    // 一律搬移至主檔；價格歷史改指主檔，合併不遺失未來售價與歷史。
+    const customerPriceReport = { moved: [], conflicts: [] };
     function moveCustomerPrices(dupId) {
       const rows = db.prepare(
-        'select id, customer_id from customer_prices where product_id = ?',
+        `select cp.*, c.name as customer_name from customer_prices cp
+          join customers c on c.id = cp.customer_id
+          where cp.product_id = ? order by cp.customer_id, cp.effective_from, cp.id`,
       ).all(dupId);
       for (const row of rows) {
         const existing = db.prepare(
-          'select id from customer_prices where customer_id = ? and product_id = ?',
-        ).get(row.customer_id, masterId);
+          'select id, price_twd from customer_prices where customer_id = ? and product_id = ? and effective_from = ?',
+        ).get(row.customer_id, masterId, row.effective_from);
         if (existing) {
           db.prepare('delete from customer_prices where id = ?').run(row.id);
+          customerPriceReport.conflicts.push({
+            customer_id: row.customer_id,
+            customer_name: row.customer_name,
+            duplicate_id: dupId,
+            effective_from: row.effective_from,
+            duplicate_price_twd: Number(row.price_twd),
+            master_price_twd: Number(existing.price_twd),
+          });
         } else {
           db.prepare('update customer_prices set product_id = ? where id = ?').run(masterId, row.id);
+          customerPriceReport.moved.push({
+            customer_id: row.customer_id,
+            customer_name: row.customer_name,
+            duplicate_id: dupId,
+            effective_from: row.effective_from,
+            price_twd: Number(row.price_twd),
+          });
         }
       }
+      db.prepare(
+        'update customer_price_history set product_id = ?, product_name = ? where product_id = ?',
+      ).run(masterId, master.name, dupId);
     }
 
     for (const dup of merged) {
@@ -925,6 +956,7 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
       total_qty_after: totalAfter,
       avg_cost_milli_before: avgCostBefore,
       avg_cost_milli_after: Number(after.avg_cost_milli),
+      customer_prices: customerPriceReport,
     };
     writeAudit(db, {
       action: 'merge', table: 'products', recordId: masterId,

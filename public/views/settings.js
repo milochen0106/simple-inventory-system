@@ -1,7 +1,7 @@
 // 設定頁（spec §8：公司資料、備份、重建）。
 import { api } from '../lib/api.mjs';
 import { el, confirmDialog, alertDialog, fmtTaipeiTime } from '../lib/dom.mjs';
-import { canWrite } from '../lib/role.mjs';
+import { canWrite, isAdmin } from '../lib/role.mjs';
 import { taxRateSelect } from './_payments.js';
 
 export async function render(element, params) {
@@ -91,20 +91,34 @@ export async function render(element, params) {
   const auditControls = el('div', { class: 'toolbar' }, auditAction, auditSearch, el('button', { class: 'btn btn-ghost', onclick: () => loadAudit() }, '套用篩選'));
   let pendingCsv = null;
   const csvPreviewWrap = el('div', { class: 'table-wrap', style: { marginTop: '12px' } });
+  const csvImportNoteInput = el('input', {
+    type: 'text', maxlength: '2000', style: { minWidth: '320px' },
+    placeholder: '匯入備註（有異常列時必填，將寫入稽核）', 'aria-label': 'CSV 匯入備註',
+  });
   const restoreFile = el('input', { type: 'file', accept: '.zip,.db,.sqlite,application/zip,application/octet-stream', 'aria-label': '選擇備份檔（zip 備份包或舊版 .db）' });
   const csvConfirmBtn = el('button', { id: 'csv-confirm-import', class: 'btn btn-primary', hidden: true, onclick: async () => {
-    if (!pendingCsv) return;
+    if (!pendingCsv || csvConfirmBtn.disabled) return;
+    if (pendingCsv.anomalyRows > 0 && !csvImportNoteInput.value.trim()) {
+      await alertDialog({ title: '請填寫匯入備註', message: `匯入內容含 ${pendingCsv.anomalyRows} 列需確認異常（補登舊單／未來日期／0 元／低於成本等），請填寫匯入備註說明後再確認匯入。`, tone: 'error' });
+      csvImportNoteInput.focus();
+      return;
+    }
+    csvConfirmBtn.disabled = true;
     try {
-      const response = await fetch(`/api/settings/csv/import?type=${encodeURIComponent(pendingCsv.type)}&confirm=1`, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: pendingCsv.text });
+      const noteParam = csvImportNoteInput.value.trim()
+        ? `&note=${encodeURIComponent(csvImportNoteInput.value.trim())}` : '';
+      const response = await fetch(`/api/settings/csv/import?type=${encodeURIComponent(pendingCsv.type)}&confirm=1${noteParam}`, { method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: pendingCsv.text });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || '匯入失敗');
       await alertDialog({ title: '匯入完成', message: `匯入完成：新增 ${body.data.imported} 筆，略過 ${body.data.skipped} 筆，錯誤 ${body.data.errors.length} 筆。` });
       pendingCsv = null;
       csvConfirmBtn.hidden = true;
+      csvImportNoteInput.value = '';
       csvPreviewWrap.replaceChildren();
       document.getElementById('csv-file').value = '';
       document.getElementById('csv-file-name').textContent = '';
     } catch (err) { await alertDialog({ title: '匯入失敗', message: err.message || '匯入失敗', tone: 'error' }); }
+    finally { csvConfirmBtn.disabled = false; }
   } }, '確認匯入');
 
   element.replaceChildren(
@@ -435,7 +449,7 @@ export async function render(element, params) {
     el('div', { class: 'form-section' },
       el('h3', { class: 'form-section-title' }, '資料匯入 / 匯出（CSV）'),
       el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
-      '匯入前先預覽每列新增、略過或錯誤。主檔重複依自然鍵略過；交易單按來源單號分組並防止重複匯入。金額欄位使用整數「分」。',
+      '匯入限管理者操作。匯入前先預覽每列新增、略過或錯誤，異常列（補登舊單／未來日期／0 元／低於成本）會標示並要求填寫匯入備註寫入稽核。主檔重複依自然鍵略過；交易單按來源單號分組並防止重複匯入。金額欄位使用整數「分」。',
       ),
       el('div', { class: 'form-row', style: { marginBottom: '12px', flexWrap: 'wrap' } },
         formGroup('資料類型', el('select', { id: 'csv-type', style: { width: '180px' } },
@@ -447,7 +461,7 @@ export async function render(element, params) {
         )),
         el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
           el('input', { type: 'file', id: 'csv-file', accept: '.csv', style: { display: 'none' } }),
-          ...(canWrite() ? [el('button', {
+          ...(isAdmin() ? [el('button', {
             type: 'button',
             class: 'btn btn-primary',
             onclick: async () => {
@@ -480,7 +494,7 @@ export async function render(element, params) {
             }
           },
         }, '匯出 CSV')] : []),
-        ...(canWrite() ? [el('button', {
+        ...(isAdmin() ? [el('button', {
           class: 'btn btn-ghost',
           onclick: async () => {
             const fileInput = document.getElementById('csv-file');
@@ -499,11 +513,12 @@ export async function render(element, params) {
                 throw new Error(err.error || '匯入失敗');
               }
               const result = (await res.json()).data;
-              pendingCsv = { type, text };
+              pendingCsv = { type, text, anomalyRows: result.anomaly_rows ?? 0 };
               csvPreviewWrap.replaceChildren(
-                el('p', { role: 'status' }, `可匯入 ${result.ready} 列、將略過 ${result.skipped} 列、錯誤 ${result.errors} 列。請檢查明細後再確認。`),
+                el('p', { role: 'status' }, `可匯入 ${result.ready} 列、將略過 ${result.skipped} 列、錯誤 ${result.errors} 列`
+                  + `${result.anomaly_rows ? `，其中 ${result.anomaly_rows} 列含需確認異常（見原因欄），確認匯入前請填寫匯入備註` : ''}。請檢查明細後再確認。`),
                 el('table', {}, el('thead', {}, el('tr', {}, el('th', {}, 'CSV 列'), el('th', {}, '結果'), el('th', {}, '原因'))),
-                  el('tbody', {}, ...result.rows.map((row) => el('tr', {}, el('td', {}, row.row), el('td', {}, row.status === 'ready' ? '新增' : row.status === 'skip' ? '略過' : '錯誤'), el('td', {}, row.reason || row.source_doc_no || '—'))))),
+                  el('tbody', {}, ...result.rows.map((row) => el('tr', {}, el('td', {}, row.row), el('td', {}, row.status === 'ready' ? '新增' : row.status === 'skip' ? '略過' : '錯誤'), el('td', {}, [row.reason || row.source_doc_no, ...(row.anomalies ?? []).map((a) => `⚠ ${a.label}：${a.message}`)].filter(Boolean).join('；') || '—'))))),
               );
               csvConfirmBtn.hidden = result.ready === 0;
             } catch (err) {
@@ -511,7 +526,7 @@ export async function render(element, params) {
             }
           },
         }, '預覽匯入')] : []),
-        ...(canWrite() ? [csvConfirmBtn] : []),
+        ...(isAdmin() ? [csvImportNoteInput, csvConfirmBtn] : []),
       ),
       csvPreviewWrap,
       el('div', { style: { marginTop: '20px', borderTop: '1px solid var(--border)', paddingTop: '16px' } },

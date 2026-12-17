@@ -11,9 +11,10 @@ import { getAuthUserId } from './auth-context.mjs';
 import { divHalfUp, mulHalfUp, normalizeProductKey, qtyToMilli } from '../shared/domain.mjs';
 import { computeDueDate, termsFromParty, todayTaipei } from './repo/payment-terms.mjs';
 import { createBackupBundleWithReport } from './backup-bundle.mjs';
+import { MAX_ZIP_TOTAL_BYTES } from './zip.mjs';
 
 // migrate() 會把這個版本號寫進 PRAGMA user_version，用來判斷資料庫新舊。
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 const SCHEMA_SQL = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -185,6 +186,15 @@ export function migrate(db, { skipPreMigrationBackup = false } = {}) {
       if (current < 14) migrateV14(db, { fresh: current === 0 });
 
       if (current < 15) migrateV15(db, { fresh: current === 0 });
+
+      if (current < 16) migrateV16(db, { fresh: current === 0 });
+
+      // B-10：商品去重查詢索引。norm_key 唯一索引為 partial（is_active = 1），
+      // 無 is_active 條件的去重查詢用不到而全表掃描（CSV 匯入逐列建檔即 O(n²)）；
+      // 補一般索引。僅加索引、不改資料與 schema 版號，IF NOT EXISTS 冪等。
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_products_norm_key_lookup ON products (norm_key);
+      `);
 
       if (rebuildingV7 || rebuildingV11 || rebuildingV12) {
         const violations = db.prepare('PRAGMA foreign_key_check').all();
@@ -358,6 +368,9 @@ function backupBeforeMigration(db) {
   const report = createBackupBundleWithReport(db, dir, { schemaVersion: current });
   console.warn(`[遷移] 結構升級前已自動備份至 ${report.path}`);
   if (report.warning) console.warn(`[遷移] 警示：${report.warning}（遷移照常進行）`);
+  if (report.file_bytes > MAX_ZIP_TOTAL_BYTES) {
+    console.warn('[遷移] 警示：遷移前備份超過還原上傳上限 2 GiB，無法經介面上傳還原（遷移照常進行）');
+  }
   return report.path;
 }
 
@@ -514,6 +527,33 @@ function migrateV15(db, { fresh = false } = {}) {
     table: 'settings',
     after: { schema_to: 15, statement_payments_backfilled: backfilled },
     note: `schema v14→v15（Batch1 B組）：payments 新增 statement_id 來源欄位，回填系統對帳單結清付款 ${backfilled} 筆；手動付款不回填，金額與餘額不變`,
+  });
+}
+
+/**
+ * v15 → v16（Batch2 B組 N-1）：payments 新增跳票欄位
+ * （check_bounced／check_bounced_at／check_bounce_note）。
+ * 交易內執行、失敗整體回滾；檔案型 DB 遷移前已由 backupBeforeMigration
+ * 備份（DB+附件 zip 包）。既有資料一律 check_bounced=0，已兌現標記與
+ * 金額、餘額不變；跳票後付款失效（不計入已收）由 repo 層處理，紀錄留痕。
+ */
+function migrateV16(db, { fresh = false } = {}) {
+  if (!hasColumn(db, 'payments', 'check_bounced')) {
+    db.exec('ALTER TABLE payments ADD COLUMN check_bounced INTEGER NOT NULL DEFAULT 0 CHECK (check_bounced IN (0, 1))');
+  }
+  if (!hasColumn(db, 'payments', 'check_bounced_at')) {
+    db.exec('ALTER TABLE payments ADD COLUMN check_bounced_at TEXT');
+  }
+  if (!hasColumn(db, 'payments', 'check_bounce_note')) {
+    db.exec('ALTER TABLE payments ADD COLUMN check_bounce_note TEXT');
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_payments_check_state
+             ON payments (method, check_cleared, check_bounced)`);
+  if (!fresh) writeAudit(db, {
+    action: 'migrate',
+    table: 'settings',
+    after: { schema_to: 16 },
+    note: 'schema v15→v16（Batch2 B組）：payments 新增跳票欄位（check_bounced/check_bounced_at/check_bounce_note），既有已兌現與金額餘額不變',
   });
 }
 

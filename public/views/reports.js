@@ -2,6 +2,7 @@
 import { api } from '../lib/api.mjs';
 import { el, alertDialog, twdMoney, unitCost } from '../lib/dom.mjs';
 import { periodFor } from '../../shared/domain.mjs';
+import { isAdmin } from '../lib/role.mjs';
 
 function todayYmd() {
   const d = new Date();
@@ -49,7 +50,7 @@ export async function render(element) {
       el('div', { class: 'empty-state-desc' }, '載入中…')));
     try {
       const [payments, valuation, flow] = await Promise.all([
-        api.get(`/api/reports/payments-summary?${query()}&uncleared_checks=true`),
+        api.get(`/api/reports/payments-summary?${query()}&uncleared_checks=true&include_overdue_checks=true`),
         api.get('/api/reports/inventory-valuation'),
         api.get(`/api/reports/inventory-flow?${query()}`),
       ]);
@@ -99,23 +100,52 @@ export async function render(element) {
       el('p', { style: { fontSize: '14px', display: 'flex', gap: '24px', flexWrap: 'wrap' } },
         el('span', {}, `收款合計 ${fmt(data.receipts.total_twd)}（${data.receipts.count} 筆）`),
         el('span', {}, `付款合計 ${fmt(data.payments_out.total_twd)}（${data.payments_out.count} 筆）`)),
+      // N-3 分列：現金/票據流入 vs 非現金沖抵，跳票失效另列不計入。
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)' } },
+        `收款分列：現金/匯款 ${fmt(data.receipts.breakdown?.cash_twd)}、`
+        + `票據 ${fmt(data.receipts.breakdown?.check_twd)}（未兌現 ${fmt(data.receipts.breakdown?.check_uncleared_twd)}）、`
+        + `對帳單結清未指定方式 ${fmt(data.receipts.breakdown?.statement_twd)}；`
+        + `現金/票據流入合計 ${fmt(data.receipts.cash_total)}、非現金沖抵 ${fmt(data.receipts.offset_total)}`
+        + (data.receipts.bounced_count ? `；跳票失效 ${fmt(data.receipts.bounced_total_twd)}（${data.receipts.bounced_count} 筆，不計入）` : '')),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)' } },
+        `付款分列：現金/匯款 ${fmt(data.payments_out.breakdown?.cash_twd)}、`
+        + `票據 ${fmt(data.payments_out.breakdown?.check_twd)}（未兌現 ${fmt(data.payments_out.breakdown?.check_uncleared_twd)}）、`
+        + `對帳單結清未指定方式 ${fmt(data.payments_out.breakdown?.statement_twd)}；`
+        + `現金/票據流出合計 ${fmt(data.payments_out.cash_total)}、非現金沖抵 ${fmt(data.payments_out.offset_total)}`
+        + (data.payments_out.bounced_count ? `；跳票失效 ${fmt(data.payments_out.bounced_total_twd)}（${data.payments_out.bounced_count} 筆，不計入）` : '')),
       groupTable('收款（依客戶）', data.receipts.by_party, 'party_name'),
       groupTable('收款（依方式）', data.receipts.by_method, 'method_label'),
       groupTable('付款（依供應商）', data.payments_out.by_party, 'party_name'),
       groupTable('付款（依方式）', data.payments_out.by_method, 'method_label'),
       ...(data.uncleared_checks ? [
         el('h3', { style: { fontSize: '14px', margin: '12px 0 6px' } },
-          `未兌現支票（票到期日 ≥ ${data.uncleared_checks.today}，共 ${data.uncleared_checks.count} 張；`
-          + `應收票據 ${fmt(data.uncleared_checks.receipts_twd)}、應付票據 ${fmt(data.uncleared_checks.payments_twd)}）`),
+          `未兌現支票（含逾期未兌現，共 ${data.uncleared_checks.count} 張；`
+          + `應收票據 ${fmt(data.uncleared_checks.receipts_twd)}、應付票據 ${fmt(data.uncleared_checks.payments_twd)}`
+          + (data.uncleared_checks.overdue_count
+            ? `；逾期未兌現 ${data.uncleared_checks.overdue_count} 張 ${fmt(data.uncleared_checks.overdue_twd)}` : '')
+          + '）'),
         data.uncleared_checks.entries.length
-          ? table(['收/付', '對象', '單號', '票號', '支票到期日', '金額'],
+          ? table(['收/付', '對象', '單號', '票號', '支票到期日', '狀態', '金額', '操作'],
             data.uncleared_checks.entries.map((r) => el('tr', {},
               el('td', {}, r.kind === 'receipt' ? '收款' : '付款'),
               el('td', {}, r.party_name ?? '—'),
               el('td', { class: 'mono' }, r.doc_no ?? '—'),
               el('td', { class: 'mono' }, r.check_no ?? '—'),
-              el('td', {}, r.check_due_date ?? '—'),
-              el('td', { class: 'numeric' }, fmt(r.amount_twd)))))
+              el('td', {}, r.check_due_date ?? '（無到期日）'),
+              el('td', { style: r.overdue ? { color: 'var(--danger)', fontWeight: '600' } : {} },
+                r.overdue ? '逾期未兌現' : '未兌現'),
+              el('td', { class: 'numeric' }, fmt(r.amount_twd)),
+              el('td', {}, ...(isAdmin() ? [el('button', {
+                type: 'button', class: 'btn btn-ghost btn-sm',
+                onclick: async () => {
+                  const note = window.prompt('跳票/退票原因（可留空）：', '');
+                  if (note === null) return;
+                  try {
+                    await api.post(`/api/payments/${r.id}/check-bounced`, { bounced: true, note: note || null });
+                    await load();
+                  } catch (err) { await alertDialog({ title: '標記跳票失敗', message: err.message || '標記跳票失敗', tone: 'error' }); }
+                },
+              }, '標記跳票')] : [])))))
           : el('p', { style: { color: 'var(--muted)', fontSize: '13px' } }, '無未兌現支票'),
       ] : []),
       el('h3', { style: { fontSize: '14px', margin: '12px 0 6px' } }, '逐筆明細'),
@@ -128,7 +158,7 @@ export async function render(element) {
             el('td', { class: 'mono' }, r.doc_no ?? '—'),
             el('td', {}, r.method_label),
             el('td', {}, r.method === 'check'
-              ? `${r.check_no ?? '—'}／${r.check_due_date ?? '—'}${r.check_cleared ? '（已兌現）' : ''}` : '—'),
+              ? `${r.check_no ?? '—'}／${r.check_due_date ?? '—'}${r.check_bounced ? '（已跳票，失效）' : r.check_cleared ? '（已兌現）' : '（未兌現）'}` : '—'),
             el('td', { class: 'numeric' }, fmt(r.amount_twd)),
             el('td', {}, r.note ?? '—'))))
         : el('p', { style: { color: 'var(--muted)', fontSize: '13px' } }, '期間內無收付款'),

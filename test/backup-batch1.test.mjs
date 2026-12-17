@@ -293,8 +293,8 @@ test('C9/M3: single missing attachment does not block migration; pre-migration b
 
   const backupsDir = join(backupBaseDir(), 'backups');
   const before = new Set(existsSync(backupsDir) ? readdirSync(backupsDir) : []);
-  const reopened = openDb(file); // 遷移 v14→v15 不可被缺檔擋住
-  assert.equal(Number(reopened.prepare('PRAGMA user_version').get().user_version), 15);
+  const reopened = openDb(file); // 遷移 v14→v16 不可被缺檔擋住
+  assert.equal(Number(reopened.prepare('PRAGMA user_version').get().user_version), 16);
   assert.equal(
     reopened.prepare('select count(*) c from attachments where original_name = ?').get(originalName).c, 1,
   );

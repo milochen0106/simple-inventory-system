@@ -238,8 +238,8 @@ test('B5: migration v14->v15 adds statement_id and backfills only system stateme
   db.exec('ALTER TABLE payments DROP COLUMN statement_id');
   db.exec('PRAGMA user_version = 14');
   migrate(db);
-  assert.equal(SCHEMA_VERSION, 15);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 15);
+  assert.equal(SCHEMA_VERSION, 16);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get().user_version), 16);
   const rows = listPayments(db, 'sale', s.id);
   assert.equal(rows.find((p) => p.id === auto.id).statement_id, stmtId);
   assert.equal(rows.find((p) => p.id === manual.id).statement_id, null);

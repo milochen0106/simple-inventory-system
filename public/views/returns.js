@@ -554,7 +554,10 @@ export async function renderReturnDetail(element, params) {
       if (!ok) return;
       errorBox.style.display = 'none';
       try {
-        await api.del(`/api/returns/${params.id}`);
+        const deleted = await api.del(`/api/returns/${params.id}`);
+        if (deleted?.warning) {
+          await alertDialog({ title: '刪除退貨單', message: `單據已刪除。\n警示：${deleted.warning}` });
+        }
         location.hash = '#/returns';
       } catch (err) {
         errorBox.textContent = err.message || '刪除失敗';

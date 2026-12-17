@@ -643,7 +643,10 @@ export async function renderPurchaseForm(element, params) {
       if (!ok) return;
       errorBox.style.display = 'none';
       try {
-        await api.del(`/api/purchases/${params.id}`);
+        const deleted = await api.del(`/api/purchases/${params.id}`);
+        if (deleted?.warning) {
+          await alertDialog({ title: '刪除進貨單', message: `單據已刪除。\n警示：${deleted.warning}` });
+        }
         location.hash = '#/purchases';
       } catch (err) {
         errorBox.textContent = err.message || '刪除失敗';

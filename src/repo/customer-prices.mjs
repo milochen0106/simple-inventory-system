@@ -11,6 +11,8 @@ import { getAuthUserId } from '../auth-context.mjs';
 import { requireDateStr, todayTaipei } from './payment-terms.mjs';
 import { getProduct } from './products.mjs';
 import { getParty } from './parties.mjs';
+import { assertNotClosed } from './controls.mjs';
+import { assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 
 function normalizePrice(value) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
@@ -28,6 +30,7 @@ function normalizeId(value, field, label) {
 
 function optionalText(value) {
   if (value == null || String(value).trim() === '') return null;
+  assertTextLength(String(value).trim(), '備註', MAX_NOTE_LENGTH);
   return String(value).trim();
 }
 
@@ -95,6 +98,8 @@ export function upsertCustomerPrice(db, {
   const effectiveFrom = effective_from == null || effective_from === ''
     ? todayTaipei() : requireDateStr(effective_from, '價格生效日期');
   const noteText = optionalText(note);
+  // B-08：生效日落在關帳期間的客價不可新增/修改（回溯改價改寫已關帳期間帶價）。
+  assertNotClosed(db, effectiveFrom, '客戶別價格（生效日）');
   return tx(db, () => {
     const customer = getParty(db, 'customer', customerId);
     const product = getProduct(db, productId);
@@ -142,6 +147,7 @@ export function deleteCustomerPrice(db, id, { note } = {}) {
   return tx(db, () => {
     const row = db.prepare(`${SELECT} where cp.id = ?`).get(Number(id));
     if (!row) throw new AppError(`找不到客戶別價格（id：${id}）`, 'NOT_FOUND', { id });
+    assertNotClosed(db, row.effective_from, '客戶別價格（生效日）');
     db.prepare('delete from customer_prices where id = ?').run(row.id);
     writeHistory(db, {
       customer: { id: row.customer_id, name: row.customer_name },

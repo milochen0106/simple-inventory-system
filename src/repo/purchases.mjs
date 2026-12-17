@@ -11,6 +11,7 @@
 // 全台幣計價（Sprint 3）：金額整數分、單位成本整數毫分（M4）；原幣別僅備註欄記錄，不參與計算。
 // 海外模式（import_mode='overseas'）後端強制 tax_rate=0、tax_in_cost=0（D4）。
 import { AppError } from '../errors.mjs';
+import { assertItemCount, assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import {
@@ -35,6 +36,7 @@ const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function optionalText(value) {
   if (value == null || value === '') return null;
+  assertTextLength(value, '備註', MAX_NOTE_LENGTH);
   return String(value);
 }
 
@@ -122,6 +124,7 @@ function normalizeItems(db, items) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new AppError('至少需要一個品項', 'BAD_REQUEST', { items });
   }
+  assertItemCount(items);
 
   return items.map((raw, index) => {
     const item = raw ?? {};
@@ -653,9 +656,9 @@ export function updatePurchase(db, id, payload = {}) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
  */
-export function deletePurchase(db, id) {
+export function deletePurchase(db, id, { attachmentsDir } = {}) {
   let removedAttachmentFiles = [];
-  const result = tx(db, () => {
+  tx(db, () => {
     const before = getPurchase(db, id);
     assertNotClosed(db, before.header.date, '進貨單');
 
@@ -685,8 +688,13 @@ export function deletePurchase(db, id) {
     db.prepare('delete from purchases where id = ?').run(id);
     rebuildInventory(db, productIds);
   });
-  removeAttachmentFiles(removedAttachmentFiles);
-  return result;
+  const cleanup = removeAttachmentFiles(removedAttachmentFiles, { attachmentsDir, db });
+  return {
+    ok: true,
+    ...(cleanup.warning
+      ? { warning: cleanup.warning, pending_cleanup: cleanup.pending_cleanup }
+      : {}),
+  };
 }
 
 const PURCHASE_SORT = Object.freeze({

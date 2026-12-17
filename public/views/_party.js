@@ -26,9 +26,13 @@ export function buildPartySummary(party) {
   const lastMonthUnreceived = Number(party.last_month_unreceived ?? 0);
   const thisMonthTotal = Number(party.this_month_total ?? 0);
 
+  const notesCents = Number(party.notes_cents ?? 0);
   return {
     totalText: twdMoney(totalCents),
     unpaidText: twdMoney(unpaidCents),
+    notesText: twdMoney(notesCents),
+    notesOverdueText: twdMoney(party.notes_overdue_cents ?? 0),
+    exposureText: twdMoney(party.exposure_cents ?? unpaidCents + notesCents),
     thisMonthReceivedText: twdMoney(thisMonthReceived),
     lastMonthUnreceivedText: twdMoney(lastMonthUnreceived),
     thisMonthTotalText: twdMoney(thisMonthTotal),
@@ -107,6 +111,9 @@ export function buildPartyRows(parties) {
     is_active: p.is_active ?? 1,
     total_cents: Number(p.total_cents ?? 0),
     unpaid_cents: Number(p.unpaid_cents ?? 0),
+    notes_cents: Number(p.notes_cents ?? 0),
+    notes_overdue_cents: Number(p.notes_overdue_cents ?? 0),
+    exposure_cents: Number(p.exposure_cents ?? 0),
     this_month_total: Number(p.this_month_total ?? 0),
     last_month_unreceived: Number(p.last_month_unreceived ?? 0),
     this_month_received: Number(p.this_month_received ?? 0),
@@ -514,8 +521,18 @@ async function renderPartyDetail(kind, element, id) {
             el('span', { class: 'info-bar-value' }, summary.totalText),
           ),
           el('div', { class: 'info-bar-item' },
-            el('span', { class: 'info-bar-label' }, kind === 'supplier' ? '未付款' : '未收款'),
+            el('span', { class: 'info-bar-label' }, kind === 'supplier' ? '應付帳款' : '應收帳款'),
             el('span', { class: `info-bar-value ${summary.isOverdue ? 'danger' : ''}`.trim() }, summary.unpaidText),
+          ),
+          el('div', { class: 'info-bar-item' },
+            el('span', { class: 'info-bar-label' }, kind === 'supplier' ? '應付票據（未兌現）' : '應收票據（未兌現）'),
+            el('span', { class: 'info-bar-value' },
+              Number(party.notes_overdue_cents ?? 0) > 0
+                ? `${summary.notesText}（逾期未兌現 ${summary.notesOverdueText}）` : summary.notesText),
+          ),
+          el('div', { class: 'info-bar-item' },
+            el('span', { class: 'info-bar-label' }, '總曝險'),
+            el('span', { class: 'info-bar-value' }, summary.exposureText),
           ),
           ...(kind === 'supplier'
             ? [el('div', { class: 'info-bar-item' },
@@ -550,7 +567,7 @@ async function renderPartyDetail(kind, element, id) {
             el('span', { class: 'info-bar-label' }, '信用額度'),
             el('span', { class: 'info-bar-value' },
               party.credit_limit_twd == null ? '不設限'
-                : `${twdMoney(party.unpaid_cents)} / ${twdMoney(party.credit_limit_twd)}`
+                : `${twdMoney(party.exposure_cents ?? party.unpaid_cents)} / ${twdMoney(party.credit_limit_twd)}`
                   + `（${party.credit_usage_ratio == null ? '—' : `${Math.round(party.credit_usage_ratio * 100)}%`}）`),
           )] : []),
         ),

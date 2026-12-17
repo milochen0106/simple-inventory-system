@@ -13,6 +13,7 @@
 //
 // 庫存檢查先合併「同商品多列」的總需求量再比對，不足時整張單不儲存。
 import { AppError } from '../errors.mjs';
+import { assertItemCount, assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
 import { decimalPlaces, lineAmount, qtyToMilli, taxOf } from '../../shared/domain.mjs';
 import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
@@ -36,6 +37,7 @@ const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function optionalText(value) {
   if (value == null || value === '') return null;
+  assertTextLength(value, '備註', MAX_NOTE_LENGTH);
   return String(value);
 }
 
@@ -151,6 +153,7 @@ function normalizeItems(db, items, customerId = null, docDate = null) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new AppError('至少需要一個品項', 'BAD_REQUEST', { items });
   }
+  assertItemCount(items);
 
   return items.map((raw, index) => {
     const item = raw ?? {};
@@ -555,9 +558,9 @@ export function updateSale(db, id, payload = {}) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number} id
  */
-export function deleteSale(db, id) {
+export function deleteSale(db, id, { attachmentsDir } = {}) {
   let removedAttachmentFiles = [];
-  const result = tx(db, () => {
+  tx(db, () => {
     const before = getSale(db, id);
     assertNotClosed(db, before.header.date, '銷貨單');
 
@@ -590,8 +593,13 @@ export function deleteSale(db, id) {
     rebuildInventory(db, productIds);
   });
   // F5：交易提交後才刪附件實體檔（紀錄已同交易刪除並留稽核）。
-  removeAttachmentFiles(removedAttachmentFiles);
-  return result;
+  const cleanup = removeAttachmentFiles(removedAttachmentFiles, { attachmentsDir, db });
+  return {
+    ok: true,
+    ...(cleanup.warning
+      ? { warning: cleanup.warning, pending_cleanup: cleanup.pending_cleanup }
+      : {}),
+  };
 }
 
 const SALE_SORT = Object.freeze({

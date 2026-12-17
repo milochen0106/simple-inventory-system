@@ -2,7 +2,7 @@
 // reader 完全看不到：canWrite() 為 false 時不渲染、不發任何附件 API 請求。
 // admin/operator 可上傳（PDF/JPG/PNG、單檔 10 MB）與下載；刪除僅 admin 顯示。
 import { api } from './api.mjs';
-import { el, confirmDialog, fmtTaipeiTime } from './dom.mjs';
+import { el, alertDialog, confirmDialog, fmtTaipeiTime } from './dom.mjs';
 import { canWrite, isAdmin } from './role.mjs';
 
 const ENDPOINTS = { purchase: 'purchases', sale: 'sales', return: 'returns' };
@@ -39,6 +39,9 @@ export function attachmentSection({ docType, docId }) {
       accept: '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png',
       'aria-label': '選擇附件檔案（PDF、JPG、PNG，單檔上限 10 MB）',
     });
+    // 冪等鍵：選檔時產生，失敗重試沿用（同檔重送不重複建立）；換檔才換鍵。
+    let uploadKey = null;
+    fileInput.addEventListener('change', () => { uploadKey = crypto.randomUUID(); });
     const uploadBtn = el('button', {
       type: 'button',
       class: 'btn btn-ghost btn-sm',
@@ -51,12 +54,15 @@ export function attachmentSection({ docType, docId }) {
           return;
         }
         uploadBtn.disabled = true;
+        fileInput.disabled = true;
+        uploadKey ??= crypto.randomUUID();
         try {
           const res = await fetch(`/api/${endpoint}/${docId}/attachments`, {
             method: 'POST',
             headers: {
               'Content-Type': file.type || 'application/octet-stream',
               'X-Filename': encodeURIComponent(file.name),
+              'Idempotency-Key': uploadKey,
             },
             body: file,
           });
@@ -67,6 +73,7 @@ export function attachmentSection({ docType, docId }) {
           errorBox.textContent = err.message || '上傳失敗';
           errorBox.style.display = 'block';
           uploadBtn.disabled = false;
+          fileInput.disabled = false;
         }
       },
     }, '上傳附件');
@@ -100,8 +107,14 @@ export function attachmentSection({ docType, docId }) {
                 });
                 if (!ok) return;
                 try {
-                  await api.del(`/api/attachments/${row.id}`);
+                  const deleted = await api.del(`/api/attachments/${row.id}`);
                   await load();
+                  if (deleted?.warning) {
+                    await alertDialog({
+                      title: '刪除附件',
+                      message: `附件紀錄已刪除。\n警示：${deleted.warning}`,
+                    });
+                  }
                 } catch (err) {
                   errorBox.textContent = err.message || '刪除失敗';
                   errorBox.style.display = 'block';
