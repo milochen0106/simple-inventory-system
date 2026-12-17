@@ -13,7 +13,7 @@
 // （409 PRODUCT_DUPLICATE），資料庫唯一索引為最後防線。
 import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
-import { decimalPlaces, divHalfUp, normalizeProductKey, qtyToMilli } from '../../shared/domain.mjs';
+import { decimalPlaces, mulDivHalfUp, normalizeProductKey, qtyToMilli } from '../../shared/domain.mjs';
 
 // 供 HTTP 層（CSV 匯入）經 repo 物件取用。
 export { normalizeProductKey };
@@ -421,7 +421,8 @@ export function getProductBySku(db, sku) {
 
 /**
  * 新增商品，回傳新 id。SKU 留空時自動產生（D7-T4）。
- * set 套件可同時帶 components 組成清單（SET-2）；set 不建庫存。
+ * set 套件必須同時帶 components 組成清單且至少一個零件（與 UI 一致，
+ * 空組成 set 不可建檔）；set 不建庫存。
  *
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{ name: string, spec?: string|null, material?: string|null,
@@ -445,8 +446,15 @@ export function createProduct(db, data = {}) {
   }
 
   return tx(db, () => {
-    const components = productType === 'set' && data.components !== undefined
-      ? normalizeComponents(db, data.components) : [];
+    const components = productType === 'set'
+      ? normalizeComponents(db, data.components ?? []) : [];
+    if (productType === 'set' && components.length === 0) {
+      throw new AppError(
+        'set 套件請至少設定一個組成零件，空組成 set 不可建檔。',
+        'BAD_REQUEST',
+        { product_type: productType },
+      );
+    }
     const finalSku = sku ?? generateSku(db);
     const normKey = assertNoDuplicate(db, { name, spec, material, sku: finalSku, barcode });
     const result = db.prepare(
@@ -555,6 +563,14 @@ export function updateProduct(db, id, data = {}) {
           { id, referenced_by_set: referencedBy.name },
         );
       }
+      // part 轉 set 必須在同一次更新帶入組成，避免產生空組成 set。
+      if (!Object.hasOwn(data, 'components')) {
+        throw new AppError(
+          '改為 set 套件時請至少設定一個組成零件，空組成 set 不可建檔。',
+          'BAD_REQUEST',
+          { id, product_type: nextType },
+        );
+      }
     }
     sets.push('product_type = ?', 'price_unit = ?');
     params.push(nextType, priceUnitForType(nextType));
@@ -562,10 +578,24 @@ export function updateProduct(db, id, data = {}) {
   }
   if (Object.hasOwn(data, 'components')) {
     if (nextType !== 'set') {
-      throw new AppError('零件（part）不可設定 set 組成', 'BAD_REQUEST', { product_type: nextType });
+      // part（或 set 轉 part）帶空陣列視為無組成，不擋；帶實際組成才擋。
+      if (Array.isArray(data.components) && data.components.length === 0) {
+        // no-op：set 轉 part 已於上方清除組成。
+      } else {
+        throw new AppError('零件（part）不可設定 set 組成', 'BAD_REQUEST', { product_type: nextType });
+      }
+    } else {
+      const components = normalizeComponents(db, data.components, { setProductId: id });
+      if (components.length === 0) {
+        throw new AppError(
+          'set 套件請至少設定一個組成零件，組成不可清空（若不再使用請改為停用或轉為零件）。',
+          'BAD_REQUEST',
+          { id, product_type: nextType },
+        );
+      }
+      replaceSetComponents(db, id, components);
+      componentsChanged = true;
     }
-    replaceSetComponents(db, id, normalizeComponents(db, data.components, { setProductId: id }));
-    componentsChanged = true;
   }
   if (Object.hasOwn(data, 'default_sale_price_twd')) {
     sets.push('default_sale_price_twd = ?');
@@ -677,7 +707,8 @@ function totalQtyMilli(db) {
 
 /**
  * 合併重複商品（D7）：同一正規化鍵群組內，保留一個主檔，其餘停用。
- * 全部明細（進貨／銷貨／庫存調整）改指主檔，合併商品絕不直接刪除，
+ * set 合併另要求重複 set 組成與主檔完全一致（不一致回 409 擋下），
+ * 合併後保留主檔組成。全部明細（進貨／銷貨／庫存調整）改指主檔，合併商品絕不直接刪除，
  * 備註寫入「已合併至 SKU：X」。合併後重播庫存，全庫總數量必須守恆，
  * 平均成本差異列入合併報告供人工確認，不默默接受。
  *
@@ -710,6 +741,41 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
           'BAD_REQUEST',
           { master_id: masterId, duplicate_id: dup.id },
         );
+      }
+    }
+
+    // set 合併前提：重複 set 與主檔是同一套件的完整組成，組成必須完全一致
+    // （同零件、同每組用量）才可合併並保留主檔組成；不一致代表兩者實際是
+    // 不同套件或組成已分歧，擋下人工處理，絕不相加用量（相同組成會翻倍）。
+    // 全部重複對象先檢核完才動任何資料，擋下時不留半套變更（另有交易回滾）。
+    const compositionOf = (setId) => new Map(
+      db.prepare('select component_product_id, qty_per_set from set_components where set_product_id = ?')
+        .all(setId)
+        .map((row) => [Number(row.component_product_id), qtyToMilli(Number(row.qty_per_set), '每組用量')]),
+    );
+    if (master.product_type === 'set') {
+      const masterComposition = compositionOf(masterId);
+      for (const dup of merged) {
+        const dupComposition = compositionOf(dup.id);
+        const identical = dupComposition.size === masterComposition.size
+          && [...masterComposition].every(([componentId, qtyMilli]) => dupComposition.get(componentId) === qtyMilli);
+        if (!identical) {
+          throw new AppError(
+            `重複 set「${dup.name}」（SKU：${dup.sku}）與主檔 set「${master.name}」（SKU：${master.sku}）組成不一致，無法合併；`
+            + '請先確認兩者組成（零件與每組用量）完全相同，或人工調整組成後再合併。',
+            'CONFLICT',
+            {
+              master_id: masterId,
+              duplicate_id: dup.id,
+              master_components: [...masterComposition].map(([component_product_id, qtyMilli]) => (
+                { component_product_id, qty_per_set: qtyMilli / 1000 }
+              )),
+              duplicate_components: [...dupComposition].map(([component_product_id, qtyMilli]) => (
+                { component_product_id, qty_per_set: qtyMilli / 1000 }
+              )),
+            },
+          );
+        }
       }
     }
 
@@ -760,10 +826,16 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
             .run(masterId, row.id);
         }
       }
-      // return_item_components：同退貨明細已有主檔成分時合併用量並保留原成本總額
-      const returnRows = db.prepare(
-        'select id, return_item_id, qty_per_set, cost_twd from return_item_components where component_product_id = ?',
-      ).all(dupId);
+      // return_item_components：同退貨明細已有主檔成分時合併用量並保留原成本總額。
+      // unit_cost_twd 為「分/個」：成本總額 ÷（退貨組數 × 合併後每組用量總和），
+      // 不可只除每組用量（退貨組數 ≠ 1 時會放大單位成本、污染重播平均成本）。
+      // 以千分位整數精確計算：unit = cost × 10^6 ÷（退貨組數千分位 × 每組用量千分位）。
+      const returnRows = db.prepare(`
+        select ric.id, ric.return_item_id, ric.qty_per_set, ric.cost_twd, ri.qty as return_qty
+          from return_item_components ric
+          join return_items ri on ri.id = ric.return_item_id
+         where ric.component_product_id = ?
+      `).all(dupId);
       for (const row of returnRows) {
         const existing = db.prepare(
           'select id, qty_per_set, cost_twd from return_item_components where return_item_id = ? and component_product_id = ?',
@@ -771,9 +843,14 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
         if (existing) {
           const qty = sumQtyPerSet(existing.qty_per_set, row.qty_per_set);
           const cost = Number(existing.cost_twd) + Number(row.cost_twd);
+          const unitCost = mulDivHalfUp(
+            cost,
+            1000000,
+            qtyToMilli(Number(row.return_qty), '退貨組數') * qtyToMilli(qty, '每組用量'),
+          );
           db.prepare(
             'update return_item_components set qty_per_set = ?, unit_cost_twd = ?, cost_twd = ? where id = ?',
-          ).run(qty, divHalfUp(cost, qty), cost, existing.id);
+          ).run(qty, unitCost, cost, existing.id);
           db.prepare('delete from return_item_components where id = ?').run(row.id);
         } else {
           db.prepare('update return_item_components set component_product_id = ? where id = ?')
@@ -782,23 +859,13 @@ export function mergeProducts(db, masterId, duplicateIds = []) {
       }
     }
 
-    /** set 合併：重複 set 的組成搬入主檔 set，同零件合併每組用量。 */
+    /**
+     * set 合併：組成已於合併前檢核與主檔完全一致，保留主檔組成，
+     * 僅移除重複 set 的組成列（不可相加，否則相同組成翻倍）。
+     * 零件合併時 set 內同零件相加在 remapComponentReferences，語意不同、保留不變。
+     */
     function moveSetComponents(dupId) {
-      const rows = db.prepare(
-        'select id, component_product_id, qty_per_set from set_components where set_product_id = ?',
-      ).all(dupId);
-      for (const row of rows) {
-        const existing = db.prepare(
-          'select id, qty_per_set from set_components where set_product_id = ? and component_product_id = ?',
-        ).get(masterId, row.component_product_id);
-        if (existing) {
-          db.prepare('update set_components set qty_per_set = ? where id = ?')
-            .run(sumQtyPerSet(existing.qty_per_set, row.qty_per_set), existing.id);
-          db.prepare('delete from set_components where id = ?').run(row.id);
-        } else {
-          db.prepare('update set_components set set_product_id = ? where id = ?').run(masterId, row.id);
-        }
-      }
+      db.prepare('delete from set_components where set_product_id = ?').run(dupId);
     }
 
     /** 客戶別價格：主檔已有該客戶價格時保留主檔，否則搬移。 */

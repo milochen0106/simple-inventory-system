@@ -477,7 +477,7 @@ export async function render(element, params) {
             'sales: doc_no, date, customer_name, tax_rate, paid, paid_amount_twd, invoice_no, invoice_date, invoice_status, note, product_name, product_spec, product_material, product_sku, qty, price_unit, unit_price_twd, item_note\n' +
             '第一列為標題；交易單每列一品項、同一 doc_no 多列合併；金額為整數「分」（台幣），商品/往來對象名稱需完全相符；重複來源單號會略過。UTF-8 編碼。\n' +
             '進貨 import_mode 為 overseas（海外，稅率強制 0）或 local（本土）；source_currency/source_amount/source_exchange_rate 為原幣別備註（選填，三欄全填或全空，不影響金額計算）。\n' +
-            'product_type 為 part（零件，pcs）或 set（套件）；set 組成可用 components 欄填「SKU:每組用量;SKU:每組用量」（分號分隔，零件列可排在 set 之後，每組用量最多 3 位小數），或於商品詳情維護；零件不可填 components。銷貨數量填「組」、單價為每組台幣價；進貨只能進零件（pcs）。100pcs 已移除，出現將列入錯誤報告。'
+            'product_type 為 part（零件，pcs）或 set（套件）；set 必須以 components 欄填組成「SKU:每組用量;SKU:每組用量」（至少一個零件，分號分隔，零件列可排在 set 之後，每組用量最多 3 位小數），空組成 set 將列入錯誤報告；零件不可填 components。銷貨數量填「組」、單價為每組台幣價；進貨只能進零件（pcs）。100pcs 已移除，出現將列入錯誤報告。'
           ),
         ),
       ),

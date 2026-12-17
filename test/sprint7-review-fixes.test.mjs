@@ -77,7 +77,12 @@ test('RF-01: updateProduct blocks part→set when referenced by a set component'
     name: '空套件', product_type: 'set',
     components: [{ component_product_id: part, qty_per_set: 1 }],
   });
-  updateProduct(db, set, { components: [] });
+  // set 組成不可清空（v1.13.2 起與 UI 一致擋下），組成保持不變
+  assert.throws(
+    () => updateProduct(db, set, { components: [] }),
+    (err) => err.code === 'BAD_REQUEST' && /至少設定一個組成零件/.test(err.message),
+  );
+  assert.equal(getProduct(db, set).components.length, 1);
   updateProduct(db, emptySet, { product_type: 'part' });
   assert.equal(getProduct(db, emptySet).product_type, 'part');
   assert.equal(getProduct(db, emptySet).components.length, 0);
@@ -180,12 +185,11 @@ test('RF-03: mergeProducts remaps set components, sale/return snapshots and cust
   db.close();
 });
 
-test('RF-04: mergeProducts merges duplicate set products and sums conflicting components', () => {
+test('RF-04: mergeProducts merges duplicate set with identical composition without doubling', () => {
   const db = openDb();
   const customer = createParty(db, 'customer', { name: '客戶' });
   const a = createProduct(db, { name: '零件A' });
   const b = createProduct(db, { name: '零件B' });
-  const c = createProduct(db, { name: '零件C' });
   const master = createProduct(db, {
     name: '重複套件', spec: 'S1', material: 'M1', product_type: 'set', sku: 'SET-MASTER',
     components: [
@@ -198,10 +202,11 @@ test('RF-04: mergeProducts merges duplicate set products and sums conflicting co
     insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
     values ('重複套件', 'S1', 'M1', 'set', 'set', 0, 0, 0, 1, 'SET-DUP', ?)
   `).run(normalizeProductKey('重複套件', 'S1', 'M1')).lastInsertRowid);
+  // 重複 set 組成與主檔完全相同（A×1、B×2）：合併保留主檔組成，不得翻倍為 A×2、B×4
   db.prepare('insert into set_components (set_product_id, component_product_id, qty_per_set) values (?, ?, ?)')
-    .run(dupId, b, 3);
+    .run(dupId, a, 1);
   db.prepare('insert into set_components (set_product_id, component_product_id, qty_per_set) values (?, ?, ?)')
-    .run(dupId, c, 4);
+    .run(dupId, b, 2);
   upsertCustomerPrice(db, { customer_id: customer, product_id: master, price_twd: 1000 });
   upsertCustomerPrice(db, { customer_id: customer, product_id: dupId, price_twd: 2000 });
 
@@ -209,14 +214,188 @@ test('RF-04: mergeProducts merges duplicate set products and sums conflicting co
   const byComponent = new Map(
     getProduct(db, master).components.map((x) => [x.component_product_id, x.qty_per_set]),
   );
+  assert.equal(byComponent.size, 2);
   assert.equal(byComponent.get(a), 1);
-  assert.equal(byComponent.get(b), 5);
-  assert.equal(byComponent.get(c), 4);
+  assert.equal(byComponent.get(b), 2);
   assert.equal(getProduct(db, dupId).components.length, 0);
   assert.equal(getProduct(db, dupId).is_active, 0);
   assert.equal(listCustomerPrices(db, { product_id: master })[0].price_twd, 1000);
   assert.equal(listCustomerPrices(db, { product_id: dupId }).length, 0);
   assert.equal(findDuplicateGroups(db).length, 0);
+  db.close();
+});
+
+test('RF-12: part merge after selling/returning 3 sets keeps return unit cost per piece', () => {
+  // v1.13.1 審查重大 1 重現案例。手算：
+  // 主檔進 20@100 分、重複進 20@200 分；set 組成主檔×1＋重複×2；賣 3 組、退 3 組。
+  // 退貨快照成本 = 3組×1×100 + 3組×2×200 = 1500 分，總個數 3組×3個/組 = 9 個，
+  // 合併後單位成本 = 1500÷9 = 166.67 → 167 分/個（舊公式漏除組數得 500 分）。
+  // 重播：進貨後平均 (20×100+20×200)/40 = 150 分、庫存 40；銷貨 9 個平均不變、庫存 31；
+  // 退貨 9 個@167 回補 → 平均 (31×150+9×167)/40 = 153.825 → 154 分（約 150），庫存 40。
+  const db = openDb();
+  const supplierId = createParty(db, 'supplier', { name: '供應商' });
+  const customerId = createParty(db, 'customer', { name: '客戶' });
+  const master = createProduct(db, { name: 'O-Ring', spec: '20*2.4', material: 'NBR', sku: 'OR-MASTER' });
+  db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
+  const dupId = Number(db.prepare(`
+    insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    values ('O-Ring', '20*2.4', 'NBR', 'part', 'pcs', 0, 0, 0, 1, 'OR-DUP', ?)
+  `).run(normalizeProductKey('O-Ring', '20*2.4', 'NBR')).lastInsertRowid);
+  createPurchase(db, {
+    supplier_id: supplierId, date: '2026-11-01', import_mode: 'local', tax_rate: 0,
+    items: [{ product_id: master, qty: 20, unit_price_twd: 100 }],
+  });
+  createPurchase(db, {
+    supplier_id: supplierId, date: '2026-11-02', import_mode: 'local', tax_rate: 0,
+    items: [{ product_id: dupId, qty: 20, unit_price_twd: 200 }],
+  });
+  const setId = createProduct(db, {
+    name: '合併退貨 set', product_type: 'set', default_sale_price_twd: 50000,
+    components: [
+      { component_product_id: master, qty_per_set: 1 },
+      { component_product_id: dupId, qty_per_set: 2 },
+    ],
+  });
+  const sale = createSale(db, {
+    customer_id: customerId, date: '2026-12-05', tax_rate: 0,
+    items: [{ product_id: setId, qty: 3, price_unit: 'set', unit_price_twd: 50000 }],
+  });
+  const ret = createReturn(db, {
+    type: 'sales_return', party_id: customerId, date: '2026-12-06',
+    original_doc_id: sale.id, items: [{ product_id: setId, qty: 3 }],
+  });
+
+  const report = mergeProducts(db, master, [dupId]);
+  assert.equal(report.total_qty_before, report.total_qty_after);
+  const masterAfter = getProduct(db, master);
+  assert.equal(masterAfter.stock_qty, 40);
+  assert.equal(masterAfter.avg_cost_twd, 154);
+  assert.ok(Math.abs(masterAfter.avg_cost_twd - 150) <= 5, '平均成本應約 150 分');
+
+  // 零件合併時 set 內同零件相加保留：主檔×1＋重複×2 = 主檔×3
+  const setAfter = getProduct(db, setId);
+  assert.equal(setAfter.components.length, 1);
+  assert.equal(setAfter.components[0].component_product_id, master);
+  assert.equal(setAfter.components[0].qty_per_set, 3);
+
+  const saleAfter = getSale(db, sale.id);
+  assert.equal(saleAfter.items[0].components.length, 1);
+  assert.equal(saleAfter.items[0].components[0].qty_per_set, 3);
+  assert.equal(saleAfter.items[0].components[0].unit_cost_twd, 150);
+  assert.equal(saleAfter.items[0].components[0].cost_twd, 1350);
+
+  const retAfter = getReturn(db, ret.id);
+  assert.equal(retAfter.items[0].components.length, 1);
+  assert.equal(retAfter.items[0].components[0].component_product_id, master);
+  assert.equal(retAfter.items[0].components[0].qty_per_set, 3);
+  assert.equal(retAfter.items[0].components[0].unit_cost_twd, 167);
+  assert.equal(retAfter.items[0].components[0].cost_twd, 1500);
+  assert.equal(retAfter.header.cost_twd, 1500);
+  db.close();
+});
+
+test('RF-13: set merge with inconsistent composition returns 409 and leaves no partial changes', () => {
+  const db = openDb();
+  const customer = createParty(db, 'customer', { name: '客戶' });
+  const a = createProduct(db, { name: '零件A' });
+  const b = createProduct(db, { name: '零件B' });
+  const master = createProduct(db, {
+    name: '重複套件', spec: 'S1', material: 'M1', product_type: 'set', sku: 'SET-MASTER',
+    components: [
+      { component_product_id: a, qty_per_set: 1 },
+      { component_product_id: b, qty_per_set: 2 },
+    ],
+  });
+  db.exec('DROP INDEX IF EXISTS idx_products_norm_key');
+  const insertDupSet = (sku, components) => {
+    const id = Number(db.prepare(`
+      insert into products (name, spec, material, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+      values ('重複套件', 'S1', 'M1', 'set', 'set', 0, 0, 0, 1, ?, ?)
+    `).run(sku, normalizeProductKey('重複套件', 'S1', 'M1')).lastInsertRowid);
+    for (const [componentId, qty] of components) {
+      db.prepare('insert into set_components (set_product_id, component_product_id, qty_per_set) values (?, ?, ?)')
+        .run(id, componentId, qty);
+    }
+    return id;
+  };
+  const sameDup = insertDupSet('SET-DUP-SAME', [[a, 1], [b, 2]]);
+  const diffDup = insertDupSet('SET-DUP-DIFF', [[a, 1], [b, 3]]);
+  upsertCustomerPrice(db, { customer_id: customer, product_id: sameDup, price_twd: 2000 });
+
+  // 一致＋不一致同時合併：整批擋下，先處理的一致對象也不得留下半套變更
+  assert.throws(
+    () => mergeProducts(db, master, [sameDup, diffDup]),
+    (err) => err.code === 'CONFLICT' && /組成不一致/.test(err.message),
+  );
+  assert.equal(getProduct(db, sameDup).is_active, 1);
+  assert.equal(getProduct(db, diffDup).is_active, 1);
+  assert.equal(getProduct(db, sameDup).components.length, 2);
+  assert.deepEqual(
+    getProduct(db, master).components.map((x) => [x.component_product_id, x.qty_per_set]),
+    [[a, 1], [b, 2]],
+  );
+  assert.equal(listCustomerPrices(db, { product_id: sameDup })[0].price_twd, 2000);
+  assert.equal(listCustomerPrices(db, { product_id: master }).length, 0);
+  assert.equal(findDuplicateGroups(db).length, 1);
+
+  // 單獨合併組成一致者成功且不翻倍，客戶價搬移
+  mergeProducts(db, master, [sameDup]);
+  assert.deepEqual(
+    getProduct(db, master).components.map((x) => [x.component_product_id, x.qty_per_set]),
+    [[a, 1], [b, 2]],
+  );
+  assert.equal(getProduct(db, sameDup).is_active, 0);
+  assert.equal(listCustomerPrices(db, { product_id: master })[0].price_twd, 2000);
+  db.close();
+});
+
+test('RF-14: empty-composition set is rejected on create/update but legacy paths stay usable', () => {
+  const db = openDb();
+  const part = createProduct(db, { name: '零件A' });
+  const isEmptySetError = (err) => err.code === 'BAD_REQUEST' && /至少設定一個組成零件/.test(err.message);
+
+  // 建立：未帶組成、空陣列、price_unit=set 皆擋，且不留商品
+  assert.throws(() => createProduct(db, { name: '空套件1', product_type: 'set' }), isEmptySetError);
+  assert.throws(() => createProduct(db, { name: '空套件2', product_type: 'set', components: [] }), isEmptySetError);
+  assert.throws(() => createProduct(db, { name: '空套件3', price_unit: 'set' }), isEmptySetError);
+  assert.equal(Number(db.prepare("select count(*) as c from products where name like '空套件%'").get().c), 0);
+
+  const setId = createProduct(db, {
+    name: '正常套件', product_type: 'set',
+    components: [{ component_product_id: part, qty_per_set: 1 }],
+  });
+  // 更新：清空組成擋下且組成不變；一般欄位更新不受影響
+  assert.throws(() => updateProduct(db, setId, { components: [] }), isEmptySetError);
+  assert.equal(getProduct(db, setId).components.length, 1);
+  updateProduct(db, setId, { note: 'ok' });
+
+  // part 轉 set：未帶組成或空組成擋下；帶組成可轉
+  const plain = createProduct(db, { name: '散裝品' });
+  assert.throws(() => updateProduct(db, plain, { product_type: 'set' }), isEmptySetError);
+  assert.throws(() => updateProduct(db, plain, { product_type: 'set', components: [] }), isEmptySetError);
+  assert.equal(getProduct(db, plain).product_type, 'part');
+  updateProduct(db, plain, {
+    product_type: 'set',
+    components: [{ component_product_id: part, qty_per_set: 2 }],
+  });
+  assert.equal(getProduct(db, plain).product_type, 'set');
+
+  // set 轉 part：不帶組成、或帶空陣列皆可，組成清除
+  updateProduct(db, plain, { product_type: 'part' });
+  assert.equal(getProduct(db, plain).components.length, 0);
+  updateProduct(db, setId, { product_type: 'part', components: [] });
+  assert.equal(getProduct(db, setId).product_type, 'part');
+  assert.equal(getProduct(db, setId).components.length, 0);
+
+  // 舊資料空 set：一般欄位可維護、補組成可儲存，但不可再存空組成
+  const legacyId = Number(db.prepare(`
+    insert into products (name, product_type, price_unit, safety_stock, stock_qty, avg_cost_twd, is_active, sku, norm_key)
+    values ('舊空套件', 'set', 'set', 0, 0, 0, 1, 'LEGACY-SET', '舊空套件')
+  `).run().lastInsertRowid);
+  updateProduct(db, legacyId, { default_sale_price_twd: 1000, note: '維護中' });
+  assert.throws(() => updateProduct(db, legacyId, { components: [] }), isEmptySetError);
+  updateProduct(db, legacyId, { components: [{ component_product_id: part, qty_per_set: 1 }] });
+  assert.equal(getProduct(db, legacyId).components.length, 1);
   db.close();
 });
 
@@ -709,6 +888,70 @@ test('RF-22 HTTP: v11 deletions route returns list and enforces admin/operator r
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RF-23 HTTP: CSV empty-composition set is rejected and lowercase component SKU imports', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'sprint7-rf-csv-empty-'));
+  const dbFile = join(tmpDir, 'test.db');
+  // 模擬舊資料：既有零件 SKU 為小寫
+  const seedDb = openDb(dbFile);
+  const partId = createProduct(seedDb, { name: '零件A', sku: 'A-001' });
+  seedDb.prepare('update products set sku = ? where id = ?').run('a-001', partId);
+  seedDb.close();
+
+  const { port, close } = await startServer({ dbFile, port: 0, openBrowser: false });
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const { cookie } = await setupAdmin(baseUrl);
+  const authFetch = authedFetch(cookie);
+  try {
+    const csv = [
+      'sku,name,product_type,components',
+      'KIT-001,小寫組成套件,set,a-001:2',
+      'KIT-EMPTY,空組成套件,set,',
+      'KIT-EMPTY2,空組成套件2,set,;',
+      'B-002,零件B,part,',
+    ].join('\n');
+    const preview = await authFetch(`${baseUrl}/api/settings/csv/preview?type=products`, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: csv,
+    });
+    assert.equal(preview.status, 200);
+    const previewBody = await preview.json();
+    assert.equal(previewBody.data.ready, 2, JSON.stringify(previewBody));
+    assert.equal(previewBody.data.errors, 2, JSON.stringify(previewBody));
+
+    const imp = await authFetch(`${baseUrl}/api/settings/csv/import?type=products&confirm=1`, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: csv,
+    });
+    assert.equal(imp.status, 200);
+    const impBody = await imp.json();
+    assert.equal(impBody.data.imported, 2, JSON.stringify(impBody));
+    assert.equal(impBody.data.errors.length, 2, JSON.stringify(impBody));
+
+    const list = await (await authFetch(`${baseUrl}/api/products?includeInactive=true`)).json();
+    const kit = list.data.find((p) => p.sku === 'KIT-001');
+    assert.ok(kit, '小寫 SKU 組成應成功匯入');
+    assert.ok(!list.data.some((p) => p.sku === 'KIT-EMPTY' || p.sku === 'KIT-EMPTY2'));
+    const detail = await (await authFetch(`${baseUrl}/api/products/${kit.id}`)).json();
+    assert.deepEqual(
+      detail.data.components.map((c) => [c.component_product_id, c.qty_per_set]),
+      [[partId, 2]],
+    );
+
+    // API 建立空組成 set 回 400；更新清空組成回 400
+    const createEmpty = await authFetch(`${baseUrl}/api/products`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'API空套件', product_type: 'set', components: [] }),
+    });
+    assert.equal(createEmpty.status, 400);
+    const clearComponents = await authFetch(`${baseUrl}/api/products/${kit.id}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ components: [] }),
+    });
+    assert.equal(clearComponents.status, 400);
+  } finally {
+    await close();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

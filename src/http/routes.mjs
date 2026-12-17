@@ -158,6 +158,10 @@ function csvRows(db, r, type, parsed) {
           if (!Number.isFinite(safety) || safety < 0) throw new Error('安全庫存必須是大於或等於 0 的數字');
           if (row.price_unit && !['pcs', 'set'].includes(row.price_unit)) throw new Error('計價單位需為 pcs 或 set（100pcs 已移除）');
           if (row.product_type && !['part', 'set'].includes(row.product_type)) throw new Error('商品類型 product_type 需為 part 或 set');
+          if (row.product_type && row.price_unit
+            && (row.product_type === 'set') !== (row.price_unit === 'set')) {
+            throw new Error('商品類型 product_type 與計價單位 price_unit 不一致（part=pcs、set=set）');
+          }
           if (row.default_sale_price_twd != null && row.default_sale_price_twd !== '' && !(Number.isInteger(Number(row.default_sale_price_twd)) && Number(row.default_sale_price_twd) >= 0)) throw new Error('預設售價 default_sale_price_twd 須為非負整數分');
           if (row.components && typeof row.components === 'string' && row.components.trim()) {
             const rowType = row.product_type || (row.price_unit === 'set' ? 'set' : 'part');
@@ -169,7 +173,7 @@ function csvRows(db, r, type, parsed) {
           // D7：CSV 匯入以 SKU 為主鍵；SKU 缺失時才以正規化鍵 (name, spec, material) 判斷。
           const sku = typeof row.sku === 'string' && row.sku.trim() ? row.sku.trim().toUpperCase() : '';
           duplicate = sku
-            ? db.prepare('select id from products where sku = ?').get(sku)
+            ? db.prepare('select id from products where upper(sku) = ?').get(sku)
             : db.prepare('select id from products where norm_key = ?').get(r.normalizeProductKey(row.name.trim(), row.spec ?? '', row.material ?? ''));
         }
         else duplicate = db.prepare(`select id from ${type} where name=?`).get(row.name.trim());
@@ -194,7 +198,15 @@ function csvRows(db, r, type, parsed) {
       for (const item of out) {
         if (item.status !== 'ready') continue;
         const rawComponents = item.data.components;
-        if (rawComponents == null || String(rawComponents).trim() === '') continue;
+        const rowType = item.data.product_type || (item.data.price_unit === 'set' ? 'set' : 'part');
+        if (rawComponents == null || String(rawComponents).trim() === '') {
+          // set 必填 components：空組成 set 不可匯入（與 UI／API 一致）。
+          if (rowType === 'set') {
+            item.status = 'error';
+            item.reason = 'set 套件必須填寫 components 組成（至少一個組成零件，格式 SKU:每組用量）';
+          }
+          continue;
+        }
         try {
           const ownSku = typeof item.data.sku === 'string' && item.data.sku.trim() ? item.data.sku.trim().toUpperCase() : '';
           const parsedComponents = parseCsvComponents(rawComponents);
@@ -250,7 +262,7 @@ function csvRows(db, r, type, parsed) {
         // D7：有 product_sku 欄位時以 SKU 為主鍵；否則以正規化鍵 (name, spec, material) 查找。
         const rowSku = typeof row.product_sku === 'string' && row.product_sku.trim() ? row.product_sku.trim().toUpperCase() : '';
         const productRows = rowSku
-          ? db.prepare('select id from products where sku = ?').all(rowSku)
+          ? db.prepare('select id from products where upper(sku) = ?').all(rowSku)
           : db.prepare('select id from products where norm_key = ?').all(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? ''));
         const product = productRows[0];
         if (!product) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」（規格/材質需完全相同）`);
@@ -1250,41 +1262,33 @@ export function createRoutes({ router, repo, db }) {
     }
     tx(db, () => {
       if (type === 'products') {
-        // 兩階段：先建立全部商品，再套用 set 組成（零件列可能排在 set 後面）。
-        const createdIds = new Map();
-        for (const item of readyRows) {
+        // 兩階段：先建立零件列，再建立 set 列並一次帶入組成（零件列可能排在
+        // set 後面；set 空組成已於驗證階段列入錯誤，createProduct 亦擋）。
+        // 組成 SKU 解析大小寫不敏感，與驗證階段一致（舊資料可能有小寫 SKU）。
+        const rowTypeOf = (row) => row.product_type || (row.price_unit === 'set' ? 'set' : 'part');
+        const orderedRows = [
+          ...readyRows.filter((item) => rowTypeOf(parsed.rows[item.row - 2]) !== 'set'),
+          ...readyRows.filter((item) => rowTypeOf(parsed.rows[item.row - 2]) === 'set'),
+        ];
+        for (const item of orderedRows) {
           const row = parsed.rows[item.row - 2];
           try {
-            let id;
             tx(db, () => {
-              id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, product_type: row.product_type || undefined, price_unit: row.price_unit || undefined, default_sale_price_twd: row.default_sale_price_twd ? Number(row.default_sale_price_twd) : null, safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null });
+              let components;
+              if (rowTypeOf(row) === 'set') {
+                const parsedComponents = parseCsvComponents(row.components);
+                if (parsedComponents.error) throw new Error(parsedComponents.error);
+                components = parsedComponents.entries.map((c) => {
+                  const found = db.prepare('select id from products where upper(sku) = ?').get(c.sku);
+                  if (!found) throw new Error(`找不到組成零件 SKU「${c.sku}」`);
+                  return { component_product_id: found.id, qty_per_set: c.qty_per_set };
+                });
+              }
+              const id = r.createProduct(db, { name: row.name, spec: row.spec || null, material: row.material || null, product_type: row.product_type || undefined, price_unit: row.price_unit || undefined, default_sale_price_twd: row.default_sale_price_twd ? Number(row.default_sale_price_twd) : null, safety_stock: Number(row.safety_stock || 0), note: row.note || null, sku: row.sku || null, barcode: row.barcode || null, components });
               if (row.is_active != null && row.is_active !== '') r.updateProduct(db, id, { is_active: Number(row.is_active) });
             });
-            createdIds.set(item.row, id);
             imported.push(item.row);
           } catch (err) { errors.push({ row: item.row, status: 'error', reason: err.message }); }
-        }
-        for (const item of readyRows) {
-          const row = parsed.rows[item.row - 2];
-          const rawComponents = row.components == null ? '' : String(row.components).trim();
-          const id = createdIds.get(item.row);
-          if (!rawComponents || !id) continue;
-          try {
-            const parsedComponents = parseCsvComponents(rawComponents);
-            if (parsedComponents.error) throw new Error(parsedComponents.error);
-            const components = parsedComponents.entries.map((c) => {
-              const found = db.prepare('select id from products where sku = ?').get(c.sku);
-              if (!found) throw new Error(`找不到組成零件 SKU「${c.sku}」`);
-              return { component_product_id: found.id, qty_per_set: c.qty_per_set };
-            });
-            tx(db, () => r.updateProduct(db, id, { components }));
-          } catch (err) {
-            // 組成套用失敗：移除剛建立的 set，避免留下半套資料。
-            try { r.deleteProduct(db, id); } catch { /* 已不存在 */ }
-            const idx = imported.indexOf(item.row);
-            if (idx >= 0) imported.splice(idx, 1);
-            errors.push({ row: item.row, status: 'error', reason: err.message });
-          }
         }
       } else if (['suppliers', 'customers'].includes(type)) {
         for (const item of readyRows) {
@@ -1311,7 +1315,7 @@ export function createRoutes({ router, repo, db }) {
             const items = rows.map((row) => {
               const rowSku = typeof row.product_sku === 'string' && row.product_sku.trim() ? row.product_sku.trim().toUpperCase() : '';
               const found = rowSku
-                ? db.prepare('select id from products where sku = ?').get(rowSku)
+                ? db.prepare('select id from products where upper(sku) = ?').get(rowSku)
                 : db.prepare('select id from products where norm_key = ?').get(r.normalizeProductKey(row.product_name, row.product_spec ?? '', row.product_material ?? ''));
               if (!found) throw new Error(rowSku ? `找不到 SKU 為「${rowSku}」的商品` : `找不到商品「${row.product_name}」`);
               return { product_id: found.id, qty: Number(row.qty), price_unit: row.price_unit || 'pcs', unit_price_twd: Number(row.unit_price_twd), note: row.item_note || null };
