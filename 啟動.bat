@@ -1,47 +1,48 @@
 @echo off
-:: Simple Inventory System Startup Script (v1.5.0)
+:: MILO ERP / Simple Inventory System launcher (v1.13.2)
+:: Portable package: uses bundled runtime\node.exe, no install needed.
+:: The server opens your browser automatically. Keep this window open
+:: while using the system; press Ctrl+C to stop the server.
 :: This script does NOT delete or modify the database file.
 
 cd /d "%~dp0"
+title MILO ERP v1.13.2
 
-echo Starting Simple Inventory System...
+echo Starting MILO ERP v1.13.2...
+echo Browser will open automatically at http://127.0.0.1:3847/
+echo Keep this window open. Press Ctrl+C to stop.
 echo.
 
-:: Check bundled runtime first
 if exist "runtime\node.exe" (
-    echo Using bundled runtime: runtime\node.exe
     "runtime\node.exe" server.mjs
     if errorlevel 1 goto server_error
     goto end
 )
 
-:: Check system Node.js
 where node >nul 2>nul
 if errorlevel 1 goto noruntime
 
-echo Using system Node.js
+echo Bundled runtime not found, using system Node.js...
 node server.mjs
 if errorlevel 1 goto server_error
 goto end
 
 :noruntime
 echo.
-echo Error: Node.js runtime not found.
-echo.
-echo Solution:
-echo 1. Run scripts\make-runtime.ps1 to copy node.exe to runtime/
-echo 2. Or install Node.js v22 or above from https://nodejs.org/
+echo Error: runtime\node.exe is missing and Node.js is not installed.
+echo Please re-extract the full MILO-ERP zip package, or install
+echo Node.js v22 or above from https://nodejs.org/
 echo.
 pause
 goto end
 
 :server_error
 echo.
-echo Error: Server failed to start (see error message above).
+echo Error: Server failed to start (see message above).
 echo Common causes:
-echo - Port 3847 is already in use
+echo - Ports 3847-3866 are all in use
 echo - Database file is locked by another program
-echo - Node.js version too low (requires v22+ for node:sqlite)
+echo - Antivirus blocked runtime\node.exe
 echo.
 pause
 
