@@ -8,7 +8,7 @@ import {
   readdirSync, readFileSync, readSync, rmSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AppError } from './errors.mjs';
 
@@ -47,6 +47,29 @@ export function attachmentsDir() {
     return testAttachmentsDir;
   }
   return resolve(fileURLToPath(import.meta.url), '..', '..', 'data', 'attachments');
+}
+
+/**
+ * 附件目錄跟隨資料庫檔案位置（part3 N3）：DB 在 <dir>/inventory.db 時
+ * 附件在 <dir>/attachments，整包搬移 data/ 後仍找得到；不再固定程式
+ * 目錄 data/attachments。INVENTORY_ATTACHMENTS_DIR 覆寫優先；無檔案型
+ * DB（:memory:）退回 attachmentsDir() 預設（測試隔離目錄）。
+ */
+export function attachmentsDirForDbFile(dbFile) {
+  const override = process.env.INVENTORY_ATTACHMENTS_DIR;
+  if (override) return resolve(override);
+  if (dbFile && dbFile !== ':memory:') return join(dirname(resolve(dbFile)), 'attachments');
+  return attachmentsDir();
+}
+
+/** 由 DB 連線推導附件目錄（見 attachmentsDirForDbFile）。 */
+export function attachmentsDirForDb(db) {
+  let file = null;
+  try {
+    file = db?.prepare('PRAGMA database_list').all()
+      .find((row) => row.name === 'main')?.file || null;
+  } catch { /* 無法取得 DB 路徑時退回預設 */ }
+  return attachmentsDirForDbFile(file);
 }
 
 export function sha256Hex(data) {
@@ -164,6 +187,53 @@ const STORED_NAME_PATTERN = /^[a-z]+-\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 
 export function isStoredName(name) {
   return typeof name === 'string' && STORED_NAME_PATTERN.test(name);
+}
+
+const MIME_BY_STORED_EXT = Object.freeze({
+  '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.png': 'image/png',
+});
+
+/**
+ * 附件紀錄欄位健全性（part3 L1）：還原/驗證時逐筆核對 DB 列與 manifest，
+ * 不一致或不合法（原檔名副檔名與 mime 不符、stored_name 與單據指向不符、
+ * 大小/SHA 格式異常等）即拒絕。回傳錯誤訊息字串，合法回傳 null。
+ * doc_id 指向的單據是否存在不在此檢查：單據刪除後附件紀錄保留為孤兒
+ * 指向是既有設計（還原 sequence 下限防 id 重用），不可因此拒絕還原。
+ */
+export function attachmentRowFieldError(row) {
+  if (!row || typeof row !== 'object') return '附件紀錄格式不符';
+  if (!Object.hasOwn(ATTACHMENT_DOC_TYPES, row.doc_type)) {
+    return `附件單據類型不合法：${row.doc_type}`;
+  }
+  if (!Number.isInteger(Number(row.doc_id)) || Number(row.doc_id) <= 0) {
+    return `附件單據編號不合法：${row.doc_id}`;
+  }
+  const original = row.original_name;
+  if (typeof original !== 'string' || !original.trim()
+    || /[\\/\u0000-\u001f\u007f]/.test(original)) {
+    return `附件原檔名不合法：${original}`;
+  }
+  const dot = original.lastIndexOf('.');
+  const ext = dot > 0 ? original.slice(dot).toLowerCase() : '';
+  if (!TYPES[ext] || TYPES[ext].mime !== row.mime) {
+    return `附件「${original}」副檔名與類型（${row.mime}）不一致`;
+  }
+  if (!isStoredName(row.stored_name)) return `附件儲存檔名不合法：${row.stored_name}`;
+  if (!row.stored_name.startsWith(`${row.doc_type}-${Number(row.doc_id)}-`)) {
+    return `附件儲存檔名與單據指向不一致：${row.stored_name}`;
+  }
+  const storedExt = row.stored_name.slice(row.stored_name.lastIndexOf('.'));
+  if (MIME_BY_STORED_EXT[storedExt] !== row.mime) {
+    return `附件「${original}」儲存檔名副檔名與類型（${row.mime}）不一致`;
+  }
+  if (!Number.isInteger(Number(row.size_bytes))
+    || Number(row.size_bytes) <= 0 || Number(row.size_bytes) > MAX_ATTACHMENT_BYTES) {
+    return `附件「${original}」大小不合法：${row.size_bytes}`;
+  }
+  if (typeof row.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.sha256)) {
+    return `附件「${original}」SHA256 格式不合法`;
+  }
+  return null;
 }
 
 /** 由 stored_name 解析實體路徑；格式不符或穿越附件目錄一律拒絕。 */

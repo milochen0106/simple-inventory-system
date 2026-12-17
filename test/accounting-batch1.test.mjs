@@ -411,22 +411,22 @@ test('B7: sales return cost snapshot follows replay after early purchase correct
   db.close();
 });
 
-test('B7: fractional return quantities 0.1+0.2 do not falsely block later returns or sale edit', () => {
+test('B7: cumulative return quantities do not falsely block later returns or sale edit', () => {
+  // L-1 後退貨整數；累計可退量以千分位整數加總。
   const { db, supplierId, customerId, productId } = setup();
   purchase(db, supplierId, productId, { qty: 100, price: 500 });
   const s = sale(db, customerId, productId, { qty: 10, price: 1000 });
-  for (const qty of [0.1, 0.2]) {
+  for (const qty of [1, 2]) {
     createReturn(db, {
       type: 'sales_return', party_id: customerId, date: '2026-12-03',
       original_doc_id: s.id, settlement: 'pending', tax_rate: 0,
       items: [{ product_id: productId, qty, price_unit: 'pcs', unit_price_twd: 1000 }],
     });
   }
-  // 第三次退 0.1：舊版 sum(ri.qty)=0.30000000000000004 被誤擋「超過 3 位小數」。
   const third = createReturn(db, {
     type: 'sales_return', party_id: customerId, date: '2026-12-04',
     original_doc_id: s.id, settlement: 'pending', tax_rate: 0,
-    items: [{ product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_twd: 1000 }],
+    items: [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 1000 }],
   });
   assert.ok(third.id);
   // 編輯原銷貨（數量不變）同樣不可誤擋。

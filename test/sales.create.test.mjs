@@ -230,11 +230,11 @@ test('rejects a sale when the product has no stock at all', () => {
   assert.match(err.message, /庫存不足/);
   assert.equal(err.details[0].have, 0);
 
-  // 極小但合法的數量（3 位小數內）也不得繞過零庫存檢查。
+  // L-1：小數數量直接拒絕。
   const tiny = captureError(() => createSale(db, payload(customerId, [
     { ...line, qty: 0.001 },
   ])));
-  assert.match(tiny.message, /庫存不足/);
+  assert.match(tiny.message, /數量必須是整數/);
 
   assert.equal(count(db, 'sales'), 0);
   assert.equal(count(db, 'sale_items'), 0);

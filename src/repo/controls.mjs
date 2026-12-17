@@ -14,7 +14,7 @@ import { tx, writeAudit } from '../db.mjs';
 import {
   fmtUnitCost, lineAmount, mulDivHalfUp, periodFor, qtyToMilli, taxOf,
 } from '../../shared/domain.mjs';
-import { todayTaipei, validDateStr } from './payment-terms.mjs';
+import { assertDateInRange, todayTaipei, validDateStr } from './payment-terms.mjs';
 import { assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 
 export { todayTaipei };
@@ -29,7 +29,7 @@ function requireDate(value, label) {
   if (!date) {
     throw new AppError(`${label}「${value}」格式不正確，應為 YYYY-MM-DD。`, 'BAD_REQUEST', { date: value });
   }
-  return date;
+  return assertDateInRange(date, label);
 }
 
 // ───────────────────────── F1 期間關帳 ─────────────────────────
@@ -70,9 +70,17 @@ export function defaultCloseThrough(today = todayTaipei()) {
  * 關帳至指定日（限 admin 由路由把關）。已關帳時只能往後延，
  * 往前縮（等同部分解鎖）必須先解鎖並註明原因。稽核留痕。
  */
-export function closePeriod(db, { through, note } = {}) {
+export function closePeriod(db, { through, note, confirm_future = false, today = todayTaipei() } = {}) {
   assertTextLength(note, '關帳備註', MAX_NOTE_LENGTH);
   const date = requireDate(through, '關帳日期');
+  if (date > today && !(confirm_future === true || confirm_future === 1)) {
+    throw new AppError(
+      `關帳日期 ${date} 晚於今天 ${today}（未來日期）：關帳後 ${date}（含）以前`
+      + '單據將不可建立、編輯或刪除，未來單據亦會被擋。請確認後再關帳。',
+      'CONFLICT',
+      { code: 'PERIOD_CLOSE_FUTURE_CONFIRM_REQUIRED', through: date, today },
+    );
+  }
   return tx(db, () => {
     const current = getPeriodClose(db).closed_through;
     if (current && date < current) {
@@ -90,7 +98,8 @@ export function closePeriod(db, { through, note } = {}) {
       table: 'settings',
       before: { period_closed_through: current },
       after: { period_closed_through: date },
-      note: `期間關帳至 ${date}${note && String(note).trim() ? `；備註：${String(note).trim()}` : ''}`,
+      note: `期間關帳至 ${date}${date > today ? '（未來日期，已確認）' : ''}`
+        + `${note && String(note).trim() ? `；備註：${String(note).trim()}` : ''}`,
     });
     return { closed_through: date, previous_closed_through: current };
   });
@@ -397,6 +406,20 @@ export function detectAnomalies(db, kind, payload = {}, { today = todayTaipei() 
   switch (kind) {
     case 'purchase': {
       const out = dateAnomalies(data.date, '進貨單', today);
+      // B-14：0 元進貨比照 0 元銷貨警示。
+      (Array.isArray(data.items) ? data.items : []).forEach((raw, index) => {
+        const item = raw ?? {};
+        if (item.unit_price_twd === 0) {
+          const product = productRow(db, item.product_id);
+          out.push({
+            code: 'ZERO_AMOUNT_PURCHASE',
+            label: '0 元進貨',
+            message: `第 ${index + 1} 列商品「${product?.name ?? item.product_id}」進貨單價為 0 元`,
+            index: index + 1,
+            product_id: product?.id ?? item.product_id,
+          });
+        }
+      });
       const importMode = data.import_mode ?? 'overseas';
       if (importMode === 'local' && Number(data.customs_duty_twd ?? 0) > 0) {
         out.push({
@@ -472,4 +495,55 @@ export function anomalyAuditNote(payload = {}) {
     parts.push(`信用警示確認：${creditWarnings.map((a) => `${a.code}（${a.message}）`).join('；')}`);
   }
   return `${parts.join('；')}；備註：${note}`;
+}
+
+// ───────────────── B-15 非金額編輯（改備註不被警示擋） ─────────────────
+
+function itemsAmountEqual(currentItems, bodyItems) {
+  if (bodyItems === undefined) return true;
+  if (!Array.isArray(bodyItems) || bodyItems.length !== currentItems.length) return false;
+  return bodyItems.every((raw, index) => {
+    const item = raw ?? {};
+    const current = currentItems[index];
+    if (Number(item.product_id) !== Number(current.product_id)) return false;
+    if (Number(item.qty) !== Number(current.qty)) return false;
+    if ((item.price_unit ?? current.price_unit) !== current.price_unit) return false;
+    if (item.unit_price_twd == null
+      || Number(item.unit_price_twd) !== Number(current.unit_price_twd)) return false;
+    const nextComponents = [...(item.components ?? [])]
+      .sort((a, b) => Number(a.component_product_id) - Number(b.component_product_id));
+    const currentComponents = [...(current.components ?? [])]
+      .sort((a, b) => Number(a.component_product_id) - Number(b.component_product_id));
+    if (nextComponents.length !== currentComponents.length) return false;
+    return nextComponents.every((c, i) => Number(c.component_product_id)
+      === Number(currentComponents[i].component_product_id)
+      && Number(c.qty_per_set) === Number(currentComponents[i].qty_per_set));
+  });
+}
+
+function unchanged(body, header, fields) {
+  return fields.every((field) => body[field] === undefined
+    || String(body[field] ?? '') === String(header[field] ?? ''));
+}
+
+/** 銷貨僅備註/發票/到期日變更：不重跑異常/信用確認（B-15）。 */
+export function isSaleNonAmountEdit(current, body = {}) {
+  const { header, items } = current;
+  if (!unchanged(body, header, ['customer_id', 'date'])) return false;
+  if (body.tax_rate !== undefined && Number(body.tax_rate) !== Number(header.tax_rate)) return false;
+  if (body.paid !== undefined && Number(body.paid) !== Number(header.paid)) return false;
+  return itemsAmountEqual(items, body.items);
+}
+
+/** 進貨僅備註/供應商發票/到期日變更：不重跑異常確認。 */
+export function isPurchaseNonAmountEdit(current, body = {}) {
+  const { header, items } = current;
+  if (!unchanged(body, header, [
+    'supplier_id', 'date', 'import_mode',
+    'source_currency', 'source_amount', 'source_exchange_rate',
+  ])) return false;
+  for (const field of ['tax_rate', 'tax_in_cost', 'customs_duty_twd', 'freight_twd', 'paid']) {
+    if (body[field] !== undefined && Number(body[field]) !== Number(header[field] ?? 0)) return false;
+  }
+  return itemsAmountEqual(items, body.items);
 }

@@ -7,12 +7,18 @@ import { rebuildInventory } from './inventory.mjs';
 import { assertAdjustmentPeriodUnlocked } from './statements.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 import { assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
+import { assertDateInRange } from './payment-terms.mjs';
+import {
+  assertMoneyBound, assertProductActive, assertQtyBound, likePattern, MAX_UNIT_COST_MILLI,
+} from './guards.mjs';
+import { pagedQuery } from './pagination.mjs';
 
 const REASONS = new Set(['opening', 'count', 'correction', 'damage', 'loss', 'other']);
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function normalizeDate(value) {
   const match = typeof value === 'string' ? DATE_PATTERN.exec(value) : null;
+  if (match) assertDateInRange(value, '調整日期');
   if (!match) throw new AppError('日期格式不正確，請使用 YYYY-MM-DD。', 'BAD_REQUEST', { date: value });
   const [, year, month, day] = match;
   const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
@@ -21,7 +27,7 @@ function normalizeDate(value) {
     || date.getUTCDate() !== Number(day)) {
     throw new AppError('日期不存在，請確認年月日。', 'BAD_REQUEST', { date: value });
   }
-  return value;
+  return assertDateInRange(value, '調整日期');
 }
 
 function normalize(data) {
@@ -32,6 +38,7 @@ function normalize(data) {
   if (typeof data.qty_delta !== 'number' || !Number.isFinite(data.qty_delta) || data.qty_delta === 0) {
     throw new AppError('調整數量不可為 0，正數代表增加、負數代表減少。', 'BAD_REQUEST', { qty_delta: data.qty_delta });
   }
+  assertQtyBound(data.qty_delta, '調整數量');
   if (decimalPlaces(data.qty_delta) > 3) {
     throw new AppError('第 1 列調整數量最多只能有 3 位小數', 'BAD_REQUEST', { qty_delta: data.qty_delta });
   }
@@ -46,7 +53,9 @@ function normalize(data) {
         unit_cost_milli: data.unit_cost_milli,
       });
     }
-    unitCost = data.unit_cost_milli;
+    unitCost = assertMoneyBound(data.unit_cost_milli, '單位成本', {
+      max: MAX_UNIT_COST_MILLI, field: 'unit_cost_milli',
+    });
   }
   return {
     product_id: productId,
@@ -110,7 +119,7 @@ export function getInventoryAdjustment(db, id) {
   return row;
 }
 
-export function listInventoryAdjustments(db, { product_id, from, to, q = '' } = {}) {
+export function listInventoryAdjustments(db, { product_id, from, to, q = '', page, page_size } = {}) {
   const where = [];
   const params = [];
   if (product_id != null && product_id !== '') {
@@ -120,16 +129,19 @@ export function listInventoryAdjustments(db, { product_id, from, to, q = '' } = 
   if (from) { where.push('a.date >= ?'); params.push(normalizeDate(from)); }
   if (to) { where.push('a.date <= ?'); params.push(normalizeDate(to)); }
   if (q.trim()) {
-    where.push('(a.doc_no like ? or p.name like ? or a.reason like ? or a.note like ?)');
-    const like = `%${q.trim()}%`;
+    where.push("(a.doc_no like ? escape '\\' or p.name like ? escape '\\' or a.reason like ? escape '\\' or a.note like ? escape '\\')");
+    const like = likePattern(q.trim());
     params.push(like, like, like, like);
   }
-  return db.prepare(`
-    select a.*, p.name as product_name, p.spec as product_spec, p.material as product_material
-      from inventory_adjustments a join products p on p.id = a.product_id
-      ${where.length ? `where ${where.join(' and ')}` : ''}
-     order by a.date desc, a.id desc
-  `).all(...params);
+  const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
+  // 中-10：帶 page/page_size 時分頁；未帶維持陣列相容。
+  return pagedQuery(db, {
+    countSql: `select count(*) as c from inventory_adjustments a join products p on p.id = a.product_id${whereSql}`,
+    sql: `select a.*, p.name as product_name, p.spec as product_spec, p.material as product_material
+      from inventory_adjustments a join products p on p.id = a.product_id${whereSql}
+     order by a.date desc, a.id desc`,
+    params, page, pageSize: page_size,
+  });
 }
 
 export function createInventoryAdjustment(db, payload = {}) {
@@ -137,6 +149,7 @@ export function createInventoryAdjustment(db, payload = {}) {
   try {
     return tx(db, () => {
       const product = getProduct(db, data.product_id);
+      assertProductActive(product); // 中-1：停用商品禁新調整（更新歷史調整放行）
       if (product.product_type === 'set') {
         throw new AppError(`set 套件「${product.name}」不建庫存，不可庫存調整；請調整其組成零件`, 'BAD_REQUEST', { product_id: data.product_id });
       }

@@ -49,7 +49,24 @@ export function validDateStr(value) {
 }
 
 /** 要求合法日期，否則丟 BAD_REQUEST（訊息帶欄位標籤）。 */
+export const DATE_MIN = '2000-01-01';
+export const DATE_MAX = '2100-12-31';
+
+/** 日期須落在 DATE_MIN–DATE_MAX，否則丟 BAD_REQUEST（B-13 極端日期）。 */
+export function assertDateInRange(date, label = '日期') {
+  if (date < DATE_MIN || date > DATE_MAX) {
+    throw new AppError(
+      `${label}「${date}」超出可登錄範圍（${DATE_MIN} 至 ${DATE_MAX}），請確認年月日是否正確。`,
+      'BAD_REQUEST',
+      { date },
+    );
+  }
+  return date;
+}
+
+/** 要求合法且在合理範圍內的日期（系統推算到期日可略超出上限，不受此限）。 */
 export function requireDateStr(value, label) {
+  if (typeof value === 'string' && DATE_PATTERN.test(value)) assertDateInRange(value, label);
   const date = validDateStr(value);
   if (!date) {
     throw new AppError(`${label}「${value}」格式不正確，應為 YYYY-MM-DD。`, 'BAD_REQUEST', { date: value });

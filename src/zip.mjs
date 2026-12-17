@@ -191,8 +191,13 @@ export function readZip(buffer, {
   const count = buffer.readUInt16LE(eocd + 10);
   const centralSize = buffer.readUInt32LE(eocd + 12);
   const centralOffset = buffer.readUInt32LE(eocd + 16);
+  // L5：EOCD 宣告須與實際中央目錄完全一致，多出的條目不可默默忽略。
+  if (buffer.readUInt16LE(eocd + 8) !== count) fail('中央目錄條目數宣告不一致');
+  if (buffer.readUInt16LE(eocd + 4) !== 0 || buffer.readUInt16LE(eocd + 6) !== 0) {
+    fail('不支援多磁碟 ZIP');
+  }
   if (count > maxEntries) fail(`條目數 ${count} 超過上限 ${maxEntries}`);
-  if (centralOffset + centralSize > eocd) fail('中央目錄超出檔案範圍');
+  if (centralOffset + centralSize !== eocd) fail('中央目錄範圍與宣告不一致');
 
   const out = new Map();
   let total = 0;
@@ -225,6 +230,20 @@ export function readZip(buffer, {
       || buffer.readUInt32LE(localOffset) !== 0x04034b50) fail(`條目標頭損壞：${name}`);
     const localNameLen = buffer.readUInt16LE(localOffset + 26);
     const localExtraLen = buffer.readUInt16LE(localOffset + 28);
+    // L5：local header 須與 central 一致（名稱/旗標/方法；無 data
+    // descriptor 時 CRC 與大小亦須一致），不一致即拒絕，不以 central 為準放行。
+    const localName = buffer.toString('utf8', localOffset + 30, localOffset + 30 + localNameLen);
+    if (localName !== name) fail(`條目標頭名稱與中央目錄不一致：${name}`);
+    if (buffer.readUInt16LE(localOffset + 6) !== flags
+      || buffer.readUInt16LE(localOffset + 8) !== method) {
+      fail(`條目標頭與中央目錄不一致：${name}`);
+    }
+    if (!(flags & 0x0008)
+      && (buffer.readUInt32LE(localOffset + 14) !== crc
+        || buffer.readUInt32LE(localOffset + 18) !== compressedSize
+        || buffer.readUInt32LE(localOffset + 22) !== size)) {
+      fail(`條目標頭大小/CRC 與中央目錄不一致：${name}`);
+    }
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > buffer.length) fail(`條目內容超出檔案範圍：${name}`);
@@ -240,6 +259,7 @@ export function readZip(buffer, {
     if (crc32(data) !== crc) fail(`條目 CRC 檢核失敗：${name}`);
     out.set(name, data);
   }
+  if (pos !== centralOffset + centralSize) fail('中央目錄條目數與宣告不一致');
   return out;
 }
 
@@ -464,8 +484,12 @@ export function processZipFile(filePath, handler, {
     const count = tail.readUInt16LE(eocd + 10);
     const centralSize = tail.readUInt32LE(eocd + 12);
     const centralOffset = tail.readUInt32LE(eocd + 16);
+    if (tail.readUInt16LE(eocd + 8) !== count) fail('中央目錄條目數宣告不一致');
+    if (tail.readUInt16LE(eocd + 4) !== 0 || tail.readUInt16LE(eocd + 6) !== 0) {
+      fail('不支援多磁碟 ZIP');
+    }
     if (count > maxEntries) fail(`條目數 ${count} 超過上限 ${maxEntries}`);
-    if (centralOffset + centralSize > eocdAbs) fail('中央目錄超出檔案範圍');
+    if (centralOffset + centralSize !== eocdAbs) fail('中央目錄範圍與宣告不一致');
 
     // 中央目錄整段讀入（條目數有上限，≤10000 條約 1 MiB 有界）。
     const central = Buffer.alloc(centralSize);
@@ -510,6 +534,15 @@ export function processZipFile(filePath, handler, {
       const localName = Buffer.alloc(localNameLen);
       readExactSync(fd, localName, localOffset + 30);
       if (localName.toString('utf8') !== name) fail(`條目標頭名稱與中央目錄不一致：${name}`);
+      if (localHead.readUInt16LE(6) !== flags || localHead.readUInt16LE(8) !== method) {
+        fail(`條目標頭與中央目錄不一致：${name}`);
+      }
+      if (!(flags & 0x0008)
+        && (localHead.readUInt32LE(14) !== crc
+          || localHead.readUInt32LE(18) !== compressedSize
+          || localHead.readUInt32LE(22) !== size)) {
+        fail(`條目標頭大小/CRC 與中央目錄不一致：${name}`);
+      }
       const dataStart = localOffset + 30 + localNameLen + localExtraLen;
       const dataEnd = dataStart + compressedSize;
       if (dataEnd > fileSize) fail(`條目內容超出檔案範圍：${name}`);

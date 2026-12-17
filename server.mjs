@@ -7,7 +7,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter } from './src/http/router.mjs';
@@ -33,6 +33,7 @@ import {
   reconcileAttachmentsOnStartup, startAutoBackupScheduler, sweepOrphanAttachmentsOnStartup,
 } from './src/backup.mjs';
 import { detectSeedData } from './src/seed.mjs';
+import { acquireInstanceLock } from './src/instance-lock.mjs';
 
 // 檢查 node:sqlite 是否可用（需要 Node.js v22+）
 try {
@@ -258,6 +259,9 @@ function isAllowedLocalOrigin(origin, hostHeader = '') {
 /** 嘗試讀取單一檔案並輸出回應；成功回傳 true。 */
 function sendStaticFile(res, target) {
   try {
+    // 低8：public/shared 內的 symlink 一律不跟隨（即使指向根目錄內），
+    // 避免部署目錄被放入連結後外洩外部檔案；realpath 前綴檢查為第二道。
+    if (lstatSync(target).isSymbolicLink()) return false;
     const stat = statSync(target);
     if (stat.isFile()) {
       const content = readFileSync(target);
@@ -344,7 +348,22 @@ export async function startServer({
   openBrowser = true,
   autoBackup = true,
 } = {}) {
-  const db = openDb(dbFile);
+  // 中-4：同一 DB 只允許一個實例（lock file＋心跳，stale 自動接管）；
+  // 第二實例直接拒絕並提示既有 port，不再 port+1 共用同一 DB。
+  const instanceLock = acquireInstanceLock(dbFile);
+  if (instanceLock.takeover) {
+    console.warn(`[警告] 偵測到已結束實例的殘留 lock，已接管：${instanceLock.path}`);
+  }
+  const lockHeartbeat = setInterval(() => instanceLock.heartbeat(), 30_000);
+  lockHeartbeat.unref?.();
+  let db;
+  try {
+    db = openDb(dbFile);
+  } catch (err) {
+    clearInterval(lockHeartbeat);
+    instanceLock.release();
+    throw err;
+  }
 
   // N1 啟動對帳：還原/重設曾在 DB 交易與附件目錄切換之間中斷時，
   // 依 pending marker/孤兒目錄補完成或回滾切換（警示由對帳函式輸出）。
@@ -414,15 +433,24 @@ export async function startServer({
         currentPort++;
         continue;
       }
+      clearInterval(lockHeartbeat);
+      instanceLock.release();
+      try { db.close(); } catch { /* ignore */ }
       throw err;
     }
   }
 
-  if (lastError) throw lastError;
+  if (lastError) {
+    clearInterval(lockHeartbeat);
+    instanceLock.release();
+    try { db.close(); } catch { /* ignore */ }
+    throw lastError;
+  }
 
   // 取得實際綁定的 port（port 0 時由 OS 指派）
   const address = server.address();
   const actualPort = typeof address === 'string' ? currentPort : address.port;
+  instanceLock.setPort(actualPort); // 中-4：第二實例提示既有 port
 
   if (openBrowser) {
     const url = `http://${HOST}:${actualPort}/`;
@@ -445,10 +473,15 @@ export async function startServer({
   return {
     server,
     port: actualPort,
-    close: () => new Promise((resolve) => { if (backupTimer) clearInterval(backupTimer); server.close(() => {
-      try { db.close(); } catch { /* ignore */ }
-      resolve();
-    }); }),
+    close: () => new Promise((resolve) => {
+      if (backupTimer) clearInterval(backupTimer);
+      clearInterval(lockHeartbeat);
+      server.close(() => {
+        try { db.close(); } catch { /* ignore */ }
+        instanceLock.release();
+        resolve();
+      });
+    }),
   };
 }
 

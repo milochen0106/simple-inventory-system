@@ -335,13 +335,13 @@ test('deleting a multi-line purchase replays the remaining timeline', () => {
 });
 
 
-test('deleting a fractional quantity purchase rebuilds zero stock cleanly', () => {
+test('deleting the only purchase rebuilds zero stock and zero average cleanly', () => {
   const { db, supplierId, productId } = setup();
   const created = createPurchase(
     db,
     basePayload(
       supplierId,
-      [{ product_id: productId, qty: 0.1, price_unit: 'pcs', unit_price_twd: 3 }],
+      [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 3 }],
       { tax_rate: 0, tax_in_cost: false, customs_duty_twd: 0, freight_twd: 0 },
     ),
   );

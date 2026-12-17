@@ -134,13 +134,11 @@ export function validateSaleForm(form, stockMap = {}) {
       errors.push(`第 ${i + 1} 列數量必須大於 0`);
       continue;
     }
-    let qtyMilli;
-    try {
-      qtyMilli = qtyToMilli(qty, '數量');
-    } catch {
-      errors.push(`第 ${i + 1} 列數量最多只能有 3 位小數`);
+    if (!Number.isInteger(qty)) {
+      errors.push(`第 ${i + 1} 列數量必須是整數（pcs 以個計、set 以組計）`);
       continue;
     }
+    const qtyMilli = qtyToMilli(qty, '數量');
     if (item.price_unit === 'set') {
       if (!item.components?.length) {
         errors.push(`第 ${i + 1} 列 set 未定義組成零件`);
@@ -381,6 +379,7 @@ export async function renderSales(element, params) {
 /** 銷貨單表單視圖。 */
 export async function renderSaleForm(element, params) {
   const isNew = !params?.id || params.id === 'new';
+  let loadedUpdatedAt = null; // B-15 樂觀鎖版本
   element.replaceChildren(
     el('div', { class: 'empty-state' }, el('div', { class: 'empty-state-desc' }, '載入中…'))
   );
@@ -757,6 +756,7 @@ export async function renderSaleForm(element, params) {
           invoice_date: invoiceDateInput.value || null,
           invoice_status: invoiceStatusSelect.value,
           note: noteInput.value.trim(),
+          ...(!isNew && loadedUpdatedAt ? { expected_updated_at: loadedUpdatedAt } : {}),
           items: itemsRows.map((it) => ({
             product_id: Number(it.product_id),
             qty: Number(it.qty),
@@ -867,6 +867,7 @@ export async function renderSaleForm(element, params) {
     try {
       const sale = await api.get(`/api/sales/${params.id}`);
       const h = sale.header || sale;
+      loadedUpdatedAt = h.updated_at ?? null;
       customerSelect.value = h.customer_id;
       dateInput.value = h.date;
       dueDateInput.value = h.due_date || '';

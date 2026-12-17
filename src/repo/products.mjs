@@ -23,6 +23,7 @@ import {
   MAX_CODE_LENGTH, MAX_NAME_LENGTH, MAX_NOTE_LENGTH, MAX_SPEC_LENGTH,
 } from './text-limits.mjs';
 import { pagedQuery } from './pagination.mjs';
+import { assertMoneyBound, assertQtyBound, MAX_UNIT_PRICE_CENTS } from './guards.mjs';
 
 const PRICE_UNITS = new Set(['pcs', 'set']);
 const PRODUCT_TYPES = new Set(['part', 'set']);
@@ -83,10 +84,10 @@ export function hasTransactionHistory(db, productId) {
  * 正規化鍵重複 → 409 PRODUCT_DUPLICATE（含既有商品 SKU 與品名）；
  * SKU 重複 → 409 SKU_DUPLICATE；條碼重複 → 409 CONFLICT。
  */
-export function assertNoDuplicate(db, { name, spec, material, sku, barcode, excludeId = null } = {}) {
+export function assertNoDuplicate(db, { name, spec, material, sku, barcode, excludeId = null, activeOnly = false } = {}) {
   const normKey = normalizeProductKey(name, spec, material);
   const existing = db.prepare(
-    'select id, sku, name from products where norm_key = ? and id != ?',
+    `select id, sku, name from products where norm_key = ? and id != ?${activeOnly ? ' and is_active = 1' : ''}`,
   ).get(normKey, excludeId ?? -1);
   if (existing) {
     throw new AppError(
@@ -176,7 +177,9 @@ function normalizeDefaultSalePrice(value) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
     throw new AppError('預設售價必須是大於或等於 0 的整數（分）或留空', 'BAD_REQUEST', { default_sale_price_twd: value });
   }
-  return value;
+  return assertMoneyBound(value, '預設售價', {
+    max: MAX_UNIT_PRICE_CENTS, field: 'default_sale_price_twd',
+  });
 }
 
 /**
@@ -203,6 +206,9 @@ export function normalizeComponents(db, components, { setProductId = null } = {}
     }
     seen.add(componentId);
     const qty = item.qty_per_set ?? item.qty;
+    if (typeof qty === 'number' && Number.isFinite(qty) && qty > 0) {
+      assertQtyBound(qty, `組成第 ${index + 1} 列每組用量`);
+    }
     if (typeof qty !== 'number' || !Number.isFinite(qty) || qty <= 0 || decimalPlaces(qty) > 3) {
       throw new AppError(
         `組成第 ${index + 1} 列每組用量必須是大於 0 且最多 3 位小數的數字`,
@@ -279,6 +285,9 @@ function replaceSetComponents(db, setProductId, components) {
 
 function normalizeSafetyStock(value) {
   const stock = value ?? 0;
+  if (typeof stock === 'number' && Number.isFinite(stock) && stock >= 0) {
+    assertQtyBound(stock, '安全庫存');
+  }
   if (typeof stock !== 'number' || !Number.isFinite(stock) || stock < 0) {
     throw new AppError(
       '安全庫存必須是大於或等於 0 的數字',
@@ -618,8 +627,17 @@ export function updateProduct(db, id, data = {}) {
     params.push(optionalText(data.note));
   }
   if (Object.hasOwn(data, 'is_active')) {
+    const nextActive = normalizeIsActive(data.is_active);
+    // 中-6：重新啟用已合併/停用的重複商品前檢查啟用中同 norm_key，
+    // 回 409 PRODUCT_DUPLICATE 而非撞唯一索引 raw SQLITE 錯誤。
+    if (nextActive === 1 && Number(before.is_active) !== 1) {
+      assertNoDuplicate(db, {
+        name: nextName, spec: nextSpec, material: nextMaterial,
+        excludeId: id, activeOnly: true,
+      });
+    }
     sets.push('is_active = ?');
-    params.push(normalizeIsActive(data.is_active));
+    params.push(nextActive);
   }
 
   if (sets.length === 0 && !componentsChanged) return before;

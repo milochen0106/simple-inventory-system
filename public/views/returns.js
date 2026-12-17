@@ -530,6 +530,7 @@ export async function renderReturnDetail(element, params) {
       errorBox.style.display = 'none';
       try {
         await api.put(`/api/returns/${params.id}`, {
+          expected_updated_at: h.updated_at ?? undefined,
           allowance_no: allowanceNoInput.value.trim() || null,
           allowance_date: allowanceDateInput.value || null,
           note: noteInput.value.trim() || null,

@@ -536,18 +536,21 @@ async function renderPartyDetail(kind, element, id) {
           ),
           ...(kind === 'supplier'
             ? [el('div', { class: 'info-bar-item' },
-              el('span', { class: 'info-bar-label' }, '本月應付'),
-              el('span', { class: 'info-bar-value' }, summary.thisMonthReceivedText > 0 ? summary.thisMonthReceivedText : '0'),
+              el('span', { class: 'info-bar-label' },
+                `本期應付（${party.stats_period_start ?? ''}～${party.stats_period_end ?? ''}）`),
+              el('span', { class: 'info-bar-value' }, summary.thisMonthTotalText),
             )]
             : [el('div', { class: 'info-bar-item' },
-              el('span', { class: 'info-bar-label' }, '本月收入'),
-              el('span', { class: 'info-bar-value' }, summary.thisMonthTotalText > 0 ? summary.thisMonthTotalText : '0'),
+              el('span', { class: 'info-bar-label' },
+                `本期收入（${party.stats_period_start ?? ''}～${party.stats_period_end ?? ''}）`),
+              el('span', { class: 'info-bar-value' }, summary.thisMonthTotalText),
             )]
           ),
           ...(kind === 'supplier'
             ? [el('div', { class: 'info-bar-item' },
-              el('span', { class: 'info-bar-label' }, '上月未付'),
-              el('span', { class: 'info-bar-value' }, summary.lastMonthUnreceivedText > 0 ? summary.lastMonthUnreceivedText : '0'),
+              el('span', { class: 'info-bar-label' },
+                `上期未付（${party.stats_last_period_start ?? ''}～${party.stats_last_period_end ?? ''}）`),
+              el('span', { class: 'info-bar-value' }, summary.lastMonthUnreceivedText),
             )]
             : []
           ),

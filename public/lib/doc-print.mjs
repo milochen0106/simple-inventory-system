@@ -73,7 +73,20 @@ function buildSheet(doc) {
           el('td', { class: 'print-num' }, twdMoney(doc.tax_twd))),
         el('tr', { class: 'print-grand-total' },
           el('td', { colspan: '5', class: 'print-num' }, '含稅合計'),
-          el('td', { class: 'print-num' }, twdMoney(doc.total_twd))))),
+          el('td', { class: 'print-num' }, twdMoney(doc.total_twd))),
+        ...(doc.kind === 'purchase' ? [
+          el('tr', {}, el('td', { colspan: '5', class: 'print-num' }, '關稅'),
+            el('td', { class: 'print-num' }, twdMoney(doc.customs_duty_twd ?? 0))),
+          el('tr', {}, el('td', { colspan: '5', class: 'print-num' }, '運費'),
+            el('td', { class: 'print-num' }, twdMoney(doc.freight_twd ?? 0))),
+          el('tr', {}, el('td', { colspan: '5', class: 'print-num' }, '入庫總成本（含關稅/運費）'),
+            el('td', { class: 'print-num' }, twdMoney(doc.total_cost_twd ?? doc.total_twd))),
+        ] : []),
+        el('tr', {}, el('td', { colspan: '5', class: 'print-num' },
+          doc.kind === 'purchase' ? '已付金額' : '已收金額'),
+          el('td', { class: 'print-num' }, twdMoney(doc.paid_amount_twd ?? 0))),
+        el('tr', {}, el('td', { colspan: '5', class: 'print-num' }, '餘額'),
+          el('td', { class: 'print-num' }, twdMoney(doc.balance_twd ?? doc.total_twd))))),
     doc.note ? el('div', { class: 'print-note' }, `備註：${doc.note}`) : null,
     el('div', { class: 'print-signatures' },
       el('div', { class: 'print-signature' }, `${doc.signature_label}：`),
@@ -109,7 +122,9 @@ export async function openDocPrint(kind, docId) {
     try {
       const query = kind === 'sale' && expandCheckbox.checked ? '?expand=1' : '';
       const doc = await api.get(`/api/${endpoint}/${docId}/print${query}`);
-      sheetWrap.replaceChildren(buildSheet(doc));
+      const warnings = (doc.warnings ?? []).map((w) => el('div',
+        { class: 'field-error no-print', style: { marginBottom: '8px' } }, `提醒：${w}`));
+      sheetWrap.replaceChildren(...warnings, buildSheet(doc));
     } catch (err) {
       sheetWrap.replaceChildren(
         el('div', { class: 'field-error' }, `載入列印資料失敗：${err.message}`));

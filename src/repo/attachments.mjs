@@ -9,7 +9,8 @@ import { AppError } from '../errors.mjs';
 import { assertNotClosed } from './controls.mjs';
 import {
   ATTACHMENT_DOC_TYPES,
-  attachmentsDir as defaultAttachmentsDir,
+  attachmentsDir,
+  attachmentsDirForDb,
   ensureAttachmentsDir,
   fsyncDir,
   newStoredName,
@@ -71,8 +72,10 @@ export function listAttachments(db, docType, docId) {
  */
 export function createAttachment(db, {
   docType, docId, filename, contentType = '', data, user = null,
-  attachmentsDir = defaultAttachmentsDir(),
+  attachmentsDir: attachmentsDirOption = null,
 }) {
+  // N3：附件目錄跟隨 DB 檔案位置（整包搬移 data/ 仍一致）。
+  const attachmentsDir = attachmentsDirOption ?? attachmentsDirForDb(db);
   const doc = assertDocExists(db, docType, docId);
   // B-08：關帳期間單據附件不可新增（證據文件增刪比照單據鎖定）。
   assertNotClosed(db, doc.date, `${DOC_LABELS[docType]}附件`);
@@ -140,9 +143,9 @@ export function getAttachment(db, id) {
 }
 
 /** 下載：回傳 { row, data }，data 已驗大小與 SHA256（不一致丟 CONFLICT）。 */
-export function downloadAttachment(db, id, { attachmentsDir = defaultAttachmentsDir() } = {}) {
+export function downloadAttachment(db, id, { attachmentsDir: dirOption = null } = {}) {
   const row = getAttachment(db, id);
-  return { row: publicRow(row), data: readAttachmentFile(attachmentsDir, row) };
+  return { row: publicRow(row), data: readAttachmentFile(dirOption ?? attachmentsDirForDb(db), row) };
 }
 
 /**
@@ -150,7 +153,8 @@ export function downloadAttachment(db, id, { attachmentsDir = defaultAttachments
  * 實體檔刪除失敗（被鎖定等）不推翻已提交結果（M-6）：回成功附警示與
  * 待清理清單，待清理清單另留稽核，啟動孤兒掃描會再清理。
  */
-export function deleteAttachment(db, id, { attachmentsDir = defaultAttachmentsDir() } = {}) {
+export function deleteAttachment(db, id, { attachmentsDir: attachmentsDirOption = null } = {}) {
+  const attachmentsDir = attachmentsDirOption ?? attachmentsDirForDb(db);
   const row = getAttachment(db, id);
   // B-08：關帳期間單據附件不可刪除。單據已不存在時（孤兒紀錄）不擋清理。
   const docTable = ATTACHMENT_DOC_TYPES[row.doc_type];
@@ -203,8 +207,10 @@ export function deleteAttachmentRowsForDoc(db, docType, docId) {
  * 有失敗且提供 db 時，待清理清單寫入稽核，啟動孤兒掃描會再清理。
  */
 export function removeAttachmentFiles(storedNames, {
-  attachmentsDir = defaultAttachmentsDir(), db = null,
+  attachmentsDir: attachmentsDirOption = null, db = null,
 } = {}) {
+  const attachmentsDir = attachmentsDirOption
+    ?? (db ? attachmentsDirForDb(db) : attachmentsDir());
   if (!storedNames?.length) {
     return { removed: [], failed: [], pending_cleanup: [], warning: null };
   }

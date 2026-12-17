@@ -33,19 +33,76 @@ export function partyEntries(db, kind, partyId, { start = null, end = null } = {
   const cfg = CONFIG[kind];
   if (!cfg) throw new Error(`partyEntries kind 不正確：${kind}`);
 
+  // 中-10：日期範圍下推 SQL；期初餘額以聚合計算，不再載入該對象全部歷史
+  // 於 JS 逐筆加總（多年單據量下線性膨脹）。恆等式與逐筆列定義不變：
+  // 期初 = 期間前單據 − 退貨 + 退款 − 收付款（不含退貨沖抵）+ 跳票回沖。
+  let opening = 0;
+  if (start) {
+    const docSum = db.prepare(
+      `select coalesce(sum(total_twd), 0) as v from ${cfg.docTable}
+        where ${cfg.partyColumn} = ? and date < ?`,
+    ).get(partyId, start).v;
+    const retSum = db.prepare(
+      `select coalesce(sum(total_twd), 0) as v,
+              coalesce(sum(case when settlement = 'refund' then total_twd else 0 end), 0) as refund
+         from returns where type = ? and party_id = ? and date < ?`,
+    ).get(cfg.returnType, partyId, start);
+    const paySum = db.prepare(
+      `select coalesce(sum(p.amount_twd), 0) as v from payments p
+         join ${cfg.docTable} d on d.id = p.doc_id
+        where p.doc_type = ? and d.${cfg.partyColumn} = ? and p.paid_date < ?
+          and p.id not in (select offset_payment_id from returns where offset_payment_id is not null)`,
+    ).get(cfg.docType, partyId, start).v;
+    const bounceSum = db.prepare(
+      `select coalesce(sum(p.amount_twd), 0) as v from payments p
+         join ${cfg.docTable} d on d.id = p.doc_id
+        where p.doc_type = ? and d.${cfg.partyColumn} = ? and p.check_bounced = 1
+          and coalesce(p.check_bounced_at, p.paid_date) < ?
+          and p.id not in (select offset_payment_id from returns where offset_payment_id is not null)`,
+    ).get(cfg.docType, partyId, start).v;
+    opening = Number(docSum) - Number(retSum.v) + Number(retSum.refund)
+      - Number(paySum) + Number(bounceSum);
+  }
+
+  const range = (column) => {
+    const clauses = [];
+    const params = [];
+    if (start) { clauses.push(`${column} >= ?`); params.push(start); }
+    if (end) { clauses.push(`${column} <= ?`); params.push(end); }
+    return { sql: clauses.length ? ` and ${clauses.join(' and ')}` : '', params };
+  };
+  const docRange = range('date');
   const docs = db.prepare(`
     select id, doc_no, date, subtotal_twd, tax_twd, total_twd
       from ${cfg.docTable}
-     where ${cfg.partyColumn} = ?
+     where ${cfg.partyColumn} = ?${docRange.sql}
      order by date, id
-  `).all(partyId);
+  `).all(partyId, ...docRange.params);
   const returns = db.prepare(`
     select id, doc_no, date, subtotal_twd, tax_twd, total_twd, settlement,
            pending_amount_twd, allowance_no, original_doc_id
       from returns
-     where type = ? and party_id = ?
+     where type = ? and party_id = ?${docRange.sql}
      order by date, id
-  `).all(cfg.returnType, partyId);
+  `).all(cfg.returnType, partyId, ...docRange.params);
+  // 收付款列以 paid_date 歸屬；跳票回沖列以跳票日歸屬，兩者任一落在期間內
+  // 都須載入（原付款日在期間前、跳票在期間內者，僅回沖列入本期）。
+  const payRangeClauses = [];
+  const payParams = [];
+  if (start && end) {
+    payRangeClauses.push(`((p.paid_date >= ? and p.paid_date <= ?)
+      or (p.check_bounced = 1 and coalesce(p.check_bounced_at, p.paid_date) >= ?
+          and coalesce(p.check_bounced_at, p.paid_date) <= ?))`);
+    payParams.push(start, end, start, end);
+  } else if (start) {
+    payRangeClauses.push(`(p.paid_date >= ?
+      or (p.check_bounced = 1 and coalesce(p.check_bounced_at, p.paid_date) >= ?))`);
+    payParams.push(start, start);
+  } else if (end) {
+    payRangeClauses.push(`(p.paid_date <= ?
+      or (p.check_bounced = 1 and coalesce(p.check_bounced_at, p.paid_date) <= ?))`);
+    payParams.push(end, end);
+  }
   const payments = db.prepare(`
     select p.id, p.doc_id, p.amount_twd, p.paid_date, p.method, p.note, d.doc_no,
            p.check_no, p.check_bounced, p.check_bounced_at
@@ -53,8 +110,9 @@ export function partyEntries(db, kind, partyId, { start = null, end = null } = {
       join ${cfg.docTable} d on d.id = p.doc_id
      where p.doc_type = ? and d.${cfg.partyColumn} = ?
        and p.id not in (select offset_payment_id from returns where offset_payment_id is not null)
+       ${payRangeClauses.length ? `and ${payRangeClauses.join(' and ')}` : ''}
      order by p.paid_date, p.id
-  `).all(cfg.docType, partyId);
+  `).all(cfg.docType, partyId, ...payParams);
 
   const raw = [];
   for (const doc of docs) {
@@ -104,15 +162,8 @@ export function partyEntries(db, kind, partyId, { start = null, end = null } = {
   }
   raw.sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.id - b.id);
 
-  let opening = 0;
-  const period = [];
-  for (const entry of raw) {
-    if (start && entry.date < start) {
-      opening += entry.amount;
-    } else if (!end || entry.date <= end) {
-      period.push(entry);
-    }
-  }
+  const period = raw.filter((entry) => (!start || entry.date >= start)
+    && (!end || entry.date <= end));
 
   let balance = opening;
   const entries = [{

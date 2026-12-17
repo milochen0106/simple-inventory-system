@@ -189,7 +189,62 @@ export function productHistory(db, id) {
      order by s.date, s.id
   `).all(id);
 
+  // 低12 set 語意：sales 僅直接明細（set 商品為組、part 為個）；
+  // component_sales 補齊經 set 組成出貨——part 視角為「經哪些 set 出貨」，
+  // set 視角為「組成零件實際出貨量/成本」，避免誤讀 part 銷量或 set 零件用量。
+  const componentSales = product.product_type === 'set'
+    ? db.prepare(`
+        select s.date, c.name as customer_name, s.doc_no,
+               si.qty as set_qty, sic.qty_per_set,
+               cp.name as component_name, sic.component_product_id,
+               sic.cost_twd, sic.unit_cost_milli
+          from sale_item_components sic
+          join sale_items si on si.id = sic.sale_item_id
+          join sales s on s.id = si.sale_id
+          join customers c on c.id = s.customer_id
+          join products cp on cp.id = sic.component_product_id
+         where si.product_id = ?
+         order by s.date, s.id, sic.id
+      `).all(id)
+    : db.prepare(`
+        select s.date, c.name as customer_name, s.doc_no,
+               si.qty as set_qty, sic.qty_per_set,
+               sp.name as set_product_name, si.product_id as set_product_id,
+               sic.cost_twd, sic.unit_cost_milli
+          from sale_item_components sic
+          join sale_items si on si.id = sic.sale_item_id
+          join sales s on s.id = si.sale_id
+          join customers c on c.id = s.customer_id
+          join products sp on sp.id = si.product_id
+         where sic.component_product_id = ?
+         order by s.date, s.id, sic.id
+      `).all(id);
+
   return {
+    product_type: product.product_type,
+    semantics_note: product.product_type === 'set'
+      ? 'sales 為 set 組數；component_sales 為組成零件實際出貨量與成本。'
+      : 'sales 為零件直接銷貨；component_sales 為經 set 組成出貨的數量與成本，兩者合計為總出貨。',
+    component_sales: componentSales.map((row) => ({
+      date: row.date,
+      doc_no: row.doc_no,
+      customer_name: row.customer_name,
+      set_qty: Number(row.set_qty),
+      qty_per_set: Number(row.qty_per_set),
+      // 出貨量 = 組數 × 每組用量（千分位整數運算後轉回數量）。
+      qty: (Math.round(Number(row.set_qty) * 1000)
+        * Math.round(Number(row.qty_per_set) * 1000) / 1000) / 1000,
+      ...(row.component_name ? {
+        component_name: row.component_name,
+        component_product_id: Number(row.component_product_id),
+      } : {}),
+      ...(row.set_product_name ? {
+        set_product_name: row.set_product_name,
+        set_product_id: Number(row.set_product_id),
+      } : {}),
+      cost_twd: Number(row.cost_twd),
+      unit_cost_milli: Number(row.unit_cost_milli),
+    })),
     purchases: purchases.map((row) => ({
       date: row.date,
       supplier_name: row.supplier_name,

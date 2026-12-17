@@ -353,7 +353,12 @@ export function periodFor(dateStr) {
   const year = Number(m[1]);
   const month = Number(m[2]);
   const day = Number(m[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
+  // 低6：真實日期驗證（含閏年），2026-02-31 不可跨月歸屬期間。
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (month < 1 || month > 12 || day < 1 || day > 31
+    || probe.getUTCFullYear() !== year
+    || probe.getUTCMonth() !== month - 1
+    || probe.getUTCDate() !== day) {
     throw new AppError('「日期」不是有效日期');
   }
 

@@ -180,17 +180,22 @@ test('L1 HTTP: six anomalies blocked with 409, note required, audit recorded, no
   assert.equal(futureAdj.status, 409);
   assert.ok(codes(futureAdj).includes('FUTURE_DATE'));
 
-  // 編輯舊單（只改備註）亦攔，帶備註放行。
+  // B-15：編輯舊單只改備註不攔；改金額才攔，帶備註放行。
   const oldSale = await post('/api/sales', {
     customer_id: customerId, date: backdated, tax_rate: 0, anomaly_note: '補登確認',
     items: [{ product_id: partId, qty: 1, price_unit: 'pcs', unit_price_twd: 2000 }],
   });
   assert.equal(oldSale.status, 200);
-  const putBlocked = await call(admin, 'PUT', `/api/sales/${oldSale.body.data.id}`, { note: '改備註' });
+  const putNoteOnly = await call(admin, 'PUT', `/api/sales/${oldSale.body.data.id}`, { note: '改備註' });
+  assert.equal(putNoteOnly.status, 200, '只改備註不被補登警示擋');
+  const putBlocked = await call(admin, 'PUT', `/api/sales/${oldSale.body.data.id}`, {
+    items: [{ product_id: partId, qty: 2, price_unit: 'pcs', unit_price_twd: 2000 }],
+  });
   assert.equal(putBlocked.status, 409);
   assert.ok(codes(putBlocked).includes('BACKDATED'));
   const putOk = await call(admin, 'PUT', `/api/sales/${oldSale.body.data.id}`, {
-    note: '改備註', anomaly_note: '編輯舊單確認',
+    items: [{ product_id: partId, qty: 2, price_unit: 'pcs', unit_price_twd: 2000 }],
+    anomaly_note: '編輯舊單確認',
   });
   assert.equal(putOk.status, 200);
 

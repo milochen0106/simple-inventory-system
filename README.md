@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.18.2**
+**目前版本：v1.18.3**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -74,7 +74,7 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
   node scripts/unlock-admin.mjs <帳號> --db <資料庫路徑>         # 指定資料庫（預設 data/inventory.db）
   ```
 - **稽核**：所有操作紀錄（`audit_log`）記下操作者帳號；D1 之前的舊紀錄 `user_id` 為空，保留原樣。未登入的請求不寫入稽核（避免前端探測灌爆紀錄），權限不足的拒絕會寫入。
-- **備份**：備份檔含使用者帳密雜湊，故備份匯出與還原皆限管理者。重建空白資料庫會一併清除帳號，系統回到首次設定。
+- **備份**：備份 zip 未加密，內含使用者密碼雜湊與 session 雜湊，故備份匯出與還原皆限管理者，備份檔須比照機密保管；SHA256 清單僅防意外損壞、不防竄改，只可還原可信來源的備份。還原後全部 session 撤銷（須重新登入），備份相關設定保留現行值。遷移前/還原前/重設前回復點為獨立前綴與保留池，不被一般備份清理刪除。重建空白資料庫會一併清除帳號，系統回到首次設定。
 
 ## Architecture
 

@@ -5,17 +5,23 @@ import { AppError } from '../errors.mjs';
 import { assertItemCount, assertTextLength, MAX_NOTE_LENGTH } from './text-limits.mjs';
 import { deleteAttachmentRowsForDoc, removeAttachmentFiles } from './attachments.mjs';
 import { nextDocNo, nowIso, tx, writeAudit } from '../db.mjs';
-import { costCentsFromMilli, decimalPlaces, divHalfUp, lineAmount, mulDivHalfUp, qtyToMilli, taxOf, unitCostMilliFromTotal } from '../../shared/domain.mjs';
+import { costCentsFromMilli, divHalfUp, lineAmount, mulDivHalfUp, qtyToMilli, taxOf, unitCostMilliFromTotal } from '../../shared/domain.mjs';
 import { getProduct, normalizeComponents, priceUnitForType } from './products.mjs';
 import { getParty } from './parties.mjs';
 import { assertPeriodUnlocked } from './statements.mjs';
 import { rebuildInventory } from './inventory.mjs';
 import { pagedQuery } from './pagination.mjs';
-import { addPayment, deletePayment } from './payments.mjs';
+import { addPayment, deletePayment, paidAmountSum } from './payments.mjs';
 import { normalizeTaxRate } from './tax-rate.mjs';
 import { normalizeInvoiceDate } from './invoice.mjs';
 import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 import { getAuthUser } from '../auth-context.mjs';
+import { assertDateInRange } from './payment-terms.mjs';
+import { assertExpectedVersion, nextUpdatedAt } from './version.mjs';
+import {
+  assertMoneyBound, assertPartyActive, assertProductActive, assertQtyBound,
+  likePattern, MAX_UNIT_PRICE_CENTS, sumMoney,
+} from './guards.mjs';
 
 const TYPES = {
   sales_return: { partyKind: 'customer', docTable: 'sales', itemTable: 'sale_items', partyColumn: 'customer_id', paymentType: 'sale', label: '銷貨退貨' },
@@ -33,6 +39,7 @@ function optionalText(value) {
 
 function normalizeDate(value, label = '退貨日期') {
   const m = typeof value === 'string' ? DATE_PATTERN.exec(value) : null;
+  if (m) assertDateInRange(value, label);
   const probe = m
     ? new Date(Date.UTC(Number(value.slice(0, 4)), Number(value.slice(5, 7)) - 1, Number(value.slice(8, 10))))
     : null;
@@ -41,7 +48,7 @@ function normalizeDate(value, label = '退貨日期') {
     || probe.getUTCDate() !== Number(value.slice(8, 10))) {
     throw new AppError(`${label}「${value}」格式不正確，應為 YYYY-MM-DD。`, 'BAD_REQUEST', { date: value });
   }
-  return value;
+  return assertDateInRange(value, label);
 }
 
 function typeConfig(type) {
@@ -93,7 +100,7 @@ function originalProductTotals(db, cfg, originalDocId, productId) {
   };
 }
 
-function normalizeItems(db, cfg, items, original) {
+function normalizeItems(db, cfg, items, original, { enforceActive = false } = {}) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new AppError('至少需要一個退貨品項', 'BAD_REQUEST', { items });
   }
@@ -104,10 +111,13 @@ function normalizeItems(db, cfg, items, original) {
     if (typeof qty !== 'number' || !Number.isFinite(qty) || qty <= 0) {
       throw new AppError(`第 ${index + 1} 列退貨數量必須大於 0`, 'BAD_REQUEST', { index: index + 1, qty });
     }
-    if (decimalPlaces(qty) > 3) {
-      throw new AppError(`第 ${index + 1} 列退貨數量最多只能有 3 位小數`, 'BAD_REQUEST', { index: index + 1, qty });
+    assertQtyBound(qty, `第 ${index + 1} 列退貨數量`); // 中-5：數量上限
+    // L-1：退貨數量比照進銷貨，pcs/set 一律整數（嚴於 C 組 3 位小數）。
+    if (!Number.isInteger(qty)) {
+      throw new AppError(`第 ${index + 1} 列退貨數量必須是整數（pcs 以個計、set 以組計，不可填小數）`, 'BAD_REQUEST', { index: index + 1, qty });
     }
     const product = getProduct(db, item.product_id);
+    if (enforceActive) assertProductActive(product); // 中-1：無連結退貨屬新交易
     const originalTotals = original ? originalProductTotals(db, cfg, original.id, product.id) : null;
     const originalLine = originalTotals?.rows[0] ?? null;
 
@@ -136,6 +146,11 @@ function normalizeItems(db, cfg, items, original) {
       );
     }
     const unitPrice = item.unit_price_twd ?? originalLine?.unit_price_twd;
+    if (typeof unitPrice === 'number' && Number.isInteger(unitPrice) && unitPrice >= 0) {
+      assertMoneyBound(unitPrice, `第 ${index + 1} 列退貨單價`, {
+        max: MAX_UNIT_PRICE_CENTS, field: 'unit_price_twd',
+      });
+    }
     if (typeof unitPrice !== 'number' || !Number.isInteger(unitPrice) || unitPrice < 0) {
       throw new AppError(
         `第 ${index + 1} 列退貨單價必須是大於或等於 0 的整數（分）`,
@@ -164,6 +179,9 @@ function normalizeItems(db, cfg, items, original) {
           qty_per_set: c.qty_per_set,
           unit_cost_milli: Number(c.component_avg_cost_milli ?? 0),
         }));
+      }
+      if (enforceActive) {
+        for (const c of components) assertProductActive(getProduct(db, c.component_product_id));
       }
       if (components.length === 0) {
         throw new AppError(
@@ -426,6 +444,35 @@ function assertNoOriginalReturnAllowed(db, cfg, data, party, items, date) {
   return { anomaly, note, caps, exceeded, admin_override: exceeded.length > 0 };
 }
 
+
+/** N-6：折讓單號唯一（不分銷退/進退、不分大小寫），重複 409 指名既有單號。 */
+function assertAllowanceNoUnique(db, allowanceNo, excludeId = null) {
+  if (!allowanceNo) return;
+  const row = db.prepare(
+    `select id, doc_no from returns
+      where allowance_no is not null and upper(allowance_no) = upper(?)
+        and (? is null or id != ?) limit 1`,
+  ).get(allowanceNo, excludeId, excludeId);
+  if (row) {
+    throw new AppError(
+      `折讓單號 ${allowanceNo} 已登錄於退貨單 ${row.doc_no}，不可重複登錄。`,
+      'CONFLICT',
+      { allowance_no: allowanceNo, existing_doc_no: row.doc_no, existing_id: row.id },
+    );
+  }
+}
+
+/** L-2 同理：折讓日期無折讓單號不得靜默丟棄。 */
+function assertAllowancePair(allowanceNo, allowanceDate) {
+  if (allowanceDate && !allowanceNo) {
+    throw new AppError(
+      '已填寫折讓日期但未填折讓單號：請補填折讓單號，或清空折讓日期後再儲存。',
+      'BAD_REQUEST',
+      { allowance_date: allowanceDate },
+    );
+  }
+}
+
 export function createReturn(db, payload = {}) {
   const data = payload ?? {};
   return tx(db, () => {
@@ -452,7 +499,9 @@ export function createReturn(db, payload = {}) {
       defaultRate: cfg.paymentType === 'sale' ? 0.05 : 0,
       existingRate: original ? Number(original.tax_rate) : undefined,
     });
-    const items = normalizeItems(db, cfg, data.items, original);
+    // 中-1：連結原單退貨放行（歷史沖銷）；無連結屬新交易，停用主檔擋下。
+    if (!original) assertPartyActive(party, cfg.partyKind === 'customer' ? '客戶' : '供應商');
+    const items = normalizeItems(db, cfg, data.items, original, { enforceActive: !original });
     // 進貨退貨先查現有庫存（D9-T3 訊息列現有庫存），再查累計可退數量。
     if (data.type === 'purchase_return') assertPurchaseReturnStock(db, items);
     assertReturnQtyWithinOriginal(db, data.type, original, items);
@@ -461,12 +510,14 @@ export function createReturn(db, payload = {}) {
       ? null
       : assertNoOriginalReturnAllowed(db, cfg, data, party, items, date);
 
-    const subtotal = items.reduce((sum, item) => sum + item.amount_twd, 0);
+    const subtotal = sumMoney(items.map((item) => item.amount_twd), '退貨未稅合計');
     const tax = taxOf(subtotal, taxRate);
-    const total = subtotal + tax;
-    const cost = items.reduce((sum, item) => sum + item.cost_twd, 0);
+    const total = sumMoney([subtotal, tax], '退貨含稅總額');
+    const cost = sumMoney(items.map((item) => item.cost_twd), '退貨成本合計');
     const allowanceNo = optionalText(data.allowance_no);
     const allowanceDate = normalizeInvoiceDate(data.allowance_date, '折讓日期');
+    assertAllowancePair(allowanceNo, allowanceDate);
+    assertAllowanceNoUnique(db, allowanceNo);
     const docNo = nextDocNo(db, data.type, date);
     const at = nowIso();
 
@@ -508,8 +559,8 @@ export function createReturn(db, payload = {}) {
     // 結算沖抵：在原單建立付款紀錄，超出未付餘額部分留待處理金額。
     let offsetAmount = 0;
     if (settlement === 'offset' && original && total > 0) {
-      const fresh = db.prepare(`select total_twd, paid_amount_twd from ${cfg.docTable} where id = ?`).get(original.id);
-      const balance = Number(fresh.total_twd) - Number(fresh.paid_amount_twd ?? 0);
+      const fresh = db.prepare(`select total_twd from ${cfg.docTable} where id = ?`).get(original.id);
+      const balance = Number(fresh.total_twd) - paidAmountSum(db, cfg.paymentType, original.id);
       offsetAmount = Math.min(total, Math.max(balance, 0));
       if (offsetAmount > 0) {
         const payment = addPayment(db, cfg.paymentType, original.id, {
@@ -642,8 +693,8 @@ export function listReturns(db, { type = '', party_id = null, from = '', to = ''
   if (to) { where.push('r.date <= ?'); params.push(to); }
   const keyword = typeof q === 'string' ? q.trim() : '';
   if (keyword) {
-    where.push('(r.doc_no like ? or r.allowance_no like ? or r.reason like ? or r.note like ?)');
-    const like = `%${keyword}%`;
+    where.push("(r.doc_no like ? escape '\\' or r.allowance_no like ? escape '\\' or r.reason like ? escape '\\' or r.note like ? escape '\\')");
+    const like = likePattern(keyword);
     params.push(like, like, like, like);
   }
   const whereSql = where.length ? ` where ${where.join(' and ')}` : '';
@@ -670,7 +721,14 @@ export function updateReturn(db, id, payload = {}) {
   const data = payload ?? {};
   return tx(db, () => {
     const before = getReturn(db, id);
+    assertExpectedVersion(before.header, data, '退貨單');
     assertNotClosed(db, before.header.date, '退貨單');
+    const mergedAllowanceNo = Object.hasOwn(data, 'allowance_no')
+      ? optionalText(data.allowance_no) : before.header.allowance_no;
+    const mergedAllowanceDate = Object.hasOwn(data, 'allowance_date')
+      ? normalizeInvoiceDate(data.allowance_date, '折讓日期') : before.header.allowance_date;
+    assertAllowancePair(mergedAllowanceNo, mergedAllowanceDate);
+    assertAllowanceNoUnique(db, mergedAllowanceNo, id);
     const sets = [];
     const params = [];
     if (Object.hasOwn(data, 'allowance_no')) {
@@ -691,7 +749,7 @@ export function updateReturn(db, id, payload = {}) {
     }
     if (sets.length === 0) return before;
     sets.push('updated_at = ?');
-    params.push(nowIso(), id);
+    params.push(nextUpdatedAt(before.header.updated_at), id);
     db.prepare(`update returns set ${sets.join(', ')} where id = ?`).run(...params);
     const after = getReturn(db, id);
     writeAudit(db, { action: 'update', table: 'returns', recordId: id, before, after });
