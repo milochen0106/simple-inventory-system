@@ -3,6 +3,7 @@ import { AppError } from '../errors.mjs';
 import { nowIso, tx, writeAudit } from '../db.mjs';
 import { getAuthUserId } from '../auth-context.mjs';
 import { fmtMoney } from '../../shared/domain.mjs';
+import { anomalyAuditNote, assertNotClosed } from './controls.mjs';
 
 const TABLES = { purchase: 'purchases', sale: 'sales' };
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -69,6 +70,7 @@ export function addPayment(db, docType, docId, data = {}) {
       throw new AppError(`付款金額 NT$${fmtMoney(amount)} 超過未付餘額 NT$${fmtMoney(balance)}。`, 'BAD_REQUEST', { amount_twd: amount, balance_twd: balance });
     }
     const paidDate = normalizePaidDate(data.paid_date, doc.date);
+    assertNotClosed(db, paidDate, docType === 'purchase' ? '付款' : '收款');
     const result = db.prepare(
       `insert into payments (doc_type, doc_id, amount_twd, paid_date, method, note, created_at, created_by)
        values (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -79,7 +81,7 @@ export function addPayment(db, docType, docId, data = {}) {
     const id = Number(result.lastInsertRowid);
     const summary = syncDocPayment(db, docType, docId);
     const payment = db.prepare('select * from payments where id = ?').get(id);
-    writeAudit(db, { action: 'create', table: 'payments', recordId: id, after: payment });
+    writeAudit(db, { action: 'create', table: 'payments', recordId: id, after: payment, note: anomalyAuditNote(data) });
     return { ...payment, ...summary };
   });
 }
@@ -88,6 +90,7 @@ export function deletePayment(db, paymentId) {
   return tx(db, () => {
     const payment = db.prepare('select * from payments where id = ?').get(paymentId);
     if (!payment) throw new AppError(`找不到付款紀錄（id：${paymentId}）`, 'NOT_FOUND', { id: paymentId });
+    assertNotClosed(db, payment.paid_date, payment.doc_type === 'purchase' ? '付款' : '收款');
     db.prepare('delete from payments where id = ?').run(paymentId);
     const summary = syncDocPayment(db, payment.doc_type, payment.doc_id);
     writeAudit(db, { action: 'delete', table: 'payments', recordId: paymentId, before: payment, after: null });

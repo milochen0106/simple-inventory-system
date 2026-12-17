@@ -1,4 +1,5 @@
 // API 客戶端：對 /api/* 發出 JSON 請求，失敗時 throw Error(json.error)。
+import { anomalyDialog } from './dom.mjs';
 
 const BASE = '';
 
@@ -26,8 +27,25 @@ async function requestRaw(method, path, body, extraHeaders = {}) {
 }
 
 async function request(method, path, body, extraHeaders) {
-  const data = await requestRaw(method, path, body, extraHeaders);
-  return data.data ?? data;
+  try {
+    const data = await requestRaw(method, path, body, extraHeaders);
+    return data.data ?? data;
+  } catch (err) {
+    // L1：異常單據 409 → 警示 modal＋備註必填，帶 anomaly_note 重送一次。
+    // 冪等鍵沿用原 header；首次攔截未建單，重送不會撞冪等衝突。
+    const anomalies = err.details?.code === 'ANOMALY_CONFIRM_REQUIRED'
+      ? err.details.anomalies : null;
+    if (!anomalies || !body || typeof body !== 'object' || typeof document === 'undefined') {
+      throw err;
+    }
+    const note = await anomalyDialog(anomalies);
+    if (!note) {
+      err.message = '已取消異常確認，未儲存。';
+      throw err;
+    }
+    const data = await requestRaw(method, path, { ...body, anomaly_note: note }, extraHeaders);
+    return data.data ?? data;
+  }
 }
 
 export const api = {

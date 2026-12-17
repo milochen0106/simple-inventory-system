@@ -1,6 +1,8 @@
 // Sprint 6 發票彙總匯出：供會計申報勾稽的 CSV（銷貨／進貨／退貨折讓三段）。
 // 金額單位：新台幣元，小數 2 位（由整數分換算）。
 import { AppError } from '../errors.mjs';
+import { mulDivHalfUp, mulHalfUp, periodFor, qtyToMilli } from '../../shared/domain.mjs';
+import { todayTaipei } from './controls.mjs';
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const INVOICE_STATUS_LABELS = { not_issued: '未開立', issued: '已開立', void: '已作廢' };
@@ -186,5 +188,353 @@ export function invoiceSummaryCsv(db, { from = '', to = '', includePurchases = t
   }
   lines.push(csvLine(['退貨折讓合計', '', '', '', '', yuan(retSubtotal), yuan(retTax), yuan(retTotal), '', '', '']));
 
+  return lines.join('\r\n');
+}
+
+// ───────────────── Sprint 9 F2 收付款彙總／F3 存貨評價＋進銷存彙總 ─────────────────
+
+/** 期間正規化：未給起訖時預設本月結期（26 日～次月 25 日）。 */
+function normalizePeriod(from, to) {
+  const start = normalizeBound(from, 'from');
+  const end = normalizeBound(to, 'to');
+  if (!start && !end) {
+    const period = periodFor(todayTaipei());
+    return { from: period.start, to: period.end };
+  }
+  const resolved = { from: start ?? '0000-01-01', to: end ?? '9999-12-31' };
+  if (resolved.to < resolved.from) {
+    throw new AppError('結束日期不可早於起始日期。', 'BAD_REQUEST', resolved);
+  }
+  return resolved;
+}
+
+function groupSum(rows, keyOf, labelOf) {
+  const map = new Map();
+  for (const row of rows) {
+    const key = keyOf(row);
+    const entry = map.get(key) ?? { ...labelOf(row), count: 0, amount_twd: 0 };
+    entry.count += 1;
+    entry.amount_twd += Number(row.amount_twd);
+    map.set(key, entry);
+  }
+  return [...map.values()].sort((a, b) => b.amount_twd - a.amount_twd);
+}
+
+/**
+ * F2 收付款彙總：期間內 payments 逐筆＋依對象/方式彙總，合計與 payments 表勾稽。
+ * 收款 = sale 付款（客戶），付款 = purchase 付款（供應商）；含退貨沖抵與對帳單結清。
+ */
+export function paymentsSummary(db, { from = '', to = '' } = {}) {
+  const period = normalizePeriod(from, to);
+  const rows = db.prepare(`
+    select p.id, p.doc_type, p.doc_id, p.amount_twd, p.paid_date, p.method, p.note,
+           case when p.doc_type = 'sale' then s.doc_no else pu.doc_no end as doc_no,
+           case when p.doc_type = 'sale' then s.customer_id else pu.supplier_id end as party_id,
+           case when p.doc_type = 'sale' then c.name else su.name end as party_name
+      from payments p
+      left join sales s on p.doc_type = 'sale' and s.id = p.doc_id
+      left join customers c on c.id = s.customer_id
+      left join purchases pu on p.doc_type = 'purchase' and pu.id = p.doc_id
+      left join suppliers su on su.id = pu.supplier_id
+     where p.paid_date >= ? and p.paid_date <= ?
+     order by p.paid_date, p.id
+  `).all(period.from, period.to).map((row) => ({
+    id: Number(row.id),
+    kind: row.doc_type === 'sale' ? 'receipt' : 'payment',
+    doc_type: row.doc_type,
+    doc_id: Number(row.doc_id),
+    doc_no: row.doc_no ?? null,
+    party_id: row.party_id == null ? null : Number(row.party_id),
+    party_name: row.party_name ?? null,
+    paid_date: row.paid_date,
+    method: row.method ?? null,
+    method_label: row.method && String(row.method).trim() ? String(row.method) : '（未填方式）',
+    amount_twd: Number(row.amount_twd),
+    note: row.note ?? null,
+  }));
+  const summarize = (entries) => ({
+    by_party: groupSum(entries, (r) => `party:${r.party_id}`, (r) => ({
+      party_id: r.party_id, party_name: r.party_name,
+    })),
+    by_method: groupSum(entries, (r) => `method:${r.method_label}`, (r) => ({
+      method: r.method, method_label: r.method_label,
+    })),
+    count: entries.length,
+    total_twd: entries.reduce((sum, r) => sum + r.amount_twd, 0),
+  });
+  return {
+    period,
+    receipts: summarize(rows.filter((r) => r.kind === 'receipt')),
+    payments_out: summarize(rows.filter((r) => r.kind === 'payment')),
+    entries: rows,
+  };
+}
+
+/** F2 CSV：彙總段＋逐筆明細；maskSupplierPayments（reader）時供應商付款金額留空。 */
+export function paymentsSummaryCsv(db, { from = '', to = '', maskSupplierPayments = false } = {}) {
+  const summary = paymentsSummary(db, { from, to });
+  const amount = (kind, cents) => (maskSupplierPayments && kind === 'payment' ? '' : yuan(cents));
+  const lines = [
+    '# 收付款彙總（金額單位：新台幣元）',
+    `# 期間：${summary.period.from} ～ ${summary.period.to}`,
+    '[收款彙總（依客戶）]',
+    csvLine(['客戶', '筆數', '金額']),
+    ...summary.receipts.by_party.map((r) => csvLine([r.party_name ?? '', r.count, yuan(r.amount_twd)])),
+    csvLine(['收款合計', summary.receipts.count, yuan(summary.receipts.total_twd)]),
+    '[收款彙總（依方式）]',
+    csvLine(['方式', '筆數', '金額']),
+    ...summary.receipts.by_method.map((r) => csvLine([r.method_label, r.count, yuan(r.amount_twd)])),
+    '[付款彙總（依供應商）]',
+    csvLine(['供應商', '筆數', '金額']),
+    ...summary.payments_out.by_party.map((r) => csvLine([r.party_name ?? '', r.count, amount('payment', r.amount_twd)])),
+    csvLine(['付款合計', summary.payments_out.count, amount('payment', summary.payments_out.total_twd)]),
+    '[付款彙總（依方式）]',
+    csvLine(['方式', '筆數', '金額']),
+    ...summary.payments_out.by_method.map((r) => csvLine([r.method_label, r.count, amount('payment', r.amount_twd)])),
+    '[逐筆明細]',
+    csvLine(['日期', '收/付', '對象', '單號', '方式', '金額', '備註']),
+    ...summary.entries.map((r) => csvLine([
+      r.paid_date, r.kind === 'receipt' ? '收款' : '付款', r.party_name ?? '',
+      r.doc_no ?? '', r.method_label, amount(r.kind, r.amount_twd), r.note ?? '',
+    ])),
+  ];
+  return lines.join('\r\n');
+}
+
+/**
+ * F3 存貨評價（目前）：零件庫存量 × 平均成本；set 顯示可組數與組成本參考，
+ * 不重複計入存貨總額（零件已計入）。
+ */
+export function inventoryValuation(db) {
+  const products = db.prepare(
+    'select id, sku, name, spec, material, product_type, stock_qty, avg_cost_twd, is_active from products order by product_type, name, id',
+  ).all();
+  const parts = [];
+  const sets = [];
+  for (const p of products) {
+    if (p.product_type === 'set') {
+      const components = db.prepare(`
+        select sc.component_product_id, sc.qty_per_set, cp.name as component_name,
+               cp.sku as component_sku, cp.stock_qty as component_stock_qty,
+               cp.avg_cost_twd as component_avg_cost_twd
+          from set_components sc join products cp on cp.id = sc.component_product_id
+         where sc.set_product_id = ? order by sc.id
+      `).all(p.id).map((c) => ({
+        component_product_id: Number(c.component_product_id),
+        component_name: c.component_name,
+        component_sku: c.component_sku,
+        qty_per_set: Number(c.qty_per_set),
+        component_stock_qty: Number(c.component_stock_qty),
+        component_avg_cost_twd: Number(c.component_avg_cost_twd),
+        buildable_by_component: Math.floor(
+          qtyToMilli(Number(c.component_stock_qty), '庫存') / qtyToMilli(Number(c.qty_per_set), '每組用量'),
+        ),
+      }));
+      const setCost = mulDivHalfUp(
+        components.reduce(
+          (sum, c) => sum + qtyToMilli(c.qty_per_set, '每組用量') * c.component_avg_cost_twd, 0,
+        ),
+        1, 1000,
+      );
+      sets.push({
+        product_id: Number(p.id), sku: p.sku, name: p.name, spec: p.spec, material: p.material,
+        product_type: 'set', is_active: Number(p.is_active),
+        buildable_qty: components.length
+          ? Math.min(...components.map((c) => c.buildable_by_component)) : 0,
+        set_cost_twd: setCost,
+        components,
+      });
+    } else {
+      const stockQty = Number(p.stock_qty);
+      const avgCost = Number(p.avg_cost_twd);
+      parts.push({
+        product_id: Number(p.id), sku: p.sku, name: p.name, spec: p.spec, material: p.material,
+        product_type: 'part', is_active: Number(p.is_active),
+        stock_qty: stockQty, avg_cost_twd: avgCost,
+        value_twd: mulHalfUp(stockQty, avgCost),
+      });
+    }
+  }
+  return {
+    as_of: todayTaipei(),
+    parts,
+    sets,
+    total_value_twd: parts.reduce((sum, r) => sum + r.value_twd, 0),
+  };
+}
+
+/** F3 存貨評價 CSV；maskCosts（reader）時成本/金額欄留空。 */
+export function inventoryValuationCsv(db, { maskCosts = false } = {}) {
+  const valuation = inventoryValuation(db);
+  const money = (cents) => (maskCosts ? '' : yuan(cents));
+  const lines = [
+    '# 存貨評價表（金額單位：新台幣元；set 組成本僅供參考，不計入存貨總額）',
+    `# 評價日：${valuation.as_of}`,
+    '[零件存貨]',
+    csvLine(['SKU', '品名', '規格', '材質', '庫存量', '平均成本', '存貨金額']),
+    ...valuation.parts.map((r) => csvLine([
+      r.sku ?? '', r.name, r.spec ?? '', r.material ?? '', r.stock_qty,
+      money(r.avg_cost_twd), money(r.value_twd),
+    ])),
+    csvLine(['期末存貨合計', '', '', '', '', '', money(valuation.total_value_twd)]),
+    '[set 套件（參考，不計入合計）]',
+    csvLine(['SKU', '品名', '規格', '可組數', '組成本（參考）']),
+    ...valuation.sets.map((r) => csvLine([
+      r.sku ?? '', r.name, r.spec ?? '', r.buildable_qty, money(r.set_cost_twd),
+    ])),
+  ];
+  return lines.join('\r\n');
+}
+
+/**
+ * F3 進銷存彙總：期間進/銷/退/調未稅金額與數量，總計＋逐商品。
+ * 調整出庫成本未存快照，amount_out_twd 為 null（不以目前平均成本冒充）。
+ */
+export function inventoryFlowSummary(db, { from = '', to = '' } = {}) {
+  const period = normalizePeriod(from, to);
+  const headerTotals = (table, extraWhere = '', params = []) => {
+    const row = db.prepare(`
+      select count(*) as count, coalesce(sum(subtotal_twd), 0) as net_twd,
+             coalesce(sum(tax_twd), 0) as tax_twd, coalesce(sum(total_twd), 0) as gross_twd
+        from ${table} where date >= ? and date <= ? ${extraWhere}
+    `).get(period.from, period.to, ...params);
+    return {
+      count: Number(row.count), net_twd: Number(row.net_twd),
+      tax_twd: Number(row.tax_twd), gross_twd: Number(row.gross_twd),
+    };
+  };
+  const itemQty = (itemTable, docTable, extraWhere = '', params = []) => {
+    const rows = db.prepare(`
+      select i.price_unit, coalesce(sum(i.qty), 0) as qty, coalesce(sum(i.amount_twd), 0) as amount_twd
+        from ${itemTable} i join ${docTable} d on d.id = i.${docTable === 'purchases' ? 'purchase_id' : docTable === 'sales' ? 'sale_id' : 'return_id'}
+       where d.date >= ? and d.date <= ? ${extraWhere}
+       group by i.price_unit
+    `).all(period.from, period.to, ...params);
+    const byUnit = { pcs: 0, set: 0 };
+    let amount = 0;
+    for (const row of rows) {
+      byUnit[row.price_unit] = Number(row.qty);
+      amount += Number(row.amount_twd);
+    }
+    return { qty_pcs: byUnit.pcs, qty_set: byUnit.set, items_amount_twd: amount };
+  };
+  const purchases = { ...headerTotals('purchases'), ...itemQty('purchase_items', 'purchases') };
+  const sales = { ...headerTotals('sales'), ...itemQty('sale_items', 'sales') };
+  const salesReturns = {
+    ...headerTotals('returns', "and type = 'sales_return'"),
+    ...itemQty('return_items', 'returns', "and d.type = 'sales_return'"),
+  };
+  const purchaseReturns = {
+    ...headerTotals('returns', "and type = 'purchase_return'"),
+    ...itemQty('return_items', 'returns', "and d.type = 'purchase_return'"),
+  };
+  const adjRows = db.prepare(`
+    select qty_delta, unit_cost_twd from inventory_adjustments
+     where date >= ? and date <= ? order by date, id
+  `).all(period.from, period.to);
+  const adjustments = {
+    count: adjRows.length,
+    qty_in: adjRows.filter((r) => Number(r.qty_delta) > 0)
+      .reduce((sum, r) => sum + Number(r.qty_delta), 0),
+    qty_out: adjRows.filter((r) => Number(r.qty_delta) < 0)
+      .reduce((sum, r) => sum + Number(r.qty_delta), 0),
+    qty_delta: adjRows.reduce((sum, r) => sum + Number(r.qty_delta), 0),
+    amount_in_twd: adjRows.filter((r) => Number(r.qty_delta) > 0)
+      .reduce((sum, r) => sum + mulHalfUp(Number(r.qty_delta), Number(r.unit_cost_twd ?? 0)), 0),
+    amount_out_twd: null,
+  };
+
+  // 逐商品（明細金額加總應與單頭未稅合計勾稽）。
+  const byProductMap = new Map();
+  const ensure = (row) => {
+    if (!byProductMap.has(row.product_id)) {
+      byProductMap.set(row.product_id, {
+        product_id: Number(row.product_id), sku: row.sku, name: row.name,
+        spec: row.spec, product_type: row.product_type,
+        purchase_qty: 0, purchase_amount_twd: 0,
+        sales_qty: 0, sales_amount_twd: 0,
+        sales_return_qty: 0, sales_return_amount_twd: 0,
+        purchase_return_qty: 0, purchase_return_amount_twd: 0,
+        adjustment_qty_delta: 0,
+      });
+    }
+    return byProductMap.get(row.product_id);
+  };
+  const productItems = (itemTable, docTable, qtyKey, amountKey, extraWhere = '') => {
+    const fk = docTable === 'purchases' ? 'purchase_id' : docTable === 'sales' ? 'sale_id' : 'return_id';
+    const rows = db.prepare(`
+      select p.id as product_id, p.sku, p.name, p.spec, p.product_type,
+             coalesce(sum(i.qty), 0) as qty, coalesce(sum(i.amount_twd), 0) as amount_twd
+        from ${itemTable} i
+        join ${docTable} d on d.id = i.${fk}
+        join products p on p.id = i.product_id
+       where d.date >= ? and d.date <= ? ${extraWhere}
+       group by p.id
+    `).all(period.from, period.to);
+    for (const row of rows) {
+      const entry = ensure(row);
+      entry[qtyKey] += Number(row.qty);
+      entry[amountKey] += Number(row.amount_twd);
+    }
+  };
+  productItems('purchase_items', 'purchases', 'purchase_qty', 'purchase_amount_twd');
+  productItems('sale_items', 'sales', 'sales_qty', 'sales_amount_twd');
+  productItems('return_items', 'returns', 'sales_return_qty', 'sales_return_amount_twd', "and d.type = 'sales_return'");
+  productItems('return_items', 'returns', 'purchase_return_qty', 'purchase_return_amount_twd', "and d.type = 'purchase_return'");
+  const adjByProduct = db.prepare(`
+    select p.id as product_id, p.sku, p.name, p.spec, p.product_type,
+           coalesce(sum(a.qty_delta), 0) as qty_delta
+      from inventory_adjustments a join products p on p.id = a.product_id
+     where a.date >= ? and a.date <= ? group by p.id
+  `).all(period.from, period.to);
+  for (const row of adjByProduct) ensure(row).adjustment_qty_delta += Number(row.qty_delta);
+
+  return {
+    period,
+    purchases,
+    sales,
+    sales_returns: salesReturns,
+    purchase_returns: purchaseReturns,
+    adjustments,
+    by_product: [...byProductMap.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-TW')),
+  };
+}
+
+/** F3 進銷存彙總 CSV；maskPurchases（reader）時進貨/進貨退貨/調整入庫金額留空。 */
+export function inventoryFlowCsv(db, { from = '', to = '', maskPurchases = false } = {}) {
+  const flow = inventoryFlowSummary(db, { from, to });
+  const purchaseMoney = (cents) => (maskPurchases ? '' : yuan(cents));
+  const section = (label, s, masked) => csvLine([
+    label, s.count, s.qty_pcs, s.qty_set,
+    masked ? purchaseMoney(s.net_twd) : yuan(s.net_twd),
+    masked ? purchaseMoney(s.tax_twd) : yuan(s.tax_twd),
+    masked ? purchaseMoney(s.gross_twd) : yuan(s.gross_twd),
+  ]);
+  const lines = [
+    '# 進銷存彙總（金額單位：新台幣元，未稅為主）',
+    `# 期間：${flow.period.from} ～ ${flow.period.to}`,
+    '[彙總]',
+    csvLine(['類別', '單據數', '數量（pcs）', '數量（set 組）', '未稅金額', '稅額', '含稅金額']),
+    section('進貨', flow.purchases, true),
+    section('銷貨', flow.sales, false),
+    section('銷貨退貨', flow.sales_returns, false),
+    section('進貨退貨', flow.purchase_returns, true),
+    csvLine([
+      '庫存調整', flow.adjustments.count, flow.adjustments.qty_delta, '',
+      purchaseMoney(flow.adjustments.amount_in_twd), '', '',
+    ]),
+    '# 調整未稅金額僅含入庫調整（qty>0 × 單位成本）；出庫調整成本未存快照，不列金額。',
+    '[逐商品]',
+    csvLine(['SKU', '品名', '規格', '類型', '進貨量', '進貨未稅', '銷貨量', '銷貨未稅',
+      '銷退量', '銷退未稅', '進退量', '進退未稅', '調整量']),
+    ...flow.by_product.map((r) => csvLine([
+      r.sku ?? '', r.name, r.spec ?? '', r.product_type,
+      r.purchase_qty, purchaseMoney(r.purchase_amount_twd),
+      r.sales_qty, yuan(r.sales_amount_twd),
+      r.sales_return_qty, yuan(r.sales_return_amount_twd),
+      r.purchase_return_qty, purchaseMoney(r.purchase_return_amount_twd),
+      r.adjustment_qty_delta,
+    ])),
+  ];
   return lines.join('\r\n');
 }

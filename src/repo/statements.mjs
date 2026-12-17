@@ -13,6 +13,7 @@ import { apportion, periodFor } from '../../shared/domain.mjs';
 import { getParty } from './parties.mjs';
 import { addPayment, syncDocPayment } from './payments.mjs';
 import { partyEntries } from './ledger-entries.mjs';
+import { assertNotClosed } from './controls.mjs';
 
 const DOC_TYPES = new Set(['customer', 'supplier']);
 const DOC_STATUSES = new Set(['draft', 'issued', 'paid', 'void']);
@@ -451,8 +452,10 @@ export function setStatementStatus(db, id, status) {
 /** 刪除某對帳單自動建立的付款紀錄並同步單頭快取。 */
 function removeStatementPayments(db, stmt) {
   const rows = db.prepare(
-    "select id, doc_type, doc_id from payments where note = ?",
+    "select id, doc_type, doc_id, paid_date from payments where note = ?",
   ).all(`對帳單結清 ${stmt.doc_no}`);
+  // F1：關帳期間內的結清付款不可因作廢/刪除對帳單被移除。
+  for (const row of rows) assertNotClosed(db, row.paid_date, '收付款');
   const affected = new Map();
   for (const row of rows) {
     db.prepare('delete from payments where id = ?').run(row.id);

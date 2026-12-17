@@ -13,6 +13,7 @@ const VIEWS = {
   customers: () => import('./views/customers.js'),
   returns: () => import('./views/returns.js'),
   statements: () => import('./views/statements.js'),
+  reports: () => import('./views/reports.js'),
   settings: () => import('./views/settings.js'),
 };
 
@@ -26,6 +27,7 @@ const NAV_ITEMS = [
   { hash: '#/customers', label: '客戶', icon: 'users' },
   { hash: '#/returns', label: '退貨折讓', icon: 'adjust' },
   { hash: '#/statements', label: '月結帳單', icon: 'doc' },
+  { hash: '#/reports', label: '結帳報表', icon: 'doc' },
   { hash: '#/settings', label: '設定', icon: 'gear' },
 ];
 
@@ -88,7 +90,7 @@ function buildNav(user) {
         }, '登出'),
       ),
       el('div', { class: 'nav-footer-row' },
-        el('span', { class: 'nav-footer-ver' }, 'v1.14.0 離線版'),
+        el('span', { class: 'nav-footer-ver' }, 'v1.15.0 離線版'),
         el('button', { class: 'theme-toggle', type: 'button', 'aria-label': '切換深色模式', onclick: () => {
           const dark = document.documentElement.dataset.theme !== 'dark';
           document.documentElement.dataset.theme = dark ? 'dark' : 'light';

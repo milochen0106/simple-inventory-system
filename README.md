@@ -1,6 +1,6 @@
 # 簡易進銷存系統 (Simple Inventory System)
 
-**目前版本：v1.14.0**
+**目前版本：v1.15.0**
 
 A single-user, offline, portable inventory/purchasing/sales system for Taiwanese rubber-seal traders, replacing paper-based monthly reconciliation (對帳).
 
@@ -19,6 +19,8 @@ A single-user, offline, portable inventory/purchasing/sales system for Taiwanese
 - **Tax ID validation**: customer/supplier unified business numbers checked with the MOF checksum (blank allowed; legacy invalid values only checked when changed)
 - **Tax**: 5% default, auto-compute untaxed/tax/gross, reverse-derive untaxed from gross
 - **Monthly close**: 25th of each month (e.g. November = 10/26–11/25), auto-suggested, manually editable
+- **Internal controls (v1.15.0)**: anomaly alerts on create/edit (future date, backdated before current period, zero-amount sale, below-cost incl. set kit cost, local purchase with customs duty, payment without method) — API returns 409 `ANOMALY_CONFIRM_REQUIRED`, resubmit with required `anomaly_note`, recorded in audit; period close (admin, default previous period-end 25th) blocks create/edit/delete of purchases/sales/returns/adjustments/payments on or before the close date, unlock requires a reason, both audited
+- **Closing reports (v1.15.0)**: payments summary (by party/method + entries, reconciled to `payments`), inventory valuation (stock × average cost; set buildable qty/kit cost shown for reference, excluded from total), inventory flow summary (period purchase/sale/return/adjustment net amounts and quantities, per product) — all with CSV export and reader masking of supplier payments/costs
 - **Suppliers**: prepaid (pay-on-order) or monthly; customers monthly
 - **Monthly statements**: own period summary, supplier payable statement, customer receivable statement, line-item detail with net/tax/gross totals
 - **Supplier/customer/product detail pages** with history, cumulative amounts, unpaid/receivable

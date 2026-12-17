@@ -16,6 +16,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { decimalPlaces } from '../../shared/domain.mjs';
+import {
+  assertAnomaliesConfirmed, closePeriod, defaultCloseThrough, getPeriodClose, reopenPeriod,
+} from '../repo/controls.mjs';
 
 /** 將單一 CSV 欄位進行引號處理（包含逗號、換行、引號時需包裹）。 */
 function csvField(value) {
@@ -313,6 +316,8 @@ const STATUS_BY_CODE = {
   SETUP_REQUIRED: 409,
   PAYLOAD_TOO_LARGE: 413,
   IDEMPOTENCY_CONFLICT: 409,
+  ANOMALY_CONFIRM_REQUIRED: 409,
+  PERIOD_CLOSED: 409,
 };
 
 /** 讀取請求 body（JSON），回傳解析後的物件；body 為空時回傳 {}. */
@@ -484,6 +489,8 @@ const COST_FIELDS = new Set([
   'customs_duty_twd', 'freight_twd', 'total_cost_twd',
   'cost_twd', 'recent_purchase_price', 'profit_cents',
   'unit_cost_twd', 'component_avg_cost_twd',
+  // F3 存貨評價（reader 遮蔽成本與存貨金額）。
+  'value_twd', 'set_cost_twd', 'total_value_twd',
 ]);
 
 /**
@@ -559,6 +566,23 @@ export function createRoutes({ router, repo, db }) {
   const withDraftWarnings = (data, type, partyId, date) => {
     const warnings = r.draftStatementWarnings(db, type, partyId, date);
     return warnings.length ? { ...data, warnings } : data;
+  };
+
+  // L1：異常攔截（409 附清單，帶 anomaly_note 重送放行）。
+  // 偵測結果寫回 payload.anomalies，repo 建立/編輯時與單據同交易寫入稽核。
+  const confirmAnomalies = (kind, payload) => {
+    payload.anomalies = assertAnomaliesConfirmed(db, kind, payload);
+    return payload;
+  };
+
+  const sendCsv = (res, filename, csv) => {
+    const bom = '\uFEFF';
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${encodeURIComponent(filename)}"`,
+      'Content-Length': Buffer.byteLength(bom + csv),
+    });
+    res.end(bom + csv);
   };
 
   // ---------- 商品 ----------
@@ -637,7 +661,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/inventory-adjustments', async (req, res) => {
-    const body = await readJsonBody(req);
+    const body = confirmAnomalies('adjustment', await readJsonBody(req));
     sendJson(res, 201, { data: r.createInventoryAdjustment(db, body) });
   });
 
@@ -647,6 +671,8 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('PUT', '/api/inventory-adjustments/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
+    const current = r.getInventoryAdjustment(db, Number(params.id));
+    body.anomalies = assertAnomaliesConfirmed(db, 'adjustment', { date: body.date ?? current.date, anomaly_note: body.anomaly_note });
     sendJson(res, 200, { data: r.updateInventoryAdjustment(db, Number(params.id), body) });
   });
 
@@ -813,7 +839,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/purchases', async (req, res) => {
-    const body = await readJsonBody(req);
+    const body = confirmAnomalies('purchase', await readJsonBody(req));
     const outcome = idempotentCreate(db, req, 'POST /api/purchases', body, () => r.createPurchase(db, {
       supplier_id: body.supplier_id,
       date: body.date,
@@ -831,6 +857,9 @@ export function createRoutes({ router, repo, db }) {
       supplier_invoice_date: body.supplier_invoice_date,
       note: body.note,
       items: body.items,
+      payment_method: body.payment_method ?? body.method,
+      anomaly_note: body.anomaly_note,
+      anomalies: body.anomalies,
     }));
     if (!outcome.replay) {
       outcome.payload = { data: withDraftWarnings(outcome.payload.data, 'supplier', body.supplier_id, body.date) };
@@ -846,6 +875,15 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('PUT', '/api/purchases/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
+    const currentPurchase = r.getPurchase(db, Number(params.id));
+    body.anomalies = assertAnomaliesConfirmed(db, 'purchase', {
+      date: body.date ?? currentPurchase.header.date,
+      import_mode: body.import_mode ?? currentPurchase.header.import_mode,
+      customs_duty_twd: body.customs_duty_twd ?? currentPurchase.header.customs_duty_twd,
+      paid: body.paid,
+      payment_method: body.payment_method ?? body.method,
+      anomaly_note: body.anomaly_note,
+    });
     r.updatePurchase(db, Number(params.id), body);
     const header = r.getPurchase(db, Number(params.id)).header;
     sendJson(res, 200, { data: withDraftWarnings({ ok: true }, 'supplier', header.supplier_id, header.date) });
@@ -861,6 +899,10 @@ export function createRoutes({ router, repo, db }) {
   });
   router.add('POST', '/api/purchases/:id/payments', async (req, res, params) => {
     const body = await readJsonBody(req);
+    const doc = r.getPurchase(db, Number(params.id)).header;
+    body.anomalies = assertAnomaliesConfirmed(db, 'payment', {
+      paid_date: body.paid_date ?? doc.date, method: body.method, anomaly_note: body.anomaly_note,
+    });
     sendJson(res, 201, { data: r.addPayment(db, 'purchase', Number(params.id), body) });
   });
   router.add('GET', '/api/sales/:id/payments', async (req, res, params) => {
@@ -868,6 +910,10 @@ export function createRoutes({ router, repo, db }) {
   });
   router.add('POST', '/api/sales/:id/payments', async (req, res, params) => {
     const body = await readJsonBody(req);
+    const doc = r.getSale(db, Number(params.id)).header;
+    body.anomalies = assertAnomaliesConfirmed(db, 'payment', {
+      paid_date: body.paid_date ?? doc.date, method: body.method, anomaly_note: body.anomaly_note,
+    });
     sendJson(res, 201, { data: r.addPayment(db, 'sale', Number(params.id), body) });
   });
   router.add('DELETE', '/api/payments/:id', async (req, res, params) => {
@@ -915,7 +961,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/sales', async (req, res) => {
-    const body = await readJsonBody(req);
+    const body = confirmAnomalies('sale', await readJsonBody(req));
     const outcome = idempotentCreate(db, req, 'POST /api/sales', body, () => r.createSale(db, {
       customer_id: body.customer_id,
       date: body.date,
@@ -926,6 +972,9 @@ export function createRoutes({ router, repo, db }) {
       invoice_status: body.invoice_status,
       note: body.note,
       items: body.items,
+      payment_method: body.payment_method ?? body.method,
+      anomaly_note: body.anomaly_note,
+      anomalies: body.anomalies,
     }));
     if (!outcome.replay) {
       outcome.payload = { data: withDraftWarnings(outcome.payload.data, 'customer', body.customer_id, body.date) };
@@ -941,6 +990,15 @@ export function createRoutes({ router, repo, db }) {
 
   router.add('PUT', '/api/sales/:id', async (req, res, params) => {
     const body = await readJsonBody(req);
+    const currentSale = r.getSale(db, Number(params.id));
+    body.anomalies = assertAnomaliesConfirmed(db, 'sale', {
+      date: body.date ?? currentSale.header.date,
+      customer_id: body.customer_id ?? currentSale.header.customer_id,
+      items: body.items ?? currentSale.items,
+      paid: body.paid,
+      payment_method: body.payment_method ?? body.method,
+      anomaly_note: body.anomaly_note,
+    });
     r.updateSale(db, Number(params.id), body);
     const header = r.getSale(db, Number(params.id)).header;
     sendJson(res, 200, { data: withDraftWarnings({ ok: true }, 'customer', header.customer_id, header.date) });
@@ -969,7 +1027,7 @@ export function createRoutes({ router, repo, db }) {
   });
 
   router.add('POST', '/api/returns', async (req, res) => {
-    const body = await readJsonBody(req);
+    const body = confirmAnomalies('return', await readJsonBody(req));
     const created = r.createReturn(db, body);
     const kind = body.type === 'sales_return' ? 'customer' : 'supplier';
     sendJson(res, 201, { data: withDraftWarnings(created, kind, body.party_id, body.date) });
@@ -1005,6 +1063,68 @@ export function createRoutes({ router, repo, db }) {
       'Content-Length': Buffer.byteLength(bom + csv),
     });
     res.end(bom + csv);
+  });
+
+  // ---------- 結帳報表（Sprint 9 F2/F3） ----------
+  router.add('GET', '/api/reports/payments-summary', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    if (q.format === 'csv') {
+      sendCsv(res, '進銷存-收付款彙總.csv', r.paymentsSummaryCsv(db, {
+        from: q.from ?? '', to: q.to ?? '',
+        maskSupplierPayments: req.user?.role === 'reader',
+      }));
+      return;
+    }
+    const summary = r.paymentsSummary(db, { from: q.from ?? '', to: q.to ?? '' });
+    if (req.user?.role === 'reader') {
+      // F2：reader 供應商付款金額遮蔽（比照應付帳齡），收款可見。
+      const maskGroup = (g) => ({
+        ...g,
+        by_party: g.by_party.map((row) => ({ ...row, amount_twd: null })),
+        by_method: g.by_method.map((row) => ({ ...row, amount_twd: null })),
+        total_twd: null,
+      });
+      summary.payments_out = maskGroup(summary.payments_out);
+      summary.entries = summary.entries.map((row) => (
+        row.kind === 'payment' ? { ...row, amount_twd: null } : row
+      ));
+    }
+    sendJson(res, 200, { data: summary });
+  });
+
+  router.add('GET', '/api/reports/inventory-valuation', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    if (q.format === 'csv') {
+      sendCsv(res, '進銷存-存貨評價.csv', r.inventoryValuationCsv(db, {
+        maskCosts: req.user?.role === 'reader',
+      }));
+      return;
+    }
+    sendJson(res, 200, { data: maskForReader(req, r.inventoryValuation(db)) });
+  });
+
+  router.add('GET', '/api/reports/inventory-flow', async (req, res, params) => {
+    const q = parseQuery(req.url.split('?')[1] || '');
+    if (q.format === 'csv') {
+      sendCsv(res, '進銷存-進銷存彙總.csv', r.inventoryFlowCsv(db, {
+        from: q.from ?? '', to: q.to ?? '',
+        maskPurchases: req.user?.role === 'reader',
+      }));
+      return;
+    }
+    const flow = r.inventoryFlowSummary(db, { from: q.from ?? '', to: q.to ?? '' });
+    if (req.user?.role === 'reader') {
+      const maskSection = (section) => ({
+        ...section, net_twd: null, tax_twd: null, gross_twd: null, items_amount_twd: null,
+      });
+      flow.purchases = maskSection(flow.purchases);
+      flow.purchase_returns = maskSection(flow.purchase_returns);
+      flow.adjustments = { ...flow.adjustments, amount_in_twd: null };
+      flow.by_product = flow.by_product.map((row) => ({
+        ...row, purchase_amount_twd: null, purchase_return_amount_twd: null,
+      }));
+    }
+    sendJson(res, 200, { data: flow });
   });
 
   // ---------- 對帳單 ----------
@@ -1140,6 +1260,23 @@ export function createRoutes({ router, repo, db }) {
       if (JSON.stringify(before) !== JSON.stringify(after)) writeAudit(db, { action: 'update', table: 'settings', before, after });
     });
     sendJson(res, 200, { data: { ok: true } });
+  }, { roles: ['admin'] });
+
+  // F1：期間關帳狀態（全角色可讀，總覽/設定顯示）與關帳/解鎖（限 admin）。
+  router.add('GET', '/api/settings/period-close', async (req, res, params) => {
+    sendJson(res, 200, {
+      data: { ...getPeriodClose(db), default_through: defaultCloseThrough() },
+    });
+  });
+
+  router.add('POST', '/api/settings/period-close', async (req, res) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, { data: closePeriod(db, { through: body.through, note: body.note }) });
+  }, { roles: ['admin'] });
+
+  router.add('POST', '/api/settings/period-close/reopen', async (req, res) => {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, { data: reopenPeriod(db, { reason: body.reason }) });
   }, { roles: ['admin'] });
 
   router.add('POST', '/api/settings/backup', async (req, res) => {

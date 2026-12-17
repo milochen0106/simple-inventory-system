@@ -46,6 +46,13 @@ export async function render(element, params) {
     return;
   }
 
+  let periodClose = { closed_through: null, default_through: '' };
+  try { periodClose = await api.get('/api/settings/period-close'); } catch { /* 狀態載入失敗不擋設定頁 */ }
+  const closeStatusText = el('span', { style: { fontSize: '14px', fontWeight: '600' } },
+    periodClose.closed_through ? `已關帳至 ${periodClose.closed_through}（含當日以前單據不可建/改/刪）` : '尚未關帳');
+  const closeThroughInput = el('input', { type: 'date', value: periodClose.default_through || '', 'aria-label': '關帳至日期' });
+  const reopenReasonInput = el('input', { type: 'text', placeholder: '解鎖原因（必填，將寫入稽核）', style: { minWidth: '260px' } });
+
   const companyNameInput = el('input', { type: 'text', value: settings.company_name || '', placeholder: '例如：〇〇企業行' });
   const companyTaxIdInput = el('input', { type: 'text', value: settings.company_tax_id || '', placeholder: '8 碼統編' });
   const companyPhoneInput = el('input', { type: 'text', value: settings.company_phone || '', placeholder: '聯絡電話' });
@@ -136,6 +143,52 @@ export async function render(element, params) {
         }, '儲存設定')] : []),
         saveMsg,
       ),
+    ),
+
+    el('div', { class: 'form-section' },
+      el('h3', { class: 'form-section-title' }, '期間關帳'),
+      el('p', { style: { fontSize: '13px', color: 'var(--muted)', margin: '0 0 16px 0', lineHeight: '1.6' } },
+        '關帳後，關帳日（含）以前的進貨、銷貨、退貨、庫存調整與收付款不可建立、編輯或刪除；與對帳單鎖定並存，取較嚴者。解鎖限管理者且必填原因，關帳/解鎖皆寫入稽核。'),
+      el('div', { style: { marginBottom: '16px' } }, closeStatusText),
+      ...(me?.role === 'admin' ? [el('div', { style: { display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' } },
+        field('關帳至', closeThroughInput),
+        el('button', {
+          class: 'btn btn-primary',
+          onclick: async () => {
+            const ok = await confirmDialog({
+              title: '確認關帳',
+              message: `確定關帳至 ${closeThroughInput.value}？該日（含）以前單據將不可建/改/刪。`,
+              confirmText: '確認關帳',
+            });
+            if (!ok) return;
+            try {
+              const result = await api.post('/api/settings/period-close', { through: closeThroughInput.value });
+              closeStatusText.textContent = `已關帳至 ${result.closed_through}（含當日以前單據不可建/改/刪）`;
+              await alertDialog({ title: '關帳完成', message: `已關帳至 ${result.closed_through}。` });
+            } catch (err) {
+              await alertDialog({ title: '關帳失敗', message: err.message || '關帳失敗', tone: 'error' });
+            }
+          },
+        }, '關帳'),
+        reopenReasonInput,
+        el('button', {
+          class: 'btn btn-ghost',
+          onclick: async () => {
+            if (!reopenReasonInput.value.trim()) {
+              await alertDialog({ title: '解鎖失敗', message: '解鎖必須填寫原因。', tone: 'error' });
+              return;
+            }
+            try {
+              await api.post('/api/settings/period-close/reopen', { reason: reopenReasonInput.value.trim() });
+              closeStatusText.textContent = '尚未關帳';
+              reopenReasonInput.value = '';
+              await alertDialog({ title: '解鎖完成', message: '期間已解鎖，原因已寫入稽核。' });
+            } catch (err) {
+              await alertDialog({ title: '解鎖失敗', message: err.message || '解鎖失敗', tone: 'error' });
+            }
+          },
+        }, '解鎖'),
+      )] : []),
     ),
 
     el('div', { class: 'form-section' },

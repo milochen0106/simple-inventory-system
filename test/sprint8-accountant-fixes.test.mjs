@@ -295,6 +295,7 @@ test('E1/E3/E4 HTTP: audit admin-only, reader CSV masking, formula guard, instan
       customs_duty_twd: 98000, freight_twd: 60000,
       source_currency: 'USD', source_amount: '100', source_exchange_rate: '31.5',
       items: [{ product_id: productId, qty: 10, price_unit: 'pcs', unit_price_twd: 34800 }],
+      anomaly_note: '測試補登舊單（Sprint 9 異常確認）',
     });
     assert.equal(purchase.status, 200);
 
@@ -329,6 +330,7 @@ test('E1/E3/E4 HTTP: audit admin-only, reader CSV masking, formula guard, instan
     const sale = await post('/api/sales', {
       customer_id: customerId, date: '2026-11-01', tax_rate: 0,
       items: [{ product_id: productId, qty: 1, price_unit: 'pcs', unit_price_twd: 1000 }],
+      anomaly_note: '測試補登舊單（Sprint 9 異常確認）',
     });
     assert.equal(sale.status, 200);
     await post('/api/statements', {
@@ -338,7 +340,7 @@ test('E1/E3/E4 HTTP: audit admin-only, reader CSV masking, formula guard, instan
     const putRes = await admin(`${baseUrl}/api/sales/${sale.body.data.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ note: '改備註' }),
+      body: JSON.stringify({ note: '改備註', anomaly_note: '測試編輯舊單（Sprint 9 異常確認）' }),
     });
     const putBody = await putRes.json();
     assert.equal(putBody.data.warnings.length, 1);
